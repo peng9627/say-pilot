@@ -27,6 +27,7 @@ from ._process import is_listener, lifecycle_lock, reap_on_exit
 from ._state import updating, write_atomic
 from .endpoint import CONTINUOUS_MAX_SECONDS
 from .session import session_key_for
+from .speculation import partial_planner_from_env
 from .stt import clean_transcript
 
 _STATE_FILENAME = "voice-auto.json"
@@ -273,6 +274,27 @@ def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
     status = str(state.get("status") or "stopped")
     if not alive and status in _ACTIVE_STATUSES:
         status = "stopped"
+    partial_active = alive and status in _ACTIVE_STATUSES
+    partial_transcript = (
+        str(state.get("partial_transcript") or "") if partial_active else ""
+    )
+    partial_plan: dict[str, Any] = {"status": "idle", "text": None}
+    stored_plan = state.get("partial_plan")
+    if partial_active and isinstance(stored_plan, dict):
+        plan_status = str(stored_plan.get("status") or "idle")
+        if plan_status in {"idle", "pending", "unavailable", "ready"}:
+            plan_text = stored_plan.get("text")
+            partial_plan = {
+                "status": plan_status,
+                "text": (
+                    str(plan_text)[:1200]
+                    if plan_status == "ready" and plan_text is not None
+                    else None
+                ),
+            }
+            generation = stored_plan.get("generation")
+            if plan_status == "ready" and isinstance(generation, int) and not isinstance(generation, bool):
+                partial_plan["generation"] = generation
     out: dict[str, Any] = {
         "ok": True,
         "running": alive and status in _ACTIVE_STATUSES,
@@ -289,6 +311,8 @@ def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
         "sending": alive and bool(state.get("sending")),
         "stt_provider": state.get("stt_provider"),
         "full_duplex": alive and status == "listening" and bool(state.get("full_duplex")),
+        "partial_transcript": partial_transcript,
+        "partial_plan": partial_plan,
         "updated_at": state.get("updated_at"),
     }
     for key in (
@@ -465,6 +489,11 @@ def _stop_locked(key: str | None, thread_id: str | None, reason: str) -> dict[st
     pid = state.get("pid")
     active = state.get("status") in _ACTIVE_STATUSES
     alive = active and bool(pid) and pid_alive(int(pid))
+    if active:
+        try:
+            barge_in.arm(key)
+        except OSError:
+            pass
     legacy_state = state.get("migrated_from") == _STATE_FILENAME
     requested = False
     if alive:
@@ -596,6 +625,10 @@ def _start_locked(
             "session_key": key,
             "thread_id": state.get("thread_id"),
         }
+    try:
+        barge_in.release(key, generation=barge_in.generation(key))
+    except OSError:
+        pass
     pid = state.get("pid")
     if state.get("status") in _ACTIVE_STATUSES and pid and pid_alive(int(pid)):
         if state.get("thread_id") == tid:
@@ -786,6 +819,7 @@ def run_auto(
         write_state(state, key)
     session: VoiceSession | None = None
     listener: Any = None
+    planner = partial_planner_from_env()
     failed = False
     try:
         from . import registry
@@ -799,6 +833,7 @@ def run_auto(
             TranscriptionClient(SttConfig.from_env(language=language)),
             language=language,
             early=False,
+            session_key=key,
         )
         if stop_event.is_set() or stop_requested_since(started_at):
             return state
@@ -808,6 +843,7 @@ def run_auto(
             candidate = FullDuplexListener(
                 session_key=key,
                 max_ms=int(max_seconds * 1000),
+                on_partial=session.prepare_partial,
             )
             try:
                 candidate.start()
@@ -827,6 +863,7 @@ def run_auto(
         state["status"] = "listening"
         state["updated_at"] = time.time()
         write_state(state, key)
+        published_preview = 0
         while not stop_event.is_set():
             if stop_requested_since(started_at):
                 state.update(
@@ -835,6 +872,19 @@ def run_auto(
                 )
                 break
             version = barge_in.generation(key)
+            preview = planner.preview()
+            if (preview is not None and not preview.stale
+                    and preview.generation == version
+                    and preview.sequence != published_preview):
+                published_preview = preview.sequence
+                state.update(
+                    partial_plan={
+                        "status": "ready", "text": preview.text,
+                        "generation": preview.generation,
+                    },
+                    updated_at=time.time(),
+                )
+                write_state(state, key)
             interrupted = False
             if listener is not None:
                 item = listener.next_utterance(timeout=0.25)
@@ -842,15 +892,41 @@ def run_auto(
                     break
                 if item is None:
                     if listener.error or not listener.running:
+                        planner.cancel()
                         state["full_duplex"] = False
                         state["full_duplex_error"] = (
                             listener.error or "全双工监听已停止，回退旧录音链路"
+                        )
+                        state.update(
+                            partial_transcript="",
+                            partial_plan={"status": "idle", "text": None},
                         )
                         state["updated_at"] = time.time()
                         write_state(state, key)
                         listener.stop()
                         listener = None
                     continue
+                if item.get("kind") == "partial":
+                    partial_generation = item.get("generation", version)
+                    if partial_generation == barge_in.generation(key):
+                        partial_text = str(item.get("transcript") or "").strip()
+                        state.update(
+                            partial_transcript=partial_text,
+                            partial_plan={
+                                "status": "pending" if planner.configured else "unavailable",
+                                "text": None,
+                            },
+                            updated_at=time.time(),
+                        )
+                        planner.update(partial_text, partial_generation)
+                        published_preview = 0
+                        write_state(state, key)
+                    continue
+                planner.cancel()
+                state.update(
+                    partial_transcript="",
+                    partial_plan={"status": "idle", "text": None},
+                )
                 pcm = bytes(item.get("pcm") or b"")
                 version = item.get("generation", version)
                 interrupted = bool(item.get("barge_in"))
@@ -871,10 +947,19 @@ def run_auto(
                 if not pcm:
                     continue
             # 完成采集的用户消息按录音顺序投递。版本号只控制旧动作失效和解除暂停。
+            planner.cancel()
+            state.update(
+                partial_transcript="",
+                partial_plan={"status": "idle", "text": None},
+            )
             state.update(transcribing=True, updated_at=time.time())
             write_state(state, key)
             try:
-                text = clean_transcript(session.transcribe(pcm))
+                early = item.get("early") if listener is not None else None
+                text = clean_transcript(
+                    session.transcribe(pcm, early=early)
+                    if early is not None else session.transcribe(pcm)
+                )
             except SttError as exc:
                 if interrupted:
                     barge_in.release(key, generation=version)
@@ -947,6 +1032,7 @@ def run_auto(
         )
         failed = True
     finally:
+        planner.close()
         if listener is not None:
             try:
                 listener.stop()
@@ -958,6 +1044,8 @@ def run_auto(
         state["transcribing"] = False
         state["sending"] = False
         state["full_duplex"] = False
+        state["partial_transcript"] = ""
+        state["partial_plan"] = {"status": "idle", "text": None}
         state["running"] = False
         state["updated_at"] = time.time()
         write_state(state, key)

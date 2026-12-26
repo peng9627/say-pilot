@@ -10,7 +10,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from voice_samples import voiced_frame
+from tests.voice_samples import voiced_frame
 
 from say_pilot.voice import auto, barge_in, full_duplex
 from say_pilot.voice import capture as voice_capture

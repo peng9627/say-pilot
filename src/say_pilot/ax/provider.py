@@ -698,6 +698,215 @@ def app_element(pid: int):
 #: 主匹配策略是下面的「AXPosition/AXSize 与 CGWindowBounds 精确比对」。
 A_CG_WINDOW_ID = "AXWindowNumber"
 
+A_FOCUSED_UI_ELEMENT = "AXFocusedUIElement"
+A_PARENT = "AXParent"
+A_WINDOW = "AXWindow"
+A_IDENTIFIER = "AXIdentifier"
+A_EDITABLE = "AXEditable"
+A_READ_ONLY = "AXReadOnly"
+
+_TYPING_EDITABLE_ROLES = {
+    "AXTextField", "AXSecureTextField", "AXTextArea", "AXComboBox",
+    "AXSearchField", "AXWebArea",
+}
+
+
+def _window_matches(element, win: WindowInfo, *, depth: int = 0) -> bool:
+    """沿 AXParent 找到窗口并核对 AXWindowNumber 或精确 bounds。"""
+    if element is None or depth > 32:
+        return False
+    window_number = get_attr(element, A_CG_WINDOW_ID)
+    try:
+        if window_number is not None and int(window_number) == win.window_id:
+            return True
+    except (TypeError, ValueError):
+        pass
+    role = str(get_attr(element, A_ROLE) or "")
+    if role == "AXWindow":
+        bounds = get_bounds(element)
+        return bool(bounds is not None and (
+            abs(bounds.x - win.bounds.x) <= 1.0
+            and abs(bounds.y - win.bounds.y) <= 1.0
+            and abs(bounds.width - win.bounds.width) <= 1.0
+            and abs(bounds.height - win.bounds.height) <= 1.0
+        ))
+    for attr in (A_PARENT, A_WINDOW):
+        try:
+            parent = get_attr(element, attr)
+        except Exception:
+            parent = None
+        if parent is not None and parent is not element:
+            if _window_matches(parent, win, depth=depth + 1):
+                return True
+            if attr == A_PARENT:
+                break
+    return False
+
+
+def _typing_identity_match(
+    target_identity: dict[str, str], focus_identity: dict[str, str],
+) -> bool:
+    """目标已有身份字段必须逐项命中，缺一项都不能当作同一个控件。"""
+    compared = False
+    for key in ("role", "subrole", "title", "identifier"):
+        expected = target_identity.get(key, "")
+        if not expected:
+            continue
+        compared = True
+        if focus_identity.get(key, "") != expected:
+            return False
+    return compared
+
+
+def _typing_target_identity(target: Target | None) -> tuple[dict[str, str], bool]:
+    if target is None:
+        return {}, False
+    native = target.native
+    if native is not None and not isinstance(native, dict):
+        attrs = get_attrs(native, (A_ROLE, A_SUBROLE, A_TITLE, A_IDENTIFIER))
+        if attrs is None:
+            attrs = {name: get_attr(native, name) for name in (A_ROLE, A_SUBROLE, A_TITLE, A_IDENTIFIER)}
+        identity = {
+            "role": str(attrs.get(A_ROLE) or ""),
+            "subrole": str(attrs.get(A_SUBROLE) or ""),
+            "title": str(attrs.get(A_TITLE) or ""),
+            "identifier": str(attrs.get(A_IDENTIFIER) or ""),
+        }
+        return identity, any(identity.values())
+    if target.ax_identity:
+        role, subrole, title = target.ax_identity
+        identity = {"role": role, "subrole": subrole, "title": title, "identifier": ""}
+        return identity, any(identity.values())
+    return {}, False
+
+
+def _count_editable_controls(snap: TreeSnapshot) -> tuple[int, bool]:
+    count = 0
+    complete = not bool(getattr(snap, "truncated", False))
+    stack = list(getattr(snap, "roots", ()))
+    while stack:
+        node = stack.pop()
+        role = str(getattr(node, "real_role", "") or "")
+        if role == "AXWebArea":
+            # AXWebArea 内部按设计不展开；无法证明其中只有一个可编辑控件。
+            complete = False
+        if role in _TYPING_EDITABLE_ROLES and role != "AXWebArea" and getattr(node, "enabled", True):
+            count += 1
+        stack.extend(getattr(node, "children", ()) or ())
+    return count, complete
+
+
+def typing_focus_state(window_id: int, target: Target | None = None) -> dict[str, Any]:
+    """读取 macOS 当前键盘焦点，供 type_text 在注入前做落点校验。"""
+    from ..windows import get_window
+
+    win = get_window(int(window_id))
+    app = app_element(win.pid)
+    focus = get_attr(app, A_FOCUSED_UI_ELEMENT)
+    if focus is None:
+        try:
+            snap, _ = snapshot(win.pid, win.window_id)
+            count, complete = _count_editable_controls(snap)
+        except Exception:
+            count, complete = 0, False
+        return {
+            "ok": True, "has_focus": False, "editable_count": count,
+            "editable_count_complete": complete,
+        }
+
+    attrs = get_attrs(focus, (
+        A_ROLE, A_SUBROLE, A_TITLE, A_IDENTIFIER, A_ENABLED,
+        A_READ_ONLY, A_EDITABLE,
+    ))
+    if attrs is None:
+        attrs = {
+            name: get_attr(focus, name)
+            for name in (A_ROLE, A_SUBROLE, A_TITLE, A_IDENTIFIER, A_ENABLED, A_READ_ONLY, A_EDITABLE)
+        }
+    role = str(attrs.get(A_ROLE) or "")
+    subrole = str(attrs.get(A_SUBROLE) or "")
+    secure = role in _SECURE_ROLES or subrole in _SECURE_ROLES
+    editable_role = role in _TYPING_EDITABLE_ROLES
+    if role == "AXWebArea":
+        editable_role = bool(attrs.get(A_EDITABLE))
+    enabled = attrs.get(A_ENABLED)
+    readonly = bool(attrs.get(A_READ_ONLY)) or enabled is False
+    writable = secure or value_settable(focus)
+    focus_identity = {
+        "role": role, "subrole": subrole,
+        "title": str(attrs.get(A_TITLE) or ""),
+        "identifier": str(attrs.get(A_IDENTIFIER) or ""),
+    }
+    target_identity, identity_known = _typing_target_identity(target)
+    return {
+        "ok": True,
+        "has_focus": True,
+        "in_window": _window_matches(focus, win),
+        "is_edit": editable_role,
+        "is_readonly": readonly,
+        "is_password": secure,
+        "writable": writable,
+        "editable_count": 0,
+        "editable_count_complete": False,
+        "role": role,
+        "subrole": subrole,
+        "title": focus_identity["title"],
+        "identifier": focus_identity["identifier"],
+        "target_identity_known": identity_known,
+        "matches_target": (
+            _typing_identity_match(target_identity, focus_identity)
+            if identity_known else True
+        ),
+    }
+
+
+def assert_typing_target(window_id: int, target: Target | None = None) -> str:
+    """macOS 上确认剪贴板粘贴会落进目标窗口里的目标输入控件。"""
+    data = typing_focus_state(int(window_id), target)
+    if data.get("has_focus"):
+        if not data.get("in_window"):
+            raise SayPilotError(
+                ErrorCode.RISKY_BLOCKED,
+                f"键盘焦点不在窗口 {window_id} 内，或无法证明焦点属于该窗口",
+                "先对该输入框调用 act(action='focus')，再重新执行 type_text",
+            )
+        if data.get("target_identity_known") and not data.get("matches_target"):
+            raise SayPilotError(
+                ErrorCode.RISKY_BLOCKED,
+                f"键盘焦点在 {data.get('role') or '未知控件'} {data.get('title') or data.get('identifier') or ''}，"
+                "不是要输入的目标控件；先对目标调用 focus，或改用 set_value",
+            )
+        if not data.get("is_edit"):
+            raise SayPilotError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                f"焦点控件 {data.get('role') or 'Unknown'} 不是可编辑控件，按键会被当作快捷键",
+                "先对目标输入框调用 act(action='focus')，或用 set_value 赋值",
+            )
+        if data.get("is_readonly"):
+            raise SayPilotError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                "焦点输入控件是只读或已禁用的，输入不会生效",
+                "确认控件是否可编辑；只读控件应改用读取/复制路径",
+            )
+        if not data.get("writable") and not data.get("is_password"):
+            raise SayPilotError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                "焦点输入控件的 AXValue 不可写",
+                "确认控件是否允许键盘输入；只读控件应改用读取路径",
+            )
+        if data.get("is_password"):
+            return "AX 焦点在密码输入框（不读取 AXValue）"
+        return "AX 焦点在目标可编辑控件"
+
+    count = int(data.get("editable_count") or 0)
+    if count == 1 and data.get("editable_count_complete"):
+        return "AX 焦点不可读，但窗口内完整枚举只有一个可编辑控件（count=1）"
+    raise SayPilotError(
+        ErrorCode.UNRESOLVABLE,
+        f"无法确定 macOS 键盘输入落点（窗口 {window_id} 内可编辑控件 {count} 个，焦点不可读）",
+        "先对目标输入框调用 act(action='focus')，或改用 set_value 赋值",
+    )
+
 
 def _find_ax_window(app, win: WindowInfo):
     """在应用的 AXWindows 里定位对应的 AX 窗口。按 pid 采集时找不到直接报错。

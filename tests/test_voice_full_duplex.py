@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
-from voice_samples import voiced_frame
+from tests.voice_samples import voiced_frame
 
 from say_pilot.voice import barge_in, echo, full_duplex, tts
 from say_pilot.voice.endpoint import CONTINUOUS_END_SILENCE_MS, EndpointDetector

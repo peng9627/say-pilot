@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 from ctypes import wintypes
 from typing import Any
@@ -1162,13 +1163,20 @@ def parse_drag(value: str | None) -> Point:
         )
     xs, _, ys = text.partition(",")
     try:
-        return Point(float(xs), float(ys))
+        point = Point(float(xs), float(ys))
     except ValueError as e:
         raise SayPilotError(
             ErrorCode.ACTION_UNSUPPORTED,
             f"drag 终点不是有效数字：{value!r}",
             "格式：\"x,y\"（全局逻辑坐标）",
         ) from e
+    if not all(math.isfinite(v) for v in (point.x, point.y)):
+        raise SayPilotError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            f"drag 终点必须是有限数字：{value!r}",
+            "格式：\"x,y\"（全局逻辑坐标）",
+        )
+    return point
 
 
 def parse_scroll(value: str | None) -> tuple[int, int]:

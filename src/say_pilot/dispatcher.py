@@ -10,7 +10,9 @@ import time
 
 from . import windows as win_mod
 from . import audit
-from .policy import RiskyRules, load_rules
+from .interaction import synthetic_input_scope
+from . import task_runtime
+from .policy import Authorization, RiskyRules, authorize_action, load_rules
 from .voice import barge_in
 from .types import (
     Action,
@@ -169,10 +171,12 @@ class Dispatcher:
             verify=verify,
         )
         try:
+            task_runtime.checkpoint("after_resolve")
             res = self._dispatch_inner(
                 target, pid, window_id, action, value, allow_risky, verify, quiet,
                 started, degraded_from_ax, degrade_note,
             )
+            task_runtime.checkpoint("before_result")
         except SayPilotError as e:
             audit.record(
                 "blocked",
@@ -231,6 +235,8 @@ class Dispatcher:
             from .ax.provider import validate_target
 
             validate_target(target)
+
+        self._assert_authorized(target, action, allow_risky)
 
         # 0) UIA 的 scroll 有语义实现（``ScrollPattern``），走它就不必抢前台。
         #    为什么单独一支而不是把 scroll 塞进 SEMANTIC_ACTIONS：AX 侧没有等价物
@@ -404,7 +410,6 @@ class Dispatcher:
         两者返回值形状一致（都是 ``ActionResult``），所以分叉只在这一层，
         上面的降级链、闸门、审计全不用改。
         """
-        barge_in.check()
         if target.channel == "uia":
             if window_id is None:
                 raise SayPilotError(
@@ -412,10 +417,18 @@ class Dispatcher:
                     f"UIA 动作 {action} 需要 window_id 才能定位控件",
                     "传 window_id（先用 list_windows 取）或重新 get_ui_tree 以重新绑定作用域",
                 )
+            task_runtime.checkpoint("before_dispatch")
+            barge_in.check()
+            task_runtime.mark_dispatched()
             from .uia import actions as uia_actions
 
-            return uia_actions.execute(target, action, value, int(window_id))
-        return self._try_ax(target, action, value)
+            with synthetic_input_scope():
+                return uia_actions.execute(target, action, value, int(window_id))
+        task_runtime.checkpoint("before_dispatch")
+        barge_in.check()
+        task_runtime.mark_dispatched()
+        with synthetic_input_scope():
+            return self._try_ax(target, action, value)
 
     def _try_ax(self, target: Target, action: str, value: str | None) -> ActionResult:
         from .ax import actions as ax_actions
@@ -452,13 +465,14 @@ class Dispatcher:
 
         # 安全校验一：危险语义默认拒绝。
         # 白名单 / 自定义清单都在 RiskyRules 内部判定，这里只取结论。
-        hit = risky_reason(target, self.rules)
-        if hit is not None and not allow_risky:
-            raise SayPilotError(
-                ErrorCode.RISKY_BLOCKED,
-                f"元素「{target.label}」命中危险语义规则「{hit}」，坐标注入路径默认拒绝",
-                "确认无误后传 allow_risky=true；也可在 ~/.config/say-pilot/risky.json 里加 allow 白名单",
-            )
+        decision = authorize_action(
+            target, action=action, allow_risky=allow_risky,
+            rules=self.rules if self.rules is not None else get_default_rules(),
+        )
+        if decision.outcome is Authorization.REFUSE:
+            raise SayPilotError(ErrorCode.MODE_BLOCKED, decision.reason, decision.hint)
+        if decision.outcome is Authorization.CONFIRM:
+            raise SayPilotError(ErrorCode.RISKY_BLOCKED, decision.reason, decision.hint)
 
         # 不产生坐标注入的键盘动作（键盘模拟 / AXRaise 置焦）不需要坐标校验。
         #
@@ -475,10 +489,13 @@ class Dispatcher:
             baseline = self._take_baseline(window_id, verify)
             # 安静模式下不给 activate 留「失败就退化成点击」的后门：
             # 那会让一个纯 IPC 的动作静默变成注入，绕过上面所有闸门。
+            task_runtime.checkpoint("before_dispatch")
             barge_in.check()
-            res = coords.execute(
-                target, action, value, Point(0, 0), allow_click_fallback=not quiet
-            )
+            task_runtime.mark_dispatched()
+            with synthetic_input_scope():
+                res = coords.execute(
+                    target, action, value, Point(0, 0), allow_click_fallback=not quiet
+                )
             self._apply_change(res, window_id, baseline, verify)
             res.elapsed_ms = (time.perf_counter() - started) * 1000
             return res
@@ -536,6 +553,10 @@ class Dispatcher:
                 hint,
             )
 
+        # 先确认事件接收窗口，再检查显示器布局。前台校验是更具体的安全闸门，
+        # 不能被缺少 Quartz 之类的环境能力错误遮蔽。
+        self._assert_front(window_id)
+
         # 安全校验二之上：目标点必须落在某块真实显示器上。
         # 副屏斜挂时屏幕之间有空隙，落进去的点不会报错但事件会被丢弃。
         from . import screens as screen_mod
@@ -557,9 +578,6 @@ class Dispatcher:
                 f"目标点 ({point.x:.1f}, {point.y:.1f}) 不在任何显示器上：{e.message}",
                 e.hint or "重新枚举窗口与显示器，确认目标窗口没有被拖到屏幕间的空隙里",
             ) from e
-
-        # 安全校验三：目标窗口必须是前台窗口
-        self._assert_front(window_id)
 
         # drag 的终点也必须过同样的边界与屏幕校验：只校验起点的话，
         # 一次「从窗口内拖到屏外空隙」的拖拽会静默丢掉后半段轨迹，
@@ -591,16 +609,30 @@ class Dispatcher:
         # 可选的「动作后界面变化」校验。
         # 基准图必须在动作之前拍，否则动完再拍只能得到两张一样的图。
         baseline = self._take_baseline(window_id, verify)
+        task_runtime.checkpoint("before_dispatch")
         barge_in.check()
-        res = coords.execute(target, action, value, point)
+        task_runtime.mark_dispatched()
+        with synthetic_input_scope():
+            res = coords.execute(target, action, value, point)
         self._apply_change(res, window_id, baseline, verify)
 
         res.elapsed_ms = (time.perf_counter() - started) * 1000
         return res
 
+    def _assert_authorized(self, target: Target, action: str, allow_risky: bool) -> None:
+        """所有执行通道共用同一授权判定，避免语义动作绕过危险策略。"""
+        decision = authorize_action(
+            target, action=action, allow_risky=allow_risky,
+            rules=self.rules if self.rules is not None else get_default_rules(),
+        )
+        if decision.outcome is Authorization.REFUSE:
+            raise SayPilotError(ErrorCode.MODE_BLOCKED, decision.reason, decision.hint)
+        if decision.outcome is Authorization.CONFIRM:
+            raise SayPilotError(ErrorCode.RISKY_BLOCKED, decision.reason, decision.hint)
+
     @staticmethod
     def _assert_typing_target(target: Target, window_id: int | None) -> None:
-        """Windows 上给 ``type_text`` 加落点校验。
+        """在注入前确认 ``type_text`` 会落进目标窗口的可编辑控件。
 
         ``type_text`` 是全局 Unicode 事件流，落点是**当前焦点控件**而不是
         ``target``：窗口在前台并不能证明焦点就在这个输入框里。同窗口里还有
@@ -608,16 +640,29 @@ class Dispatcher:
         而且不会报错——这类事故事后只能看到「输入没生效」。所以在注入前问一次
         UIA「焦点是谁」。
 
-        为什么不覆盖 macOS：那边的 ``type_text`` 是剪贴板粘贴，同样依赖前台与
-        焦点，但要读焦点就得再添一条 AX IPC 路径；macOS 侧的语义动作自带焦点
-        控制（``focus`` / ``set_value``），先把 Windows 这条最容易写错的路堵上。
+        macOS 的剪贴板粘贴同样依赖当前键盘焦点，因此读取 AXFocusedUIElement，
+        校验窗口归属、控件身份、角色和 AXValue 可写性；密码框允许键盘输入但
+        不读取 AXValue。无法读取焦点时只接受完整枚举中唯一一个可编辑控件。
 
         为什么 UIA 不可用时拒绝而不是放行：无法校验等于不知道会写到哪里，
         而写入是单向的（发出去就收不回）。
         """
         from . import platform as plat
 
-        if not plat.WINDOWS or window_id is None:
+        if window_id is None:
+            if plat.MACOS:
+                raise SayPilotError(
+                    ErrorCode.UNRESOLVABLE,
+                    "macOS 上 type_text 没有 window_id，无法校验键盘输入落点",
+                    "传 window_id，或先对目标输入框调用 focus 后再输入",
+                )
+            return
+        if plat.MACOS:
+            from .ax import provider as ax_provider
+
+            ax_provider.assert_typing_target(int(window_id), target)
+            return
+        if not plat.WINDOWS:
             return
         from .uia import win as uia_win
 

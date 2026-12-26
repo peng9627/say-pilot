@@ -13,26 +13,47 @@ from __future__ import annotations
 import os
 import math
 import re
+import argparse
+import inspect
 import threading
 import time
 from functools import wraps
 from pathlib import Path
 from typing import Any
 
-from . import audit, instant, paths, permissions, platform as plat, screens, windows as win_mod
+from . import audit, instant, paths, permissions, platform as plat, policy, screens, task_runtime, windows as win_mod
 from . import query as tree_query
 from .ax import observer as ax_observer
+from .android import PhoneService
 from .dispatcher import Dispatcher
-from .observation import ObservationHistory, compact_tree, image_tokens
+from .interaction import InteractionMonitor, sample_input_serial
+from .observation import ObservationCache, ObservationHistory, compact_tree, image_tokens
 from .resolver import Resolver, refresh_ax, refresh_uia
-from .types import Action, SayPilotError, ErrorCode, Rect, Role, Target, WindowInfo
+from .types import Action, ActionResult, SayPilotError, ErrorCode, Rect, Role, Target, WindowInfo
 from .vision import capture as vision_capture
 from .vision import cdp
 from .vision import coords
 from .vision import multimodal
+from .vision import snapshot as vision_snapshot
+from .vision.budget import ScreenshotBudget
+from .vision.frame_delta import FrameDeltaCache, FrameDeltaError
+from .vision.ocr import IncrementalOCRCache
+from .vision.reviewer import independent_reviewer_from_env
+from .transport_security import LoopbackASGIMiddleware
+from .websocket_transport import WebSocketMCPApp
 from .voice import barge_in
 
 _DEFAULT_OUT_DIR_NAME = "shots"
+
+
+def _task_state_path() -> Path | None:
+    raw = os.environ.get("SAY_PILOT_STATE_FILE")
+    if raw is None:
+        return paths.home() / "task-state.json"
+    value = raw.strip()
+    if not value or value.casefold() in {"0", "off", "false", "none"}:
+        return None
+    return Path(value).expanduser()
 
 
 def _default_out_dir() -> Path:
@@ -53,7 +74,7 @@ MAX_SEQUENCE_STEPS = 50
 #: ``list_targets`` 连一次浏览器，连不上时调用方收到的是「端口上没有页面」，
 #: 而真正的原因是「CDP 不支持 drag」——一个纯参数错误被报成了环境故障。
 _CDP_ACTIONS: frozenset[str] = frozenset(
-    {"press", "click", "focus", "right_click", "double_click", "scroll", "type_text"}
+    {"press", "click", "focus", "right_click", "double_click", "scroll", "drag", "type_text"}
 )
 
 #: CDP 不支持的动作 → 为什么。``middle_click`` / ``triple_click`` 只在坐标通道
@@ -61,10 +82,9 @@ _CDP_ACTIONS: frozenset[str] = frozenset(
 #: 原生中键行为（新标签页打开）并不一致，报一个「看起来支持」的动作名只会
 #: 让调用方以为已经用它打开过链接。错误文案里必须把这个边界说清楚。
 _CDP_UNSUPPORTED_HINT = (
-    "可用：press / click / focus / right_click / double_click / scroll / type_text；"
+    "可用：press / click / focus / right_click / double_click / scroll / drag / type_text；"
     "middle_click 与 triple_click 只在坐标通道实现（DOM 派发不出浏览器的原生中键/三击语义），"
-    "需要时改传 window_id 用坐标注入；drag 暂未实现：DOM 层的拖拽需要 "
-    "pointerdown/move/up 序列，尚未验证"
+    "需要时改传 window_id 用坐标注入；c* 上的 drag 终点使用页面 client/CSS 视口坐标"
 )
 
 #: 采集时分配的 ID 形态：e*（AX / UIA）/ v*（视觉登记）/ c*（CDP）。
@@ -78,6 +98,197 @@ _CHANNEL_LABEL = {"ax": "AX", "uia": "UIA"}
 
 def _looks_like_id(element_id: str) -> bool:
     return bool(_ID_PATTERN.match(element_id))
+
+
+_CHECK_FILTERS = {"role", "label", "label_contains", "value", "enabled", "focused"}
+_SEQUENCE_STEP_FIELDS = {
+    "element_id", "action", "value", "text", "pid", "window_id", "role", "label",
+    "verify", "quiet", "allow_risky", "action_id", "confirmation_id", "checks", "check", "query",
+    "max_nodes", "max_depth", "text_limit",
+}
+
+
+def _validate_sequence_steps(steps: list[dict[str, Any]]) -> None:
+    if not isinstance(steps, list):
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, "steps 必须是对象列表")
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise SayPilotError(ErrorCode.UNRESOLVABLE, f"第 {index} 步必须是对象")
+        unknown = sorted(set(step) - _SEQUENCE_STEP_FIELDS)
+        if unknown:
+            raise SayPilotError(
+                ErrorCode.UNRESOLVABLE,
+                f"第 {index} 步包含未知字段：{', '.join(unknown)}",
+                "使用 element_id、action、value、text、pid、window_id、role、label、checks",
+            )
+
+
+def _normalize_task_checks(checks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if checks is None:
+        return []
+    if not isinstance(checks, list):
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, "checks 必须是条件对象列表")
+    normalized: list[dict[str, Any]] = []
+    for index, raw in enumerate(checks):
+        if not isinstance(raw, dict):
+            raise SayPilotError(ErrorCode.UNRESOLVABLE, f"第 {index} 个验证条件必须是对象")
+        kind = raw.get("kind", "present")
+        if kind not in ("present", "absent", "count", "value"):
+            raise SayPilotError(
+                ErrorCode.UNRESOLVABLE, f"未知验证条件 kind={kind!r}",
+                "可用 present / absent / count / value",
+            )
+        allowed = _CHECK_FILTERS | {"kind"} | ({"min", "max"} if kind == "count" else set())
+        unknown = sorted(set(raw) - allowed)
+        if unknown:
+            raise SayPilotError(
+                ErrorCode.UNRESOLVABLE, f"验证条件包含未知字段：{', '.join(unknown)}",
+            )
+        filters: dict[str, Any] = {}
+        for key in _CHECK_FILTERS:
+            if key not in raw:
+                continue
+            value = raw[key]
+            if key in ("enabled", "focused"):
+                if not isinstance(value, bool):
+                    raise SayPilotError(ErrorCode.UNRESOLVABLE, f"验证条件 {key} 必须是布尔值")
+            elif not isinstance(value, str):
+                raise SayPilotError(ErrorCode.UNRESOLVABLE, f"验证条件 {key} 必须是字符串")
+            elif key == "label_contains" and not value:
+                raise SayPilotError(ErrorCode.UNRESOLVABLE, "label_contains 不能为空")
+            filters[key] = value
+        if kind in ("present", "absent") and not filters:
+            raise SayPilotError(
+                ErrorCode.UNRESOLVABLE, f"{kind} 条件至少要限定 role、label 或 value",
+            )
+        if kind == "value" and "value" not in filters:
+            raise SayPilotError(ErrorCode.UNRESOLVABLE, "value 条件必须提供期望的 value")
+        item: dict[str, Any] = {"kind": kind, "filters": filters}
+        if kind == "count":
+            for bound in ("min", "max"):
+                if bound in raw:
+                    value = raw[bound]
+                    if type(value) is not int or value < 0:
+                        raise SayPilotError(
+                            ErrorCode.UNRESOLVABLE, f"count 的 {bound} 必须是非负整数",
+                        )
+                    item[bound] = value
+            if "min" not in item and "max" not in item:
+                raise SayPilotError(ErrorCode.UNRESOLVABLE, "count 条件至少提供 min 或 max")
+            if ("min" in item and "max" in item and item["min"] > item["max"]):
+                raise SayPilotError(ErrorCode.UNRESOLVABLE, "count 条件 min 不能大于 max")
+        normalized.append(item)
+    return normalized
+
+
+def _walk_ui_nodes(roots: list[Any]):
+    for node in roots:
+        if not isinstance(node, dict):
+            continue
+        yield node
+        yield from _walk_ui_nodes(node.get("children") or [])
+
+
+def _node_matches_check(node: dict[str, Any], filters: dict[str, Any]) -> bool:
+    role = filters.get("role")
+    if role is not None and str(node.get("role", "")).casefold() != role.casefold():
+        return False
+    label = filters.get("label")
+    if label is not None and str(node.get("label", "")) != label:
+        return False
+    contains = filters.get("label_contains")
+    if contains is not None and contains.casefold() not in str(node.get("label", "")).casefold():
+        return False
+    if "value" in filters:
+        if node.get("password") or node.get("value") is None:
+            return False
+        if str(node.get("value")) != filters["value"]:
+            return False
+    if "enabled" in filters and bool(node.get("enabled", True)) is not filters["enabled"]:
+        return False
+    if "focused" in filters and bool(node.get("focused", False)) is not filters["focused"]:
+        return False
+    return True
+
+
+def _evaluate_task_checks(
+    roots: list[Any], checks: list[dict[str, Any]],
+) -> tuple[bool, list[dict[str, Any]]]:
+    nodes = list(_walk_ui_nodes(roots))
+    results: list[dict[str, Any]] = []
+    for check in checks:
+        filters = check["filters"]
+        matched = [node for node in nodes if _node_matches_check(node, filters)]
+        kind = check["kind"]
+        if kind == "present" or kind == "value":
+            ok = bool(matched)
+        elif kind == "absent":
+            ok = not matched
+        else:
+            ok = (("min" not in check or len(matched) >= check["min"])
+                  and ("max" not in check or len(matched) <= check["max"]))
+        public: dict[str, Any] = {
+            "kind": kind, "ok": ok, "matched": len(matched),
+            "sample_ids": [node.get("id") for node in matched[:3] if node.get("id")],
+        }
+        for key in ("role", "label", "label_contains", "enabled", "focused"):
+            if key in filters:
+                public[key] = filters[key]
+        if "value" in filters:
+            public["value_filtered"] = True
+        for key in ("min", "max"):
+            if key in check:
+                public[key] = check[key]
+        results.append(public)
+    return bool(results) and all(item["ok"] for item in results), results
+
+
+def _review_nodes(nodes: list[Any], *, budget: list[int], depth: int = 0) -> list[dict[str, Any]]:
+    """只保留未标记的可见语义；不传编号、坐标、动作列表或密码值。"""
+    if depth > 12 or budget[0] <= 0:
+        return []
+    result: list[dict[str, Any]] = []
+    for node in nodes:
+        if budget[0] <= 0 or not isinstance(node, dict):
+            break
+        budget[0] -= 1
+        item: dict[str, Any] = {
+            "role": str(node.get("role") or ""),
+            "label": str(node.get("label") or "")[:300],
+        }
+        if node.get("password"):
+            item["password"] = True
+        elif node.get("value") is not None:
+            item["value"] = str(node.get("value"))[:300]
+        if node.get("enabled") is False:
+            item["enabled"] = False
+        if node.get("focused"):
+            item["focused"] = True
+        children = node.get("children")
+        if isinstance(children, list) and children:
+            item["children"] = _review_nodes(children, budget=budget, depth=depth + 1)
+        result.append(item)
+    return result
+
+
+def _review_observation(data: dict[str, Any]) -> dict[str, Any]:
+    observation: dict[str, Any] = {
+        "channel": str(data.get("channel") or ""),
+        "node_count": int(data.get("node_count") or 0),
+        "truncated": bool(data.get("truncated")),
+        "nodes": _review_nodes(data.get("roots") or [], budget=[250]),
+    }
+    window_id = data.get("window_id")
+    if isinstance(window_id, int):
+        try:
+            window = win_mod.get_window(window_id)
+            observation["window"] = {
+                "app": str(getattr(window, "app", ""))[:120],
+                "title": str(getattr(window, "title", ""))[:160],
+            }
+        except Exception:  # noqa: BLE001 - 窗口摘要缺失不影响只读观察
+            pass
+    return observation
 
 
 def _apply_query(result: dict[str, Any], roots: list, expr: str, area: Rect | None = None) -> dict[str, Any]:
@@ -132,6 +343,25 @@ def _serialized(fn):
     return call
 
 
+def _record_observation_call(fn):
+    """保留原工具签名，并在所有返回路径上登记一次观察元数据。"""
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        out = fn(self, *args, **kwargs)
+        try:
+            bound = signature.bind_partial(self, *args, **kwargs)
+            query = bound.arguments.get("query")
+            values = dict(bound.arguments)
+        except TypeError:
+            query, values = None, {}
+        self._record_observed_result(out, query=query, arguments=values)
+        return out
+
+    return call
+
+
 class SayPilot:
     """MCP 工具的宿主对象，持有 resolver 与 dispatcher 状态。"""
 
@@ -146,16 +376,34 @@ class SayPilot:
         self._lock = threading.RLock()
         self._ax_cache = ax_observer.SnapshotCache()
         self._history = ObservationHistory()
+        self._observation_cache = ObservationCache()
         self._captures: dict[str, tuple[float, str | None, vision_capture.Capture]] = {}
+        self._capture_sessions: dict[str, str] = {}
         self._capture_seq = 0
+        self._screenshot_budget = ScreenshotBudget(ttl_seconds=ID_TTL_SEC)
+        self._frame_deltas = FrameDeltaCache("desktop")
+        self._ocr_cache = IncrementalOCRCache()
+        self.ocr_backend = None
+        self.reviewer = independent_reviewer_from_env()
         self.resolver = Resolver(session_ids=True)
         self.dispatcher = Dispatcher(self.resolver)
+        self.task_runtime = task_runtime.TaskRuntime(state_path=_task_state_path())
+        self.interaction_monitor = InteractionMonitor(
+            self.task_runtime,
+            lambda: self._session_token(),
+            input_serial=sample_input_serial,
+        )
+        self.task_runtime.interaction_probe = self.interaction_monitor.observe
+        self.phone = PhoneService(self.task_runtime, self._session_token)
         # 每次构造时重新解析：导入期算成常量会让 ``SAY_PILOT_HOME`` 改了也不生效。
         self.screenshot_dir = screenshot_dir or _default_out_dir()
         #: element_id → (pid, window_id)。多窗口应用必须精确绑定窗口：
         #: 只凭 e* 也能定位窗口，所以同一实例跨窗口不复用编号。
         #: 值里的时间戳用于按 TTL 清理，避免长时间运行后只增不减。
         self._id_scope: dict[str, tuple[tuple[int, int | None], float]] = {}
+        #: 句柄首次分配时的会话。账本按 session 隔离，这张表负责在查账前
+        #: 拦住“另一个会话拿着本进程里的旧编号”的跨会话使用。
+        self._handle_sessions: dict[str, str] = {}
         #: 视觉节点的自增序号。与 AX 的 e* 分开，避免模型把两种 ID 混用
         self._vision_seq = 0
         #: CDP 节点的自增序号。同理独立编号，前缀 c*，一眼能看出通道
@@ -194,6 +442,21 @@ class SayPilot:
                 return voice_session.session_key_for(value)
         return None
 
+    def _session_token(self) -> str:
+        return str(self.session_key or barge_in.DEFAULT_SESSION_KEY)
+
+    @staticmethod
+    def _safe_window_bounds(pid: int, window_id: int | None) -> dict[str, float] | None:
+        if window_id is None:
+            return None
+        try:
+            window = win_mod.get_window(window_id)
+        except (SayPilotError, OSError):
+            return None
+        if window.pid != pid:
+            return None
+        return window.bounds.to_dict()
+
     def voice_thread_id(self) -> str | None:
         """当前请求所属的宿主会话 id（Codex threadId 或环境变量兜底）。"""
         from .voice import session as voice_session
@@ -210,18 +473,60 @@ class SayPilot:
     def _bind(self, scope: tuple[int, int | None], snap) -> None:
         """把本次采集产生的 element_id 绑定到作用域，供 act 反查 pid/window。"""
         self._prune_ids()
+        sid = self._session_token()
+        pid, window_id = scope
+        self.task_runtime.invalidate_scope(
+            sid, pid, window_id, ("e",), reason="snapshot_refreshed",
+        )
+        bounds = self._safe_window_bounds(pid, window_id)
+        evidence = self.task_runtime.record_observation(
+            sid, kind="ui_snapshot", pid=pid, window_id=window_id,
+            fingerprint=task_runtime.TaskRuntime.fingerprint(
+                snap.to_dict(include_roots=True)
+            ),
+            metadata={
+                "channel": str(getattr(snap, "channel", "")),
+                "node_count": int(getattr(snap, "node_count", 0) or 0),
+                "truncated": bool(getattr(snap, "truncated", False)),
+                "window_bounds": bounds,
+            },
+            ttl=ID_TTL_SEC,
+        )
 
         now = time.time()
         for eid, (bound, _) in list(self._id_scope.items()):
             if bound == scope and eid.startswith("e"):
                 del self._id_scope[eid]
 
+        handle_specs: list[dict[str, Any]] = []
+
         def walk(nodes) -> None:
             for n in nodes:
                 self._id_scope[n.element_id] = (scope, now)
+                self._handle_sessions[n.element_id] = sid
+                handle_specs.append({
+                    "handle_id": n.element_id,
+                    "pid": pid,
+                    "window_id": window_id,
+                    "channel": str(getattr(snap, "channel", "")),
+                    "target_identity": task_runtime.TaskRuntime.fingerprint(
+                        (str(n.role), n.label)
+                    ),
+                    "evidence_id": evidence.evidence_id,
+                    "ttl": ID_TTL_SEC,
+                    "metadata": {
+                        "window_bounds": bounds,
+                        "role": str(n.role),
+                        "label": n.label[:120],
+                    },
+                })
                 walk(n.children)
 
         walk(snap.roots)
+        if handle_specs:
+            self.task_runtime.bind_handles(sid, handle_specs)
+        else:
+            self.task_runtime.persist()
 
     def _prune_ids(self) -> None:
         """按 TTL 清理两张句柄表。
@@ -234,9 +539,11 @@ class SayPilot:
         for eid, (_, ts) in list(self._id_scope.items()):
             if ts < cutoff:
                 del self._id_scope[eid]
+                self._handle_sessions.pop(eid, None)
         for eid, ref in list(self._cdp_refs.items()):
             if ref.get("created_at", 0.0) < cutoff:
                 del self._cdp_refs[eid]
+                self._handle_sessions.pop(eid, None)
         self.resolver.prune_stale()
 
     def _infer_scope(self, pid: int, window_id: int | None) -> tuple[int, int | None]:
@@ -256,9 +563,82 @@ class SayPilot:
     def list_windows(self, include_offscreen: bool = False) -> list[dict[str, Any]]:
         return [w.to_dict() for w in win_mod.list_windows(include_offscreen)]
 
-    def _invalidate_observation(self) -> None:
+    def _record_observed_result(
+        self,
+        out: Any,
+        *,
+        query: str | None = None,
+        arguments: dict[str, Any] | None = None,
+    ) -> None:
+        """登记已返回观察的版本；只记结构元数据，不留下正文、路径或句柄。"""
+        if not isinstance(out, dict) or out.get("cached"):
+            return
+        channel = out.get("channel")
+        if not channel:
+            return
+        values = arguments or {}
+        frame_delta = out.get("frame_delta")
+        if not isinstance(frame_delta, dict):
+            frame_delta = {}
+        capture = out.get("capture")
+        capture_meta: dict[str, Any] = {}
+        if isinstance(capture, dict):
+            capture_meta = {
+                key: capture[key]
+                for key in ("capture_id", "pixel_size", "bounds", "scale", "max_dimension")
+                if key in capture
+            }
+        ocr = out.get("ocr") if isinstance(out.get("ocr"), dict) else None
+        if channel == "vision_ocr":
+            ocr = out
+        ocr_meta: dict[str, Any] = {}
+        if ocr is not None:
+            ocr_meta = {
+                "mode": ocr.get("mode"),
+                "reason": ocr.get("reason"),
+                "ocr_calls": int(ocr.get("ocr_calls", 0) or 0),
+                "reused_tokens": int(ocr.get("reused_tokens", 0) or 0),
+                "tokens": len(ocr.get("tokens") or ()),
+                "regions": len(ocr.get("regions") or ()),
+                "available": bool(ocr.get("available")),
+            }
+        metadata: dict[str, Any] = {
+            "query_applied": bool(query),
+            "max_nodes": values.get("max_nodes"),
+            "max_depth": values.get("max_depth"),
+            "text_limit": values.get("text_limit"),
+            "degraded_from": out.get("degraded_from"),
+            "degraded_reason": out.get("degraded_reason"),
+            "frame_delta": {
+                "mode": frame_delta.get("mode"),
+                "reason": frame_delta.get("reason"),
+                "frame_id": frame_delta.get("frame_id"),
+                "changed_tiles": len(frame_delta.get("changed_tiles") or ()),
+            },
+            "capture": capture_meta,
+            "ocr": ocr_meta,
+        }
+        node_count = int(out.get("node_count") or 0)
+        if channel == "vision_ocr" and not node_count:
+            node_count = len(out.get("tokens") or ())
+        tree_version = str(
+            out.get("snapshot_id") or out.get("version")
+            or frame_delta.get("frame_id") or out.get("capture_id") or ""
+        )
+        self._observation_cache.record(
+            session=self._session_token(),
+            channel=str(channel),
+            pid=out.get("pid"), window_id=out.get("window_id"),
+            query=query, tree_version=tree_version,
+            node_count=node_count, truncated=bool(out.get("truncated")),
+            metadata=metadata, ttl_seconds=ID_TTL_SEC,
+        )
+
+    def _invalidate_observation(self, reason: str = "action") -> None:
         self._ax_cache.invalidate()
-        self._history.expires = 0.0
+        self._history.invalidate(reason)
+        self._observation_cache.invalidate(reason)
+        self._ocr_cache.invalidate(reason)
         self._captures.clear()
 
     @_voice_task
@@ -295,10 +675,11 @@ class SayPilot:
         barge_in.check()
         if result.get("changes"):
             with self._lock:
-                self._invalidate_observation()
+                self._invalidate_observation("notification")
         return result
 
     @_serialized
+    @_record_observation_call
     def get_ui_tree(
         self,
         pid: int | None = None,
@@ -374,6 +755,11 @@ class SayPilot:
         if area is not None:
             # 局部请求禁止退回整窗图片。CDP 的 CSS 坐标也不能与全局坐标混用。
             auto_vision = False
+
+        if area is not None and self.ocr_backend is not None:
+            ocr_out = self._ocr_region(win, area)
+            if ocr_out.get("available"):
+                return ocr_out
 
         # CDP 优先于语义树（AX / UIA）：网页内容在 AX 里只是单个 AXWebArea，
         # 在 UIA 里只是单个 Document 节点，内部的按钮、输入框都拿不到；
@@ -565,6 +951,9 @@ class SayPilot:
             out = {key: raw[key] for key in (
                 "channel", "window_id", "pid", "image_path", "capture_id", "coordinate_system",
             )}
+            for optional in ("frame_delta", "ocr"):
+                if optional in raw:
+                    out[optional] = raw[optional]
             out["guidance"] = "像素定位用本图 capture_id 和 pixel=true，无需再截图。"
             return finish(self._note_query_ignored(out, query))
 
@@ -592,7 +981,7 @@ class SayPilot:
             text_limit=text_limit, auto_vision=False, refresh=refresh, region=region,
         )
         if not result.get("cached"):
-            history.expires = 0.0
+            history.invalidate("tree_refresh")
         if not compact or "error" in result:
             return finish(result)
         actionable, sensitive = compact_tree(result)
@@ -600,13 +989,84 @@ class SayPilot:
                 and not result.get("ghost_window") and not result.get("truncated")
                 and result.get("window_id") == win.window_id):
             history.record_tree(result["tree"], (time.perf_counter() - started) * 1000,
-                                result.get("cached", False), actionable, sensitive)
+                                result.get("cached", False), actionable, sensitive,
+                                scope=(result.get("pid"), result.get("window_id")),
+                                tree_version=str(result.get("snapshot_id") or result.get("version") or ""),
+                                capture_metadata={
+                                    "channel": result.get("channel"),
+                                    "node_count": result.get("node_count", 0),
+                                    "truncated": bool(result.get("truncated")),
+                                })
             estimates = history.costs(tokens, for_action, round_ms, collected=True, result_limit=result_limit)
             if not sensitive and not failure and estimates.prefer_image(strategy):
                 image = picture()
                 if image:
                     return image
         return finish(result)
+
+    def _ocr_capture(
+        self,
+        cap: vision_capture.Capture,
+        *,
+        frame_delta: dict[str, Any],
+        capture_id: str,
+        label: str,
+    ) -> dict[str, Any]:
+        """对一次截图调度增量 OCR，并把图内像素框映射到全局逻辑坐标。"""
+        bounds = cap.image_bounds
+        scope = (
+            f"{self._session_token()}:{cap.window.window_id}:{label}:"
+            f"{bounds.x}:{bounds.y}:{bounds.width}:{bounds.height}:"
+            f"{cap.pixel_width}:{cap.pixel_height}:{cap.scale:.6f}"
+        )
+        result = self._ocr_cache.update(
+            self.ocr_backend, str(cap.path),
+            scope=scope,
+            image_size=(cap.pixel_width, cap.pixel_height),
+            frame_delta=frame_delta,
+        )
+        tokens: list[dict[str, Any]] = []
+        for token in result.get("tokens") or ():
+            origin = cap.pixel_to_logical(float(token["x"]), float(token["y"]))
+            tokens.append({
+                **token,
+                "global_x": round(origin.x, 3),
+                "global_y": round(origin.y, 3),
+            })
+        return {
+            **result,
+            "channel": "vision_ocr",
+            "tokens": tokens,
+            "capture_id": capture_id,
+            "coordinate_system": "global_logical",
+            "for_action": False,
+        }
+
+    def _ocr_region(self, win: WindowInfo, area: Rect) -> dict[str, Any]:
+        """对窗口内区域做增量 OCR；结果只作为观察线索，不生成可执行句柄。"""
+        relative = [
+            round(area.x - win.bounds.x), round(area.y - win.bounds.y),
+            round(area.width), round(area.height),
+        ]
+        try:
+            cap = vision_capture.capture_window(
+                win.window_id, self.screenshot_dir, region=relative,
+            )
+        except Exception:  # noqa: BLE001 - OCR 是可选通道，失败交给原观察路径
+            return {"available": False, "reason": "capture_failed", "tokens": []}
+        try:
+            if cap.window != win:
+                return {"available": False, "reason": "window_changed", "tokens": []}
+            frame_delta = self._frame_delta(cap)
+            capture_id = self._remember_capture(cap)
+            result = self._ocr_capture(
+                cap, frame_delta=frame_delta, capture_id=capture_id, label="region",
+            )
+            result["frame_delta"] = frame_delta
+            return result
+        finally:
+            if not any(entry[2] is cap for entry in self._captures.values()):
+                vision_capture.drop_shot(cap.path)
 
     # -- CDP 浏览器通道 -----------------------------------------------------
 
@@ -676,7 +1136,10 @@ class SayPilot:
             self._cdp_reason = f"采集失败：{e.message}"
             return None
 
-        self._assign_cdp_ids(nodes, port, meta.get("target_id") or target.get("id"))
+        self._assign_cdp_ids(
+            nodes, port, meta.get("target_id") or target.get("id"),
+            pid=win.pid, window_id=window_id,
+        )
         out = {
             "channel": "cdp",
             "window_id": window_id,
@@ -705,7 +1168,8 @@ class SayPilot:
         return out
 
     def _assign_cdp_ids(
-        self, nodes: list[Any], port: int, target_id: str | None = None
+        self, nodes: list[Any], port: int, target_id: str | None = None,
+        *, pid: int | None = None, window_id: int | None = None,
     ) -> None:
         """给 CDP 节点分配 ``c*`` 编号，并把 backendNodeId 记进 _cdp_refs。
 
@@ -726,6 +1190,12 @@ class SayPilot:
             _Role.MENU_ITEM, _Role.SLIDER, _Role.CELL, _Role.ROW,
         }
         now = time.time()
+        sid = self._session_token()
+        if pid is not None:
+            self.task_runtime.invalidate_scope(
+                sid, pid, window_id, ("c",), reason="snapshot_refreshed",
+            )
+        created: list[tuple[str, Any]] = []
         for n in nodes:
             ref = n.elements_ref
             if not isinstance(ref, dict) or n.role not in actionable:
@@ -739,6 +1209,45 @@ class SayPilot:
                 "target_id": target_id,
                 "created_at": now,
             }
+            self._handle_sessions[eid] = sid
+            created.append((eid, n))
+
+        evidence = self.task_runtime.record_observation(
+            sid, kind="cdp_snapshot", pid=pid, window_id=window_id,
+            fingerprint=task_runtime.TaskRuntime.fingerprint([
+                (eid, str(n.role), n.label,
+                 n.bounds.to_dict() if n.bounds is not None else None,
+                 n.elements_ref.get("backendNodeId") if isinstance(n.elements_ref, dict) else None)
+                for eid, n in created
+            ]),
+            metadata={
+                "channel": "cdp", "port": port, "target_id": target_id,
+                "node_count": len(nodes),
+                "window_bounds": self._safe_window_bounds(pid, window_id)
+                if pid is not None else None,
+            },
+            ttl=ID_TTL_SEC,
+        )
+        handle_specs = [{
+            "handle_id": eid,
+            "pid": pid,
+            "window_id": window_id,
+            "channel": "cdp",
+            "target_identity": task_runtime.TaskRuntime.fingerprint(
+                (str(n.role), n.label, n.bounds.to_dict() if n.bounds else None)
+            ),
+            "evidence_id": evidence.evidence_id,
+            "ttl": ID_TTL_SEC,
+            "metadata": {
+                    "window_bounds": evidence.metadata.get("window_bounds"),
+                    "role": str(n.role),
+                    "label": n.label[:120],
+            },
+        } for eid, n in created]
+        if handle_specs:
+            self.task_runtime.bind_handles(sid, handle_specs)
+        else:
+            self.task_runtime.persist()
 
     def _cdp_act(self, element_id: str, action: Action, value: str | None) -> dict[str, Any]:
         """CDP 节点的动作：DOM 层执行，不注入系统级事件。
@@ -804,8 +1313,11 @@ class SayPilot:
                 f"{element_id} 没有可用的 DOM 句柄",
                 "重新 get_ui_tree 后再操作",
             )
+        drag_end = coords.parse_drag(value) if action == "drag" else None
         ws = self._cdp_ws(port, ref.get("target_id"))
+        task_runtime.checkpoint("before_dispatch")
         barge_in.check()
+        task_runtime.mark_dispatched()
         if action in ("press", "click"):
             cdp.click_backend(port, ws, backend)
             detail = "DOM click"
@@ -831,6 +1343,20 @@ class SayPilot:
                 )
             else:
                 detail = f"DOM scroll dy={dy} dx={dx}（位置未回读，位移无法验证）"
+        elif action == "drag":
+            assert drag_end is not None
+            res = cdp.drag_backend(port, ws, backend, drag_end.x, drag_end.y)
+            start = res.get("start") if isinstance(res, dict) else None
+            if isinstance(start, list) and len(start) == 2:
+                detail = (
+                    f"DOM drag ({float(start[0]):.1f}, {float(start[1]):.1f})"
+                    f" -> ({drag_end.x:.1f}, {drag_end.y:.1f})"
+                )
+            else:
+                detail = (
+                    f"DOM drag -> ({drag_end.x:.1f}, {drag_end.y:.1f})"
+                    "（起点未回读）"
+                )
         elif action == "type_text":
             if not value:
                 raise SayPilotError(ErrorCode.UNRESOLVABLE, "type_text 需要 value")
@@ -840,6 +1366,7 @@ class SayPilot:
             raise SayPilotError(
                 ErrorCode.ACTION_UNSUPPORTED, f"CDP 通道不支持 {action}"
             )
+        task_runtime.checkpoint("before_result")
         elapsed_ms = (time.perf_counter() - started) * 1000
         audit.record(
             "done", element_id=element_id, action=str(action), channel="cdp",
@@ -1019,9 +1546,17 @@ class SayPilot:
         except SayPilotError as e:
             screen_info = {"error": str(e.code), "message": e.message}
 
-        return {
+        capture_id = self._remember_capture(cap)
+        frame_delta = self._frame_delta(cap)
+        ocr_result = None
+        if self.ocr_backend is not None:
+            ocr_result = self._ocr_capture(
+                cap, frame_delta=frame_delta, capture_id=capture_id, label="frame",
+            )
+        output = {
             "channel": "vision",
-            "capture_id": self._remember_capture(cap),
+            "capture_id": capture_id,
+            "frame_delta": frame_delta,
             "window_id": window_id,
             "pid": win.pid,
             "capture": cap.to_dict(),
@@ -1046,21 +1581,43 @@ class SayPilot:
                 "返回的 v* 编号可直接用于 act。像素坐标请带 pixel=true。"
             ),
             "guidance": (
-                "视觉通道不内建 OCR：请由调用方的多模态模型直接读图定位。"
-                "若当前模型不支持图像输入，改用 AX 树通道。"
+                ("已附加本地 OCR 线索；OCR 文本与坐标只用于定位，不能当作稳定元素句柄。"
+                 if ocr_result is not None else
+                 "视觉通道未配置 OCR：请由调用方的多模态模型直接读图定位。"
+                 "若当前模型不支持图像输入，改用 AX 树通道。")
             ),
         }
+        if ocr_result is not None:
+            output["ocr"] = ocr_result
+        return output
 
     def _remember_capture(self, cap: vision_capture.Capture) -> str:
         now = time.monotonic()
         self._capture_seq += 1
         key = f"img{self._capture_seq}"
-        self._captures = {k: entry for k, entry in self._captures.items()
-                          if now - entry[0] < ID_TTL_SEC}
-        if len(self._captures) >= 8:
-            self._captures.pop(next(iter(self._captures)))
+        removed = self._screenshot_budget.prune()
         self._captures[key] = (now, self.session_key, cap)
+        self._capture_sessions[key] = self._session_token()
+        removed.extend(self._screenshot_budget.add(key, cap.path))
+        for old in removed:
+            self._captures.pop(old, None)
+            session = self._capture_sessions.pop(old, self._session_token())
+            self.task_runtime.forget_capture(session, old, "budget")
+        self.task_runtime.record_capture(
+            self._session_token(), key, cap, ttl=ID_TTL_SEC,
+        )
         return key
+
+    def _frame_delta(self, cap: vision_capture.Capture) -> dict[str, Any]:
+        region = getattr(cap, "region", None)
+        try:
+            result = vision_snapshot.update_from_png(
+                self._frame_deltas, cap.path,
+                scope=f"{self.session_key or ''}:{cap.window.window_id}:{region}",
+            )
+        except FrameDeltaError:
+            return {"available": False, "reason": "frame_delta_unavailable"}
+        return {"available": True, **result.to_dict()}
 
     @_serialized
     def screenshot(
@@ -1080,6 +1637,7 @@ class SayPilot:
             )
         ok, note = vision_capture.verify_scale(cap)
         return {**cap.to_dict(), "capture_id": self._remember_capture(cap),
+                "frame_delta": self._frame_delta(cap),
                 "scale_check": {"ok": ok, "note": note}}
 
     # -- 视觉坐标登记 -------------------------------------------------------
@@ -1106,9 +1664,20 @@ class SayPilot:
         win = win_mod.get_window(window_id)
 
         cap = None
+        capture_evidence: task_runtime.EvidenceRecord | None = None
         if capture_id is not None:
             if not pixel:
                 raise SayPilotError(ErrorCode.UNRESOLVABLE, "使用 capture_id 时请传 pixel=true 和图内像素坐标")
+            try:
+                capture_evidence = self.task_runtime.validate_capture(
+                    self._session_token(), capture_id, win, ttl=ID_TTL_SEC,
+                )
+            except SayPilotError as exc:
+                if exc.code is ErrorCode.STALE_EVIDENCE:
+                    raise SayPilotError(
+                        ErrorCode.STALE_ELEMENT, "原图已过期或窗口发生变化，请重新定位",
+                    ) from exc
+                raise
             entry = self._captures.get(capture_id)
             if (not entry or time.monotonic() - entry[0] >= ID_TTL_SEC
                     or entry[1] != self.session_key or entry[2].window != win):
@@ -1135,6 +1704,10 @@ class SayPilot:
                     "把窗口完全移回屏幕内后重新截图；若坐标本来就是全局逻辑坐标，"
                     "可以不传 pixel=true（服务端会直接采用，不做换算）",
                 )
+            capture_id = self._remember_capture(cap)
+            capture_evidence = self.task_runtime.validate_capture(
+                self._session_token(), capture_id, win, ttl=ID_TTL_SEC,
+            )
 
         specs: list[tuple[str, Role, str, Rect, float]] = []
         ids: list[str] = []
@@ -1179,8 +1752,43 @@ class SayPilot:
 
         self.resolver.register_coord(win.pid, window_id, specs)
         now = time.time()
+        sid = self._session_token()
+        if capture_evidence is None:
+            capture_evidence = self.task_runtime.record_observation(
+                sid, kind="coordinate_registration", pid=win.pid,
+                window_id=window_id,
+                fingerprint=task_runtime.TaskRuntime.fingerprint([
+                    (eid, str(role), label, rect.to_dict())
+                    for eid, role, label, rect, _ in specs
+                ]),
+                metadata={"window_bounds": win.bounds.to_dict()},
+                ttl=ID_TTL_SEC,
+            )
+        handle_specs: list[dict[str, Any]] = []
         for eid in ids:
             self._id_scope[eid] = ((win.pid, window_id), now)
+            self._handle_sessions[eid] = sid
+            spec = next(item for item in specs if item[0] == eid)
+            handle_specs.append({
+                "handle_id": eid,
+                "pid": win.pid,
+                "window_id": window_id,
+                "channel": "vision",
+                "target_identity": task_runtime.TaskRuntime.fingerprint(
+                    (str(spec[1]), spec[2], spec[3].to_dict())
+                ),
+                "evidence_id": capture_evidence.evidence_id,
+                "ttl": ID_TTL_SEC,
+                "metadata": {
+                    "window_bounds": win.bounds.to_dict(),
+                    "role": str(spec[1]),
+                    "label": spec[2][:120],
+                },
+            })
+        if handle_specs:
+            self.task_runtime.bind_handles(sid, handle_specs)
+        else:
+            self.task_runtime.persist()
 
         out: dict[str, Any] = {
             "ok": True,
@@ -1230,6 +1838,9 @@ class SayPilot:
         allow_risky: bool = False,
         quiet: bool = True,
         verify: bool = False,
+        task_id: str | None = None,
+        action_id: str | None = None,
+        confirmation_id: str | None = None,
     ) -> dict[str, Any]:
         """本地快命令：命中固定句式就直接执行，不命中返回 ``matched=false``。
 
@@ -1270,6 +1881,17 @@ class SayPilot:
                 note=f"repeat scroll {direction} x{count}",
             )
 
+        fingerprint = task_runtime.TaskRuntime.fingerprint((
+            "quick", self._session_token(), text, pid, window_id,
+            allow_risky, quiet, verify, confirmation_id,
+        ))
+        replay = self.task_runtime.replay_action(
+            self._session_token(), action_id=action_id,
+            fingerprint=fingerprint, task_id=task_id,
+        )
+        if replay is not None:
+            return replay
+
         if win is None:
             win = self._quick_window(pid, window_id)
 
@@ -1288,25 +1910,61 @@ class SayPilot:
             kind="coord", element_id="q0", role=Role.UNKNOWN,
             label=intent.label, bounds=bounds, channel="vision",
         )
-        self._invalidate_observation()
-        barge_in.check()
-        res = self.dispatcher.dispatch(
-            target, win.pid, win.window_id, intent.action, intent.value,
-            allow_risky=allow_risky, verify=verify, quiet=quiet,
+        target_fingerprint = task_runtime.TaskRuntime.fingerprint((
+            "quick-target", self._session_token(), win.pid, win.window_id,
+            intent.kind, intent.action, intent.value, intent.label,
+            bounds.to_dict(),
+        ))
+        policy_decision = policy.authorize_action(
+            target, action=intent.action, allow_risky=False,
         )
-        if intent.kind == "scroll" and intent.value and res.ok:
-            self._last_quick_scroll = (time.monotonic(), intent.value)
-        return {
-            "matched": True,
-            "ok": bool(res.ok),
-            "text": text,
-            "intent": intent.note,
-            "action": intent.action,
-            "value": intent.value,
-            "window_id": win.window_id,
-            "result": res.to_dict(),
-            "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
-        }
+        dangerous = policy_decision.rule is not None
+        authorized = False
+        if dangerous and allow_risky and task_id is not None:
+            if not confirmation_id:
+                raise SayPilotError(
+                    ErrorCode.RISKY_BLOCKED,
+                    "显式任务中的危险快命令需要绑定 confirmation_id",
+                    "先调用 confirm_action(text=...)，再把票据用于同一窗口和命令",
+                )
+            self.task_runtime.consume_confirmation(
+                self._session_token(), confirmation_id, task_id=task_id,
+                window_id=win.window_id, target_fingerprint=target_fingerprint,
+                action=intent.action,
+            )
+            authorized = True
+
+        def execute() -> dict[str, Any]:
+            self._invalidate_observation()
+            barge_in.check()
+            res = self._coerce_action_result(self.dispatcher.dispatch(
+                target, win.pid, win.window_id, intent.action, intent.value,
+                allow_risky=allow_risky, verify=verify, quiet=quiet,
+            ))
+            if intent.kind == "scroll" and intent.value and res.get("ok"):
+                self._last_quick_scroll = (time.monotonic(), intent.value)
+            return {
+                "matched": True,
+                "ok": bool(res.get("ok")),
+                "text": text,
+                "intent": intent.note,
+                "action": intent.action,
+                "value": intent.value,
+                "window_id": win.window_id,
+                "result": res,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+            }
+
+        return self._run_task_action(
+            fingerprint=fingerprint, call=execute, task_id=task_id,
+            action_id=action_id, goal=f"quick:{intent.action}",
+            window_id=win.window_id, element_id=None, action=intent.action,
+            target_fingerprint=target_fingerprint, dangerous=dangerous,
+            before_fingerprint=task_runtime.TaskRuntime.fingerprint((
+                win.pid, win.window_id, getattr(win, "title", ""), win.bounds.to_dict(),
+            )),
+            authorized=authorized or (allow_risky and task_id is None),
+        )
 
     def _locate_step(self, step: dict[str, Any]) -> str:
         """只在窗口内有唯一、完整且可执行的精确匹配时合并定位和动作。"""
@@ -1348,6 +2006,10 @@ class SayPilot:
         stop_on_error: bool = True,
         observe_window_id: int | None = None,
         observe_query: str | None = None,
+        task_id: str | None = None,
+        action_id: str | None = None,
+        confirmation_id: str | None = None,
+        check_steps: bool = False,
     ) -> dict[str, Any]:
         """在**一次工具调用**里顺序执行多步动作，每步仍走完整的 act / quick 校验。
 
@@ -1363,6 +2025,7 @@ class SayPilot:
         get_ui_tree（可配 observe_query 收窄）作为新的观察结果。
         """
         started = time.perf_counter()
+        _validate_sequence_steps(steps)
         if not steps:
             raise SayPilotError(ErrorCode.ACTION_UNSUPPORTED, "steps 不能为空")
         if len(steps) > MAX_SEQUENCE_STEPS:
@@ -1373,10 +2036,15 @@ class SayPilot:
             )
 
         results: list[dict[str, Any]] = []
+        needs_replan = False
         stopped_early = False
         interrupted = False
         for index, step in enumerate(steps):
             step_started = time.perf_counter()
+            source_step = dict(step) if isinstance(step, dict) else step
+            step_action_id = (
+                f"{action_id[:100]}:{index}" if action_id is not None else None
+            )
             if barge_in.cancelled():
                 interrupted = True
                 stopped_early = True
@@ -1392,6 +2060,8 @@ class SayPilot:
                     out = self.quick(
                         str(step["text"]), pid=step.get("pid"), window_id=step.get("window_id"),
                         allow_risky=allow_risky, quiet=quiet, verify=verify,
+                        task_id=task_id, action_id=step_action_id,
+                        confirmation_id=step.get("confirmation_id") or confirmation_id,
                     )
                     ok = bool(out.get("matched")) and bool(out.get("ok"))
                     entry: dict[str, Any] = {
@@ -1412,6 +2082,9 @@ class SayPilot:
                         str(element_id), action, pid=step.get("pid"),
                         window_id=step.get("window_id"), value=step.get("value"),
                         allow_risky=allow_risky, verify=verify, quiet=quiet,
+                        task_id=task_id, action_id=step_action_id,
+                        confirmation_id=step.get("confirmation_id") or confirmation_id,
+                        _fingerprint_payload=("sequence-step", index, action_id, source_step),
                     )
                     entry = {
                         "index": index, "kind": "act", "element_id": element_id,
@@ -1422,6 +2095,74 @@ class SayPilot:
                     "index": index, "ok": False,
                     "error": str(e.code), "message": e.message, "hint": e.hint,
                 }
+            check_failed = False
+            raw_checks = (
+                step.get("checks", step.get("check"))
+                if isinstance(step, dict) else None
+            )
+            if entry.get("ok") and (raw_checks is not None or check_steps):
+                try:
+                    if raw_checks is None:
+                        raw_checks = []
+                    elif isinstance(raw_checks, dict):
+                        raw_checks = [raw_checks]
+                    checks = _normalize_task_checks(raw_checks)
+                    result = entry.get("result") if isinstance(entry.get("result"), dict) else {}
+                    receipt = result.get("receipt") if isinstance(result.get("receipt"), dict) else {}
+                    check_window_id = (
+                        step.get("window_id") if isinstance(step, dict) else None
+                    ) or result.get("window_id") or receipt.get("window_id") or observe_window_id
+                    check_pid = step.get("pid") if isinstance(step, dict) else None
+                    if check_pid is None:
+                        check_pid = result.get("pid")
+                    if check_window_id is None and check_pid is None:
+                        raise SayPilotError(
+                            ErrorCode.UNRESOLVABLE,
+                            f"第 {index} 步缺少用于 fresh observation 的 pid 或 window_id",
+                        )
+                    fresh = self.observe(
+                        pid=check_pid, window_id=check_window_id, query=(
+                            step.get("query") if isinstance(step, dict) else None
+                        ), strategy="tree", refresh=True, compact=False,
+                    )
+                    usable = not (
+                        fresh.get("error") or fresh.get("ghost_window") or fresh.get("truncated")
+                    )
+                    if usable:
+                        passed, check_results = _evaluate_task_checks(
+                            fresh.get("roots") or [], checks,
+                        )
+                    else:
+                        passed = False
+                        check_results = [{
+                            "kind": "observation", "ok": False,
+                            "error": fresh.get("error") or (
+                                "TRUNCATED" if fresh.get("truncated") else "GHOST_WINDOW"
+                            ),
+                        }]
+                    entry["checks"] = check_results
+                    entry["observed"] = {
+                        "channel": fresh.get("channel"),
+                        "window_id": fresh.get("window_id", check_window_id),
+                        "node_count": fresh.get("node_count", 0),
+                        "truncated": bool(fresh.get("truncated")),
+                    }
+                    entry["step_done"] = bool(passed)
+                    entry["needs_replan"] = not passed
+                    check_failed = not passed
+                except SayPilotError as exc:
+                    entry["checks"] = [{
+                        "kind": "observation", "ok": False,
+                        "error": str(exc.code), "message": exc.message,
+                    }]
+                    entry["step_done"] = False
+                    entry["needs_replan"] = True
+                    check_failed = True
+            else:
+                entry["checks"] = []
+                entry["step_done"] = False
+                entry["needs_replan"] = False
+            needs_replan = needs_replan or bool(entry.get("needs_replan"))
             entry["elapsed_ms"] = round((time.perf_counter() - step_started) * 1000, 1)
             results.append(entry)
             if entry.get("error") == str(ErrorCode.VOICE_INTERRUPTED):
@@ -1433,15 +2174,24 @@ class SayPilot:
                 interrupted = True
                 stopped_early = index < len(steps) - 1
                 break
+            if check_failed:
+                stopped_early = index < len(steps) - 1
+                break
             if not entry["ok"] and stop_on_error:
                 stopped_early = index < len(steps) - 1
                 break
 
         out: dict[str, Any] = {
-            "ok": bool(results) and all(r["ok"] for r in results) and not interrupted and not stopped_early,
+            "ok": (
+                bool(results) and all(r["ok"] for r in results)
+                and not interrupted and not stopped_early and not needs_replan
+            ),
             "executed": len(results),
             "total": len(steps),
             "stopped_early": stopped_early,
+            "step_done": [bool(item.get("step_done")) for item in results],
+            "checks": [item.get("checks", []) for item in results],
+            "needs_replan": needs_replan,
             "steps": results,
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
         }
@@ -1490,7 +2240,8 @@ class SayPilot:
         session: VoiceSession | None = None
         try:
             session = VoiceSession(
-                TranscriptionClient(SttConfig.from_env(language=language)), language=language
+                TranscriptionClient(SttConfig.from_env(language=language)), language=language,
+                session_key=self.session_key,
             )
             return listen_once(
                 self, session=session, max_seconds=seconds,
@@ -1609,6 +2360,11 @@ class SayPilot:
                 time.sleep(0.15)
                 continue
 
+            with self._voice_inbox_lock:
+                previous_session = self._voice_inbox_cursors.get(key, ("", 0))[0]
+            if previous_session != session_id:
+                self.task_runtime.resume(key, up_to="stop")
+
             while True:
                 with self._voice_inbox_lock:
                     previous, cursor = self._voice_inbox_cursors.get(key, ("", 0))
@@ -1625,8 +2381,10 @@ class SayPilot:
                     text = str(event.get("text") or "").strip()
                     if not text:
                         continue
-                    if not barge_in.release(key, generation=event.get("generation", 0)):
+                    event_generation = event.get("generation", 0)
+                    if not barge_in.release(key, generation=event_generation):
                         continue
+                    self.task_runtime.release_voice_hold(key, event_generation)
                     matched = bool(event.get("matched"))
                     return {
                         "ok": bool(event.get("ok", True)),
@@ -1638,6 +2396,10 @@ class SayPilot:
                         "listening": True,
                     }
                 if kind == "session_paused":
+                    self.task_runtime.pause(
+                        key, "stop", "悬浮窗已暂停监听", invalidate=True,
+                    )
+                    self._invalidate_observation("session_paused")
                     return {
                         "ok": False, "error": "PAUSED", "paused": True,
                         "listening": False, "session": session_id,
@@ -1646,6 +2408,10 @@ class SayPilot:
 
             last = events[-1]
             if last.get("type") == "session_paused" and last.get("session") == session_id:
+                self.task_runtime.pause(
+                    key, "stop", "悬浮窗已暂停监听", invalidate=True,
+                )
+                self._invalidate_observation("session_paused")
                 return {
                     "ok": False, "error": "PAUSED", "paused": True,
                     "listening": False, "session": session_id,
@@ -1668,6 +2434,7 @@ class SayPilot:
         from .voice import auto
 
         tid = str(thread_id or "").strip() or self.voice_thread_id()
+        self.task_runtime.resume(self._session_token(), up_to="stop")
         return auto.start(
             thread_id=tid,
             language=language,
@@ -1685,7 +2452,12 @@ class SayPilot:
         """结束后台连续语音监听守护进程。"""
         from .voice import auto
 
-        return auto.stop(self.session_key, thread_id=self.voice_thread_id())
+        result = auto.stop(self.session_key, thread_id=self.voice_thread_id())
+        self.task_runtime.pause(
+            self._session_token(), "stop", "后台语音监听已停止", invalidate=True,
+        )
+        self._invalidate_observation("session_paused")
+        return result
 
     def voice_auto_status(self) -> dict[str, Any]:
         """查看后台连续语音监听的状态。"""
@@ -1693,9 +2465,421 @@ class SayPilot:
 
         return auto.status(self.session_key, thread_id=self.voice_thread_id())
 
+    def begin_task(self, goal: str) -> dict[str, Any]:
+        """开启显式任务；新指令会取消旧任务并推进会话 epoch。"""
+        if not isinstance(goal, str) or not goal.strip():
+            raise SayPilotError(ErrorCode.UNRESOLVABLE, "goal 不能为空")
+        self.interaction_monitor.observe()
+        task = self.task_runtime.begin_task(self._session_token(), goal)
+        self._invalidate_observation("task_epoch")
+        return {"ok": True, **task.to_dict()}
+
+    def task_status(self, task_id: str | None = None) -> dict[str, Any]:
+        status = self.task_runtime.status(self._session_token(), task_id)
+        persistence = self.task_runtime.persistence_status()
+        saved_path = persistence.pop("path", None)
+        persistence["path_digest"] = (
+            task_runtime.TaskRuntime.fingerprint(saved_path)[:16] if saved_path else None
+        )
+        observation = self._observation_cache.snapshot(recent=1)
+        latest_observation = observation["recent"][-1] if observation["recent"] else None
+        return {
+            "ok": True,
+            **status,
+            "diagnostics": {
+                "persistence": persistence,
+                "session": self.task_runtime.ledger.summary(self._session_token()),
+                "runtime": self.task_runtime.diagnostics(self._session_token(), task_id),
+                "latest_observation": latest_observation,
+                "observation_cache": {
+                    key: value for key, value in observation.items() if key != "recent"
+                },
+                "ocr_cache": self._ocr_cache.snapshot(),
+            },
+        }
+
+    def finish_task(self, task_id: str | None = None) -> dict[str, Any]:
+        task = self.task_runtime.finish_task(self._session_token(), task_id)
+        return {"ok": True, **task.to_dict()}
+
+    def stop_task(
+        self, task_id: str | None = None, reason: str = "user_stop",
+    ) -> dict[str, Any]:
+        task = self.task_runtime.cancel_task(
+            self._session_token(), task_id, reason or "user_stop",
+        )
+        self._invalidate_observation("task_epoch")
+        return {"ok": True, **task.to_dict()}
+
+    def confirm_action(
+        self, element_id: str | None = None, action: str = "",
+        task_id: str | None = None, uses: int = 1, ttl: float = 90.0,
+        text: str | None = None, pid: int | None = None,
+        window_id: int | None = None,
+    ) -> dict[str, Any]:
+        """为已观察目标或 quick 命令签发短期、有限次数确认票据。"""
+        target_fingerprint: str
+        record: task_runtime.HandleRecord | None = None
+        if element_id:
+            record = self._validate_runtime_handle(element_id)
+            if record is None:
+                raise SayPilotError(
+                    ErrorCode.STALE_ELEMENT, f"元素 {element_id} 没有可确认的运行时句柄",
+                    "重新调用 get_ui_tree 后再确认",
+                )
+            target_fingerprint = record.target_identity
+            window_id = record.window_id
+        elif text:
+            platform = "mac" if plat.MACOS else "win"
+            intent = instant.parse_command(text, platform=platform, browser=False)
+            if intent is None:
+                intent = instant.parse_command(text, platform=platform, browser=True)
+                if intent is not None:
+                    win = self._quick_window(pid, window_id)
+                    if not self._pid_is_browser(win.pid):
+                        raise SayPilotError(ErrorCode.UNRESOLVABLE, "quick 命令目标不是已识别的浏览器")
+                else:
+                    raise SayPilotError(ErrorCode.UNRESOLVABLE, "text 不是可确认的 quick 命令")
+            else:
+                win = self._quick_window(pid, window_id)
+            bounds = win.bounds
+            if intent.kind == "click":
+                point = coords.pointer_position()
+                if point is None:
+                    raise SayPilotError(ErrorCode.PLATFORM_UNSUPPORTED, "读取不到当前指针位置，无法确认点击目标")
+                bounds = Rect(point.x - 1.0, point.y - 1.0, 2.0, 2.0)
+            if intent.kind == "repeat":
+                raise SayPilotError(ErrorCode.UNRESOLVABLE, "再来一次需要先重新确认具体滚动命令")
+            window_id = win.window_id
+            target_fingerprint = task_runtime.TaskRuntime.fingerprint((
+                "quick-target", self._session_token(), win.pid, win.window_id,
+                intent.kind, intent.action, intent.value, intent.label,
+                bounds.to_dict(),
+            ))
+            action = intent.action
+        else:
+            raise SayPilotError(ErrorCode.UNRESOLVABLE, "确认票据需要 element_id 或 text")
+        if not action:
+            raise SayPilotError(ErrorCode.UNRESOLVABLE, "确认票据需要 action")
+        status = self.task_runtime.status(self._session_token(), task_id)
+        selected = task_id or status.get("task_id")
+        if not selected:
+            raise SayPilotError(ErrorCode.UNRESOLVABLE, "确认危险动作前必须先调用 begin_task")
+        grant = self.task_runtime.issue_confirmation(
+            self._session_token(), selected, window_id=window_id,
+            target_fingerprint=target_fingerprint, action=str(action),
+            uses=uses, ttl=ttl,
+        )
+        return {"ok": True, **grant.to_dict()}
+
+    @_voice_task
+    @_serialized
+    def verify_task(
+        self,
+        task_id: str | None = None,
+        checks: list[dict[str, Any]] | None = None,
+        pid: int | None = None,
+        window_id: int | None = None,
+        max_nodes: int | None = None,
+        max_depth: int | None = None,
+        text_limit: int | None = None,
+    ) -> dict[str, Any]:
+        """重新观察当前界面并按条件验证目标；调用方不能直接声明 checks_passed。"""
+        normalized = _normalize_task_checks(checks)
+        status = self.task_runtime.status(self._session_token(), task_id)
+        if status.get("task_id") is None:
+            raise SayPilotError(ErrorCode.UNRESOLVABLE, "当前会话还没有任务", "先调用 begin_task")
+        receipts = status.get("receipts") or []
+        receipt_windows = [
+            item.get("window_id") for item in receipts
+            if isinstance(item, dict) and isinstance(item.get("window_id"), int)
+        ]
+        if window_id is None and receipt_windows:
+            window_id = receipt_windows[-1]
+        elif window_id is not None and receipt_windows and window_id not in receipt_windows:
+            raise SayPilotError(
+                ErrorCode.STALE_EVIDENCE, "验证窗口不属于该任务的动作回执",
+                "对任务实际操作过的窗口重新观察，或开始一个绑定新窗口的任务",
+            )
+        if pid is None and window_id is None:
+            raise SayPilotError(
+                ErrorCode.UNRESOLVABLE, "验证任务需要 window_id 或 pid",
+                "传入任务目标窗口，服务端会重新观察后再判断",
+            )
+
+        started = time.perf_counter()
+        try:
+            data = self.get_ui_tree(
+                pid=pid, window_id=window_id, auto_vision=False, refresh=True,
+                max_nodes=max_nodes, max_depth=max_depth, text_limit=text_limit,
+            )
+        except SayPilotError as exc:
+            if exc.code in (ErrorCode.SESSION_RESET, ErrorCode.VOICE_INTERRUPTED):
+                raise
+            evidence = self.task_runtime.record_observation(
+                self._session_token(), kind="verification_error", pid=pid,
+                window_id=window_id, fingerprint=task_runtime.TaskRuntime.fingerprint(
+                    (str(exc.code), exc.message)
+                ), metadata={"error": str(exc.code)}, ttl=ID_TTL_SEC,
+            )
+            checks_out = [{"kind": "observation", "ok": False, "error": str(exc.code)}]
+            task = self.task_runtime.verify_task(
+                self._session_token(), task_id, evidence, False, checks_out,
+            )
+            return {
+                "ok": False, **task.to_dict(), "checks": checks_out,
+                "evidence_id": evidence.evidence_id,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+            }
+
+        observed_pid = data.get("pid", pid)
+        observed_window = data.get("window_id", window_id)
+        evidence = self.task_runtime.record_observation(
+            self._session_token(), kind="verification_snapshot",
+            pid=observed_pid, window_id=observed_window,
+            fingerprint=task_runtime.TaskRuntime.fingerprint((
+                data.get("channel"), observed_window, data.get("node_count"),
+                data.get("truncated"), data.get("roots", []),
+            )),
+            metadata={
+                "channel": data.get("channel"),
+                "truncated": bool(data.get("truncated")),
+                "node_count": data.get("node_count", 0),
+            },
+            ttl=ID_TTL_SEC,
+        )
+        usable = not (
+            data.get("error") or data.get("ghost_window") or data.get("truncated")
+        )
+        review_record: dict[str, Any] | None = None
+        if usable:
+            if normalized:
+                passed, checks_out = _evaluate_task_checks(data.get("roots") or [], normalized)
+            else:
+                decision = self.reviewer.review(
+                    str(status.get("goal") or ""), _review_observation(data),
+                )
+                review_record = decision.to_dict()
+                passed = decision.approved
+                checks_out = [{
+                    "kind": "reviewer", "ok": passed,
+                    "outcome": decision.outcome, "reason": decision.reason,
+                }]
+        else:
+            passed = False
+            checks_out = [{
+                "kind": "observation", "ok": False,
+                "error": data.get("error") or (
+                    "TRUNCATED" if data.get("truncated") else "GHOST_WINDOW"
+                ),
+            }]
+        task = self.task_runtime.verify_task(
+            self._session_token(), task_id, evidence, passed, checks_out,
+            review=review_record,
+        )
+        return {
+            "ok": passed, **task.to_dict(), "checks": checks_out,
+            "evidence_id": evidence.evidence_id,
+            "observed": {
+                "channel": data.get("channel"), "window_id": observed_window,
+                "node_count": data.get("node_count", 0),
+                "truncated": bool(data.get("truncated")),
+            },
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+        }
+
+    @staticmethod
+    def _coerce_action_result(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, ActionResult):
+            return raw.to_dict()
+        if isinstance(raw, dict):
+            return dict(raw)
+        converter = getattr(raw, "to_dict", None)
+        if callable(converter):
+            try:
+                converted = converter()
+            except Exception:  # noqa: BLE001 - 兼容测试替身与第三方结果对象
+                converted = None
+            if isinstance(converted, dict):
+                return dict(converted)
+        elapsed = getattr(raw, "elapsed_ms", 0.0)
+        change = getattr(raw, "change", None)
+        return {
+            "ok": getattr(raw, "ok", False) is True,
+            "element_id": value if isinstance((value := getattr(raw, "element_id", "")), str) else "",
+            "action": value if isinstance((value := getattr(raw, "action", "")), str) else "",
+            "channel": value if isinstance((value := getattr(raw, "channel", "")), str) else "",
+            "elapsed_ms": float(elapsed) if isinstance(elapsed, (int, float)) else 0.0,
+            "degraded": getattr(raw, "degraded", False) is True,
+            **({"uncertain": True} if getattr(raw, "uncertain", False) is True else {}),
+            **({"detail": value} if isinstance((value := getattr(raw, "detail", "")), str) and value else {}),
+            **({"change": dict(change)} if isinstance(change, dict) else {}),
+        }
+
+    def _run_task_action(
+        self,
+        *,
+        fingerprint: str,
+        call: Any,
+        task_id: str | None,
+        action_id: str | None,
+        goal: str,
+        window_id: int | None,
+        element_id: str | None,
+        action: str,
+        target_fingerprint: str | None = None,
+        before_fingerprint: str | None = None,
+        dangerous: bool = False,
+        authorized: bool = False,
+    ) -> dict[str, Any]:
+        execution, replay = self.task_runtime.begin_action(
+            self._session_token(), action_id=action_id, fingerprint=fingerprint,
+            task_id=task_id, goal=goal, window_id=window_id,
+            element_id=element_id, action=action,
+            target_fingerprint=target_fingerprint, before_fingerprint=before_fingerprint,
+            dangerous=dangerous,
+            authorized=authorized,
+        )
+        if replay is not None:
+            return replay
+        assert execution is not None
+        try:
+            with task_runtime.execution_scope(execution):
+                result = self._coerce_action_result(call())
+                return self.task_runtime.complete_action(execution, result)
+        except Exception as exc:
+            self.task_runtime.fail_action(execution, exc)
+            raise
+
+    def _validate_runtime_handle(self, element_id: str) -> task_runtime.HandleRecord | None:
+        sid = self._session_token()
+        owner = self._handle_sessions.get(element_id)
+        if owner is not None and owner != sid:
+            raise SayPilotError(
+                ErrorCode.SESSION_RESET, f"元素 {element_id} 属于另一个会话",
+                "在当前会话重新观察界面并获取新的编号",
+            )
+        try:
+            record = self.task_runtime.validate_handle(sid, element_id)
+        except SayPilotError as exc:
+            if exc.code is ErrorCode.STALE_ELEMENT:
+                self._prune_ids()
+                if "超过句柄有效期" in exc.message:
+                    raise SayPilotError(
+                        ErrorCode.STALE_ELEMENT,
+                        f"元素 {element_id} 的缓存已超过 {ID_TTL_SEC:.0f}s",
+                        "重新调用 get_ui_tree 获取最新的编号",
+                    ) from exc
+            raise
+        if (record is not None and record.pid is not None and record.channel != "cdp"
+                and element_id not in self._id_scope
+                and element_id not in self._cdp_refs):
+            self._id_scope[element_id] = (
+                (record.pid, record.window_id), time.time(),
+            )
+        if (record is not None and record.window_id is not None
+                and record.metadata.get("window_bounds") is not None):
+            try:
+                window = win_mod.get_window(record.window_id)
+            except SayPilotError as exc:
+                raise SayPilotError(
+                    ErrorCode.STALE_EVIDENCE, f"句柄 {element_id} 所属窗口已不可用",
+                    "重新观察目标窗口并获取新的编号",
+                ) from exc
+            record = self.task_runtime.validate_handle(sid, element_id, window=window)
+        return record
+
     @_voice_task
     @_serialized
     def act(
+        self,
+        element_id: str,
+        action: Action,
+        pid: int | None = None,
+        window_id: int | None = None,
+        value: str | None = None,
+        allow_risky: bool = False,
+        verify: bool = False,
+        quiet: bool = True,
+        task_id: str | None = None,
+        action_id: str | None = None,
+        confirmation_id: str | None = None,
+        _fingerprint_payload: Any = None,
+    ) -> dict[str, Any]:
+        barge_in.check()
+        fingerprint = task_runtime.TaskRuntime.fingerprint(
+            _fingerprint_payload if _fingerprint_payload is not None else (
+                "act", self._session_token(), pid, window_id, element_id,
+                str(action), value, allow_risky, verify, quiet, confirmation_id,
+            )
+        )
+        replay = self.task_runtime.replay_action(
+            self._session_token(), action_id=action_id,
+            fingerprint=fingerprint, task_id=task_id,
+        )
+        if replay is not None:
+            return replay
+        record = self._validate_runtime_handle(element_id)
+        receipt_window_id = window_id
+        if receipt_window_id is None and record is not None and record.window_id is not None:
+            # 回执记录动作真正落在哪个窗口，verify_task 才能据此重新观察。
+            # 只影响回执元数据，不改 _act_inner 收到的参数（旧路径依赖它为 None 时的判定）。
+            receipt_window_id = record.window_id
+        target_fingerprint = record.target_identity if record is not None else None
+        label = str(record.metadata.get("label", "")) if record is not None else ""
+        policy_target = {
+            "label": label,
+            "role": record.metadata.get("role", "Unknown") if record is not None else "Unknown",
+        }
+        policy_decision = policy.authorize_action(
+            policy_target, action=str(action), allow_risky=False,
+        )
+        dangerous = policy_decision.rule is not None
+        effective_allow_risky = allow_risky
+        authorized = False
+        if dangerous and allow_risky and task_id is not None:
+            if not confirmation_id:
+                raise SayPilotError(
+                    ErrorCode.RISKY_BLOCKED,
+                    "显式任务中的危险动作需要绑定 confirmation_id",
+                    "先调用 confirm_action，并只把票据用于同一窗口和目标",
+                )
+            self.task_runtime.consume_confirmation(
+                self._session_token(), confirmation_id, task_id=task_id,
+                window_id=receipt_window_id, target_fingerprint=target_fingerprint or "",
+                action=str(action),
+            )
+            authorized = True
+        if record is not None and record.channel == "cdp":
+            decision = policy.authorize_action(
+                policy_target, action=str(action), allow_risky=effective_allow_risky,
+            )
+            if decision.outcome is policy.Authorization.REFUSE:
+                raise SayPilotError(ErrorCode.MODE_BLOCKED, decision.reason, decision.hint)
+            if decision.outcome is policy.Authorization.CONFIRM:
+                raise SayPilotError(ErrorCode.RISKY_BLOCKED, decision.reason, decision.hint)
+        before_fingerprint = None
+        if record is not None and record.evidence_id:
+            evidence = self.task_runtime.evidence_for(
+                self._session_token(), record.evidence_id,
+            )
+            if evidence is not None:
+                before_fingerprint = evidence.fingerprint
+        return self._run_task_action(
+            fingerprint=fingerprint,
+            call=lambda: self._act_inner(
+                element_id, action, pid, window_id, value,
+                effective_allow_risky, verify, quiet,
+            ),
+            task_id=task_id, action_id=action_id,
+            goal=f"{action}:{element_id}", window_id=receipt_window_id,
+            element_id=element_id, action=str(action),
+            target_fingerprint=target_fingerprint, dangerous=dangerous,
+            before_fingerprint=before_fingerprint,
+            authorized=authorized or (allow_risky and task_id is None),
+        )
+
+    def _act_inner(
         self,
         element_id: str,
         action: Action,
@@ -1783,8 +2967,67 @@ VOICE_MENTION_INSTRUCTIONS = (
 
 
 def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - 需要 mcp 依赖
-    from mcp.server.mcpserver import MCPServer
-    from mcp_types import ToolAnnotations
+    try:
+        from mcp.server.mcpserver import MCPServer, Image
+        from mcp_types import ToolAnnotations
+    except ModuleNotFoundError:
+        from mcp.server.fastmcp import FastMCP as _FastMCP
+        from mcp.server.fastmcp import Image
+        from mcp.types import ToolAnnotations as _ToolAnnotations
+
+        class _ToolCallResult(list):
+            """兼容旧测试与宿主的内容列表，同时保留 MCP 序列语义。"""
+
+            is_error = False
+
+            @property
+            def content(self):
+                return self
+
+        class ToolAnnotations(_ToolAnnotations):
+            def __init__(
+                self,
+                *,
+                read_only_hint: bool | None = None,
+                destructive_hint: bool | None = None,
+                idempotent_hint: bool | None = None,
+                open_world_hint: bool | None = None,
+                **kwargs,
+            ):
+                super().__init__(
+                    readOnlyHint=read_only_hint,
+                    destructiveHint=destructive_hint,
+                    idempotentHint=idempotent_hint,
+                    openWorldHint=open_world_hint,
+                    **kwargs,
+                )
+
+            @property
+            def read_only_hint(self):
+                return self.readOnlyHint
+
+            @property
+            def destructive_hint(self):
+                return self.destructiveHint
+
+            @property
+            def idempotent_hint(self):
+                return self.idempotentHint
+
+            @property
+            def open_world_hint(self):
+                return self.openWorldHint
+
+        class MCPServer(_FastMCP):
+            def __init__(self, *, name: str, title: str | None = None, instructions: str | None = None):
+                del title
+                super().__init__(name=name, instructions=instructions)
+
+            async def call_tool(self, name: str, arguments: dict[str, Any]):
+                result = await super().call_tool(name, arguments)
+                if isinstance(result, list) and not isinstance(result, _ToolCallResult):
+                    return _ToolCallResult(result)
+                return result
 
     platform_title = "macOS 桌面自动化" if plat.MACOS else "Windows 桌面自动化"
     platform_instructions = VOICE_MENTION_INSTRUCTIONS + (
@@ -1824,7 +3067,36 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
             panel=True,
         )
         atexit.register(widget_host.stop)
-        app.middleware.append(widget_activity_middleware(widget_host))
+        widget_middleware = widget_activity_middleware(widget_host)
+        if hasattr(app, "middleware"):
+            # 旧版 MCPServer 暴露了请求中间件列表。
+            app.middleware.append(widget_middleware)
+        else:
+            # 新版 FastMCP 不再暴露该列表，包装底层 tools/call 处理器，
+            # 保持悬浮窗的会话登记与线程上下文行为。
+            from types import SimpleNamespace
+
+            from mcp.types import CallToolRequest
+
+            handlers = getattr(getattr(app, "_mcp_server", None), "request_handlers", {})
+            original_handler = handlers.get(CallToolRequest)
+            if original_handler is not None:
+                async def handle_tool_request(request):
+                    raw_meta = getattr(request.params, "meta", None)
+                    if hasattr(raw_meta, "model_dump"):
+                        raw_meta = raw_meta.model_dump(exclude_none=True)
+                    context = SimpleNamespace(
+                        method="tools/call",
+                        params={"name": request.params.name},
+                        meta=raw_meta,
+                    )
+
+                    async def call_next(_context):
+                        return await original_handler(request)
+
+                    return await widget_middleware(context, call_next)
+
+                handlers[CallToolRequest] = handle_tool_request
     cu = SayPilot(session_key=voice_session_key)
 
     def wrap(fn):
@@ -1833,7 +3105,7 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
             try:
                 return fn(*a, **kw)
             except SayPilotError as e:
-                return {"error": str(e.code), "message": e.message, "hint": e.hint}
+                return e.to_dict()
         return inner
 
     @app.tool(annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))
@@ -1845,6 +3117,291 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
     def list_windows(include_offscreen: bool = False) -> list:
         """列出可操作的窗口（窗口 ID、进程、应用名、标题、逻辑坐标边界）。"""
         return cu.list_windows(include_offscreen)
+
+    @app.tool(annotations=ToolAnnotations(read_only_hint=False, idempotent_hint=False))
+    def begin_task(goal: str) -> dict:
+        """开始一个显式任务。新任务会取消本会话旧任务并推进 epoch，使旧句柄失效。
+
+        返回 task_id、generation 和 epoch。后续 act / quick / act_sequence 可传
+        task_id 关联动作，再用 finish_task 表示动作链结束，用 verify_task 做独立复核。
+        """
+        return wrap(cu.begin_task)(goal)
+
+    @app.tool(annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))
+    def task_status(task_id: str | None = None) -> dict:
+        """查看任务状态、动作回执、证据摘要、当前 generation 与暂停来源。"""
+        return wrap(cu.task_status)(task_id)
+
+    @app.tool(annotations=ToolAnnotations(read_only_hint=False, idempotent_hint=True))
+    def finish_task(task_id: str | None = None) -> dict:
+        """结束动作链并返回 completed；它不等于目标已验证。
+
+        uncertain 或等待用户决定的任务会被拒绝。只有 verify_task 通过新观察后才能进入
+        verified。
+        """
+        return wrap(cu.finish_task)(task_id)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, idempotent_hint=False, open_world_hint=True,
+    ))
+    def verify_task(task_id: str | None = None,
+                    checks: list[dict] | None = None,
+                    pid: int | None = None,
+                    window_id: int | None = None,
+                    max_nodes: int | None = None,
+                    max_depth: int | None = None,
+                    text_limit: int | None = None) -> dict:
+        """服务端重新观察界面并验证目标；不能由调用方直接声明通过。
+
+        checks 是确定性条件列表，未提供或任一条件不满足时任务进入 blocked：
+          {"kind":"present","role":"Button","label":"已保存"}
+          {"kind":"absent","label":"未保存"}
+          {"kind":"value","role":"TextField","label":"名称","value":"报告"}
+          {"kind":"count","role":"Row","min":1,"max":3}
+        可用过滤字段为 role、label、label_contains、value、enabled、focused。
+        截图、vision 或无法得到完整语义树时不会进入 verified。
+        """
+        return wrap(cu.verify_task)(
+            task_id, checks, pid, window_id, max_nodes, max_depth, text_limit,
+        )
+
+    @app.tool(annotations=ToolAnnotations(read_only_hint=False, idempotent_hint=False))
+    def stop_task(task_id: str | None = None, reason: str = "user_stop") -> dict:
+        """取消任务并推进会话 epoch；旧任务回执不能再继续，已发送动作保持不可撤回。"""
+        return wrap(cu.stop_task)(task_id, reason)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, idempotent_hint=False,
+    ))
+    def confirm_action(element_id: str | None = None, action: str = "",
+                       task_id: str | None = None, uses: int = 1,
+                       ttl: float = 90.0, text: str | None = None,
+                       pid: int | None = None, window_id: int | None = None) -> dict:
+        """为同一任务、窗口和目标签发短期确认票据，模型不能自行生成票据。
+
+        元素动作传 element_id 和 action。quick 动作传完全相同的 text，并可传 pid 或
+        window_id。返回的 confirmation_id 只允许在原任务和原目标上使用有限次数。
+        """
+        return wrap(cu.confirm_action)(
+            element_id=element_id, action=action, task_id=task_id,
+            uses=uses, ttl=ttl, text=text, pid=pid, window_id=window_id,
+        )
+
+    # Android 手机控制面：设备作用域、截图证据、用户确认、任务回执与审计。
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=True, idempotent_hint=True, open_world_hint=True,
+    ))
+    def phone_list_devices() -> dict:
+        """列出 ADB 可见的 Android 设备（serial、连接方式和授权状态）。
+
+        多设备时每次手机操作都必须显式传 device_serial，不会自动选择默认设备。
+        未授权、离线和设备不存在会返回不同的稳定错误码。
+        """
+        return wrap(cu.phone.list_devices)()
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=True, idempotent_hint=False, open_world_hint=True,
+    ))
+    def phone_screenshot(device_serial: str, session_id: str | None = None):
+        """截取 Android 设备屏幕并返回 [图片, 证据元数据]。
+
+        capture_id 绑定当前任务、epoch、设备状态、旋转、前台应用和 TTL。
+        锁屏、屏幕关闭、FLAG_SECURE 或几乎全黑时拒绝建立证据。先 begin_task，
+        截图后由用户明确确认，再执行 phone_tap / phone_swipe / phone_input_text。
+        任何手机动作成功后旧截图证据立即失效，必须重新截图和确认。
+        传入 session_id 时，截图同时成为该模型驱动会话的唯一新鲜证据；重启、
+        新指令或动作之后都必须重新截图。
+        """
+        out = wrap(cu.phone.screenshot)(device_serial, session_id=session_id)
+        if isinstance(out, dict) and "error" in out:
+            return out
+        raw = out.pop("bytes")
+        return [Image(data=raw, format="png"), out]
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False,
+        open_world_hint=True,
+    ))
+    def phone_start_session(device_serial: str, instruction: str,
+                            max_steps: int = 8, ttl_s: float = 300.0) -> dict:
+        """为 Android 设备建立有预算的模型驱动会话。
+
+        指令正文只计算长度和 sha256 摘要，不写入状态、审计或工具结果。会话绑定
+        显式设备、任务、epoch 与 generation；每次动作仍需用户通过 phone_confirm
+        签发票据。先开始会话，再用 phone_screenshot(session_id=...) 获取新鲜截图。
+        """
+        return wrap(cu.phone.start_session)(
+            device_serial, instruction, max_steps=max_steps, ttl_s=ttl_s,
+        )
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False,
+        open_world_hint=True,
+    ))
+    def phone_send_instruction(session_id: str, instruction: str) -> dict:
+        """向活动 Android 会话提交新的用户指令并推进 revision。
+
+        新指令不会重置已消耗的步骤预算或延长 TTL，并立即让旧截图证据失效。
+        uncertain 会话不能通过新指令恢复，必须先由用户显式取消或决定下一步。
+        """
+        return wrap(cu.phone.send_instruction)(session_id, instruction)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=True, idempotent_hint=True, open_world_hint=True,
+    ))
+    def phone_session_status(session_id: str | None = None) -> dict:
+        """查看当前或指定 Android 会话的状态、预算、TTL 与新鲜截图状态。
+
+        不返回原始指令或截图像素。状态会同步任务取消、完成、epoch/generation
+        变化、TTL 到期与 uncertain 结果。
+        """
+        return wrap(cu.phone.session_status)(session_id)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=True,
+        open_world_hint=True,
+    ))
+    def phone_session_step(session_id: str, action_id: str, action: str,
+                           capture_id: str | None = None,
+                           x: int | None = None, y: int | None = None,
+                           x2: int | None = None, y2: int | None = None,
+                           duration_ms: int = 300, text: str | None = None,
+                           nav: str | None = None, package: str | None = None,
+                           confirmation_id: str | None = None) -> dict:
+        """在 Android 会话内执行一个受预算约束的手机步骤。
+
+        action 使用 phone_tap / phone_swipe / phone_input_text / phone_nav /
+        phone_launch_app。执行前必须有同一会话的新鲜截图，且底层 phone_confirm
+        票据仍绑定当前设备、任务、证据和全部参数。action_id 是稳定幂等键：相同
+        参数重放原结果且不重复执行，换参数会报 IDEMPOTENCY_CONFLICT。
+        """
+        return wrap(cu.phone.session_step)(
+            session_id, action_id, action, capture_id=capture_id,
+            x=x, y=y, x2=x2, y2=y2, duration_ms=duration_ms,
+            text=text, nav=nav, package=package, confirmation_id=confirmation_id,
+        )
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=True,
+        open_world_hint=True,
+    ))
+    def phone_cancel_session(session_id: str) -> dict:
+        """取消 Android 会话并使当前任务、截图证据和后续步骤失效。"""
+        return wrap(cu.phone.cancel_session)(session_id)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False,
+        open_world_hint=True,
+    ))
+    def phone_confirm(device_serial: str, action: str, capture_id: str | None = None,
+                      x: int | None = None, y: int | None = None,
+                      x2: int | None = None, y2: int | None = None,
+                      duration_ms: int = 300, package: str | None = None,
+                      text: str | None = None, nav: str | None = None,
+                      task_id: str | None = None, uses: int = 1,
+                      ttl: float = 90.0) -> dict:
+        """用户明确确认后，为一次 Android 动作签发短期、有限次数确认票据。
+
+        模型不能自行调用或生成票据。action 必须是 phone_tap / phone_swipe /
+        phone_input_text / phone_nav / phone_launch_app，并传入随后动作使用的完整参数：
+        tap/swipe/input 传 capture_id（以及坐标、duration_ms 或 text）；nav 传
+        nav=back|home|recents|notification；launch_app 传白名单内的 package。
+        票据绑定当前任务、会话 epoch、设备、截图证据（或设备状态指纹）和全部参数；
+        设备状态、前台应用、旋转或证据变化后票据不再匹配。
+        """
+        return wrap(cu.phone.confirm)(
+            device_serial, action, capture_id=capture_id, x=x, y=y, x2=x2, y2=y2,
+            duration_ms=duration_ms, package=package, text=text, nav=nav,
+            task_id=task_id, uses=uses, ttl=ttl,
+        )
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False,
+        open_world_hint=True,
+    ))
+    def phone_tap(device_serial: str, capture_id: str, x: int, y: int,
+                  task_id: str | None = None, action_id: str | None = None,
+                  confirmation_id: str | None = None) -> dict:
+        """点击 Android 截图上的像素坐标（左上角原点）。
+
+        必须提供 phone_confirm 签发的 confirmation_id；没有票据会被拒绝。
+        坐标越界、截图过期或设备状态变化都会被拒绝，成功后旧截图证据立即失效。
+        同一 action_id 在同一设备、截图和参数上重放原回执，不会重复点击。
+        """
+        return wrap(cu.phone.tap)(
+            device_serial, capture_id, x, y, task_id=task_id,
+            action_id=action_id, confirmation_id=confirmation_id,
+        )
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False,
+        open_world_hint=True,
+    ))
+    def phone_swipe(device_serial: str, capture_id: str, x: int, y: int,
+                    x2: int, y2: int, duration_ms: int = 300,
+                    task_id: str | None = None, action_id: str | None = None,
+                    confirmation_id: str | None = None) -> dict:
+        """在 Android 截图上从 (x, y) 滑到 (x2, y2)，duration_ms 范围 1..10000。
+
+        必须提供 phone_confirm 签发的 confirmation_id，票据绑定截图、两端坐标和时长。
+        起点或终点越界、截图过期或设备状态变化都会拒绝；成功后旧截图证据失效。
+        """
+        return wrap(cu.phone.swipe)(
+            device_serial, capture_id, x, y, x2, y2, duration_ms,
+            task_id=task_id, action_id=action_id, confirmation_id=confirmation_id,
+        )
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False,
+        open_world_hint=True,
+    ))
+    def phone_input_text(device_serial: str, capture_id: str, text: str,
+                         task_id: str | None = None, action_id: str | None = None,
+                         confirmation_id: str | None = None) -> dict:
+        """向 Android 当前焦点输入文本，必须提供 phone_confirm 签发的 confirmation_id。
+
+        当前 ADB 后端只支持可打印 ASCII（最多 500 字符），拒绝换行、控制字符和非 ASCII。
+        文本不写入审计或回执正文，只返回长度与 sha256 摘要。成功后旧截图证据失效。
+        """
+        return wrap(cu.phone.input_text)(
+            device_serial, capture_id, text, task_id=task_id,
+            action_id=action_id, confirmation_id=confirmation_id,
+        )
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False,
+        open_world_hint=True,
+    ))
+    def phone_nav(device_serial: str, nav: str,
+                  task_id: str | None = None, action_id: str | None = None,
+                  confirmation_id: str | None = None) -> dict:
+        """执行 Android 系统导航：back / home / recents / notification。
+
+        必须提供 phone_confirm(action="phone_nav", nav=...) 签发的 confirmation_id。
+        票据绑定确认时的设备状态指纹；锁屏、息屏、旋转或前台应用变化后拒绝执行。
+        """
+        return wrap(cu.phone.nav)(
+            device_serial, nav, task_id=task_id, action_id=action_id,
+            confirmation_id=confirmation_id,
+        )
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False,
+        open_world_hint=True,
+    ))
+    def phone_launch_app(device_serial: str, package: str,
+                         task_id: str | None = None, action_id: str | None = None,
+                         confirmation_id: str | None = None) -> dict:
+        """启动 Android 应用，必须提供 phone_confirm 签发的 confirmation_id。
+
+        package 必须通过 SAY_PILOT_ANDROID_ALLOWED_PACKAGES 配置的白名单；
+        未配置白名单时所有应用启动都会被拒绝。票据绑定确认时的设备状态指纹。
+        """
+        return wrap(cu.phone.launch_app)(
+            device_serial, package, task_id=task_id, action_id=action_id,
+            confirmation_id=confirmation_id,
+        )
+
 
     # 注解不是给模型看的（那靠 docstring），是给宿主的权限层看的：
     # 只读的观察类工具被自动放行，而 act / register_points 这类会改变界面
@@ -1876,8 +3433,6 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         img = out.get("image_path") if isinstance(out, dict) else None
         if not img:
             return out
-        from mcp.server.mcpserver import Image
-
         # image_path 只是传输用的内部字段，不对外暴露：同时给出路径与图片二进制
         # 会让模型困惑该用哪个，也可能误导它去读本地文件。
         meta = {k: v for k, v in out.items() if k != "image_path"}
@@ -1891,7 +3446,9 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
     def act(element_id: str, action: str, pid: int | None = None,
             window_id: int | None = None, value: str | None = None,
             allow_risky: bool = False, verify: bool = False,
-            quiet: bool = True) -> dict:
+            quiet: bool = True, task_id: str | None = None,
+            action_id: str | None = None,
+            confirmation_id: str | None = None) -> dict:
         """对元素执行动作。
 
         语义动作（走 AX，无系统输入事件，**不需要前台**）：
@@ -1933,15 +3490,20 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         changed=false 且 suspect=no_visible_change 说明点下去了但界面没动
         （元素失效、被遮挡或点偏），应重取树而不是直接重试。
         """
-        return wrap(cu.act)(element_id, action, pid, window_id, value,
-                            allow_risky, verify, quiet)
+        return wrap(cu.act)(
+            element_id, action, pid=pid, window_id=window_id, value=value,
+            allow_risky=allow_risky, verify=verify, quiet=quiet,
+            task_id=task_id, action_id=action_id, confirmation_id=confirmation_id,
+        )
 
     @app.tool(annotations=ToolAnnotations(
         read_only_hint=False, destructive_hint=True, idempotent_hint=False
     ))
     def quick(text: str, pid: int | None = None, window_id: int | None = None,
               allow_risky: bool = False, quiet: bool = True,
-              verify: bool = False) -> dict:
+              verify: bool = False, task_id: str | None = None,
+              action_id: str | None = None,
+              confirmation_id: str | None = None) -> dict:
         """本地快命令：一句固定句式直接执行，**不调用任何模型**。
 
         适合「向下滚动三行」「按 cmd+f」「双击」「输入：你好」这类明确动作，
@@ -1960,7 +3522,10 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         执行走与 act 完全相同的安全检查：危险词拦截（RISKY_BLOCKED）、前台校验、
         坐标边界、Windows 键入落点校验与审计；allow_risky 默认 false。
         """
-        return wrap(cu.quick)(text, pid, window_id, allow_risky, quiet, verify)
+        return wrap(cu.quick)(
+            text, pid, window_id, allow_risky, quiet, verify,
+            task_id=task_id, action_id=action_id, confirmation_id=confirmation_id,
+        )
 
     @app.tool(annotations=ToolAnnotations(
         read_only_hint=False, destructive_hint=True, idempotent_hint=False
@@ -1969,7 +3534,11 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
                      verify: bool = False, quiet: bool = True,
                      stop_on_error: bool = True,
                      observe_window_id: int | None = None,
-                     observe_query: str | None = None) -> dict:
+                     observe_query: str | None = None,
+                     task_id: str | None = None,
+                     action_id: str | None = None,
+                     confirmation_id: str | None = None,
+                     check_steps: bool = False) -> dict:
         """一次调用顺序执行多步动作，每步仍走 act / quick 的完整校验。
 
         每步可用以下任一形式。精确定位仅支持 press/focus/set_value，标题与角色须唯一匹配。
@@ -1981,8 +3550,11 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         传 observe_window_id 时，动作结束后附带一次 get_ui_tree（可用
         observe_query 收窄）作为新的界面快照，替代单独的「做一步、看一眼」往返。
         """
-        return wrap(cu.act_sequence)(steps, allow_risky, verify, quiet,
-                                     stop_on_error, observe_window_id, observe_query)
+        return wrap(cu.act_sequence)(
+            steps, allow_risky, verify, quiet, stop_on_error,
+            observe_window_id, observe_query, task_id, action_id, confirmation_id,
+            check_steps,
+        )
 
     @app.tool(annotations=ToolAnnotations(
         read_only_hint=False, destructive_hint=True, idempotent_hint=False,
@@ -2103,8 +3675,6 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         fmt 只接受 png / jpeg / jpg / tiff。tiff 会被推断成 application/octet-stream，
         模型看不到图，仅适合本地留存。
         """
-        from mcp.server.mcpserver import Image
-
         meta = wrap(cu.screenshot)(window_id, fmt, max_dimension)
         if isinstance(meta, dict) and "error" in meta:
             return meta
@@ -2142,7 +3712,31 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
 
 
 def main() -> None:  # pragma: no cover
-    build_server(enable_voice_widget=True).run()
+    parser = argparse.ArgumentParser(description="say-pilot MCP server")
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http", "websocket"),
+        default="stdio",
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    if args.transport == "stdio":
+        server = build_server(enable_voice_widget=True)
+        server.run()
+        return
+    if args.host not in ("127.0.0.1", "::1"):
+        raise SystemExit("本地 transport 只允许绑定 127.0.0.1 或 ::1")
+    server = build_server(enable_voice_widget=True)
+    import uvicorn
+
+    transport_app = (
+        WebSocketMCPApp(server)
+        if args.transport == "websocket"
+        else server.streamable_http_app()
+    )
+    app = LoopbackASGIMiddleware(transport_app)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":  # pragma: no cover

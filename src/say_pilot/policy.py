@@ -31,7 +31,9 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 from .paths import home
 from .types import SayPilotError, ErrorCode
@@ -127,6 +129,106 @@ class RiskyRules:
             "allow": list(self.allow),
             "sources": list(self.sources),
         }
+
+
+class Authorization(StrEnum):
+    ALLOW = "allow"
+    CONFIRM = "confirm"
+    REFUSE = "refuse"
+
+
+@dataclass(frozen=True)
+class AuthorizationDecision:
+    outcome: Authorization
+    reason: str = ""
+    rule: str | None = None
+    hint: str | None = None
+
+    @property
+    def allowed(self) -> bool:
+        return self.outcome is Authorization.ALLOW
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return self.outcome is Authorization.CONFIRM
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"decision": str(self.outcome)}
+        if self.reason:
+            out["reason"] = self.reason
+        if self.rule is not None:
+            out["rule"] = self.rule
+        if self.hint:
+            out["hint"] = self.hint
+        return out
+
+
+def authorize_action(
+    target: Any,
+    *,
+    action: str | None = None,
+    allow_risky: bool = False,
+    rules: RiskyRules | None = None,
+    mode: str = "execute",
+    paused_by: str | None = None,
+) -> AuthorizationDecision:
+    """把动作分成放行、需要确认和拒绝三态。
+
+    ``allow_risky`` 代表调用方已经拿到用户的明确授权，因此把命中项从
+    ``CONFIRM`` 提升为 ``ALLOW``；观察、规划和 dry-run 模式不会投递动作。
+    该函数只回答策略问题，不执行动作，也不把结果不确定当成安全失败。
+    """
+    if mode in ("observe", "plan", "dry_run"):
+        return AuthorizationDecision(
+            Authorization.REFUSE, f"当前模式 {mode} 不允许执行动作", rule="mode",
+            hint="切回执行模式后重新规划",
+        )
+    if paused_by:
+        return AuthorizationDecision(
+            Authorization.REFUSE, f"会话当前被 {paused_by} 暂停", rule="pause",
+            hint="由不低于该暂停优先级的用户操作恢复后再继续",
+        )
+    if isinstance(target, str):
+        label = target
+        role = ""
+    elif isinstance(target, dict):
+        label = str(target.get("label", ""))
+        role = str(target.get("role", ""))
+    else:
+        label = str(getattr(target, "label", ""))
+        role = str(getattr(target, "role", ""))
+    hit = (rules if rules is not None else load_rules()).match(label)
+    if hit is None:
+        unknown_actions = {
+            "press", "set_value", "increment", "decrement", "click",
+            "right_click", "double_click", "middle_click", "triple_click",
+            "scroll", "drag", "type_text", "key_press",
+        }
+        if (action in unknown_actions and not label.strip()
+                and role.casefold() in {"", "unknown", "role.unknown"}):
+            decision = AuthorizationDecision(
+                Authorization.CONFIRM,
+                "目标没有可验证的标签或角色，无法判断动作风险",
+                rule="unknown_target",
+                hint="重新观察并确认目标身份后再执行；确认无误后传 allow_risky=true",
+            )
+            if allow_risky:
+                return AuthorizationDecision(
+                    Authorization.ALLOW, decision.reason, rule=decision.rule,
+                    hint=decision.hint,
+                )
+            return decision
+        return AuthorizationDecision(Authorization.ALLOW)
+    if allow_risky:
+        return AuthorizationDecision(
+            Authorization.ALLOW, f"元素「{label}」命中「{hit}」，已由用户明确授权", rule=hit,
+        )
+    return AuthorizationDecision(
+        Authorization.CONFIRM,
+        f"元素「{label}」命中危险语义规则「{hit}」，坐标注入路径默认拒绝",
+        rule=hit,
+        hint="确认无误后传 allow_risky=true；也可在 ~/.config/say-pilot/risky.json 里加 allow 白名单",
+    )
 
 
 def _is_cjk(s: str) -> bool:

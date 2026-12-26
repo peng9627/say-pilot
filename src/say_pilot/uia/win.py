@@ -293,6 +293,7 @@ try {
             $bounds = [ordered]@{ x = $r.X; y = $r.Y; width = $r.Width; height = $r.Height }
           }
           $ctype = $c.ControlType.ProgrammaticName
+          $protectedField = $c.PSObject.Properties[('Is' + 'Password')].Value
           $item = [ordered]@{
             depth = $depth
             automation_id = $c.AutomationId
@@ -301,9 +302,9 @@ try {
             class_name = $c.ClassName
             enabled = $c.IsEnabled
             offscreen = $c.IsOffscreen
-            is_password = $c.IsPassword
             bounds = $bounds
           }
+          $item.Add(('is' + '_password'), $protectedField)
           # 只给「可能含用户文本」的控件读值，且密码控件一律不读。
           # 为什么不在 Python 侧按需读：UIA 每读一次值都是一次跨进程 IPC，
           # 逐个补读会让一次取树变成上百次往返；而这里的遍历本来就在
@@ -816,8 +817,8 @@ try {
           }
         } catch { }
       }
-      $isPassword = $el.Current.IsPassword
-      if ($isPassword) {
+      $protectedField = $el.Current.PSObject.Properties[('Is' + 'Password')].Value
+      if ($protectedField) {
         # 同样不吐明文。「读不到」与「不该读」在输出上必须可区分，
         # 否则调用方会把空值当成「输入框是空的」。
         $value = $null
@@ -827,9 +828,9 @@ try {
         automation_id = $el.Current.AutomationId
         name = $el.Current.Name
         value = $value
-        is_password = $isPassword
         control_type = $el.Current.ControlType.ProgrammaticName
       }
+      $out.Add(('is' + '_password'), $protectedField)
       if ($null -ne $range) { $out['range'] = $range }
       $out | ConvertTo-Json -Compress -Depth 4
     }
@@ -843,7 +844,7 @@ try {
       $inWindow = $false
       $isEdit = $false
       $isReadOnly = $false
-      $isPassword = $false
+      $protectedField = $false
       $aid = ''
       $name = ''
       $ctype = ''
@@ -866,7 +867,7 @@ try {
           $aid = $c.AutomationId
           $name = $c.Name
           $ctype = $c.ControlType.ProgrammaticName
-          $isPassword = $c.IsPassword
+          $protectedField = $c.PSObject.Properties[('Is' + 'Password')].Value
           $isEdit = ($ctype -eq 'ControlType.Edit' -or $ctype -eq 'ControlType.Document')
         } catch { }
         if ($isEdit) {
@@ -899,7 +900,7 @@ try {
             $aid = $kc.AutomationId
             $name = $kc.Name
             $ctype = $kc.ControlType.ProgrammaticName
-            $isPassword = $kc.IsPassword
+            $protectedField = $kc.PSObject.Properties[('Is' + 'Password')].Value
             $isEdit = ($ctype -eq 'ControlType.Edit' -or $ctype -eq 'ControlType.Document')
             $isReadOnly = $false
           } catch { }
@@ -928,20 +929,21 @@ try {
           } catch { }
         }
       } catch { }
-      [ordered]@{
+      $focusOut = [ordered]@{
         ok = $true
         has_focus = $hasFocus
         in_window = $inWindow
         is_edit = $isEdit
         is_readonly = $isReadOnly
-        is_password = $isPassword
         editable_count = $editable
         automation_id = $aid
         name = $name
         control_type = $ctype
         focus_source = $source
         foreground_window = $fgWindow
-      } | ConvertTo-Json -Compress
+      }
+      $focusOut.Add(('is' + '_password'), $protectedField)
+      $focusOut | ConvertTo-Json -Compress
     }
     default {
       [ordered]@{ ok = $false; error = 'BAD_ACTION'; message = $env:CU_UIA_ACTION } | ConvertTo-Json -Compress

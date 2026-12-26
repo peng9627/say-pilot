@@ -162,3 +162,122 @@ def test_max_rounds_stops_the_loop():
 def test_long_tool_result_is_truncated_with_guidance():
     text = _encode_result({"roots": ["x" * 100]}, limit=50)
     assert len(text) < 300 and "截断" in text and "query" in text
+
+
+def test_agent_binds_task_and_action_ids_when_runtime_supports_tasks():
+    class TaskCu(FakeCu):
+        session_key = "agent-task"
+
+        def __init__(self):
+            super().__init__()
+            self.task = {"task_id": "task-1", "generation": 4, "state": "planning"}
+
+        def begin_task(self, goal):
+            self.calls.append(("begin_task", {"goal": goal}))
+            return dict(self.task)
+
+        def task_status(self, task_id=None):
+            return dict(self.task)
+
+        def verify_task(self, task_id=None, **kwargs):
+            self.calls.append(("verify_task", {"task_id": task_id, **kwargs}))
+            self.task["state"] = "verified"
+            return dict(self.task)
+
+        def finish_task(self, task_id=None):
+            self.calls.append(("finish_task", {"task_id": task_id}))
+            self.task["state"] = "completed"
+            return dict(self.task)
+
+    cu = TaskCu()
+    client = FakeClient([
+        {"content": "", "tool_calls": [
+            _tool_call("call-act", "act", '{"element_id":"e1","action":"press"}'),
+        ]},
+        {"content": "已完成动作", "tool_calls": []},
+    ])
+
+    out = Agent(cu, client).run("点保存")
+
+    assert out["task_id"] == "task-1"
+    assert out["task_state"] == "completed"
+    act_calls = [item for item in cu.calls if item[0] == "act"]
+    assert act_calls[0][1]["task_id"] == "task-1"
+    assert act_calls[0][1]["action_id"] == "call-act"
+    assert not [item for item in cu.calls if item[0] == "verify_task"]
+    assert [item for item in cu.calls if item[0] == "finish_task"]
+
+
+def test_agent_does_not_finish_task_for_unmatched_quick_command():
+    class TaskCu(FakeCu):
+        session_key = "agent-no-action"
+
+        def __init__(self):
+            super().__init__()
+            self.task = {"task_id": "task-no-action", "generation": 1, "state": "planning"}
+
+        def begin_task(self, goal):
+            return dict(self.task)
+
+        def task_status(self, task_id=None):
+            return dict(self.task)
+
+        def finish_task(self, task_id=None):
+            self.calls.append(("finish_task", {"task_id": task_id}))
+            self.task["state"] = "completed"
+            return dict(self.task)
+
+    cu = TaskCu()
+    client = FakeClient([{"content": "需要更多信息", "tool_calls": []}])
+
+    out = Agent(cu, client).run("帮我处理一个复杂任务")
+
+    assert out["task_id"] == "task-no-action"
+    assert not [item for item in cu.calls if item[0] == "finish_task"]
+
+
+def test_agent_passes_explicit_verify_task_and_only_then_finishes_verified_task():
+    class TaskCu(FakeCu):
+        session_key = "agent-verify"
+
+        def __init__(self):
+            super().__init__()
+            self.task = {"task_id": "task-verify", "generation": 2, "state": "planning"}
+
+        def begin_task(self, goal):
+            return dict(self.task)
+
+        def task_status(self, task_id=None):
+            return dict(self.task)
+
+        def act(self, **kwargs):
+            self.calls.append(("act", kwargs))
+            return {"ok": True}
+
+        def verify_task(self, task_id=None, **kwargs):
+            self.calls.append(("verify_task", {"task_id": task_id, **kwargs}))
+            self.task["state"] = "verified"
+            return dict(self.task)
+
+        def finish_task(self, task_id=None):
+            self.calls.append(("finish_task", {"task_id": task_id}))
+            return dict(self.task)
+
+    cu = TaskCu()
+    client = FakeClient([
+        {"content": "", "tool_calls": [
+            _tool_call("call-act", "act", '{"element_id":"e1","action":"press"}'),
+        ]},
+        {"content": "", "tool_calls": [
+            _tool_call("call-verify", "verify_task", '{"checks":[{"kind":"present","filters":{"role":"button"}}]}'),
+        ]},
+        {"content": "已核验", "tool_calls": []},
+    ])
+
+    out = Agent(cu, client).run("点保存并确认完成")
+
+    verify_calls = [item for item in cu.calls if item[0] == "verify_task"]
+    assert verify_calls and verify_calls[0][1]["task_id"] == "task-verify"
+    assert verify_calls[0][1]["checks"][0]["kind"] == "present"
+    assert out["task_state"] == "verified"
+    assert [item for item in cu.calls if item[0] == "finish_task"]

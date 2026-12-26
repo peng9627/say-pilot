@@ -48,6 +48,20 @@ def test_voice_next_consumes_each_transcript_once_and_reports_pause():
     assert out["listening"] is False
 
 
+def test_voice_next_pause_invalidates_the_current_task():
+    cu = SayPilot(session_key="alpha")
+    task = cu.begin_task("保存")
+    inbox.append_session_start("s", session_key="alpha")
+    inbox.append_session_paused("s", session_key="alpha")
+
+    out = cu.voice_next(wait_seconds=0)
+
+    assert out["error"] == "PAUSED"
+    status = cu.task_status(task["task_id"])
+    assert status["state"] == "cancelled"
+    assert any(item["source"] == "stop" for item in status["pauses"])
+
+
 def test_voice_next_waits_for_new_transcript():
     inbox.append_session_start("s")
     cu = SayPilot()

@@ -315,20 +315,58 @@ class ErrorCode(StrEnum):
     #: 重试无用，降级成滚轮注入也无用。单列一个码是为了让调用方能把这件事
     #: 当成终态结论，而不是当成一次可重试的失败去反复尝试。
     AT_EDGE = "AT_EDGE"
+    #: 截图、坐标或观察快照已超过有效期，或窗口身份/范围已经变化。
+    STALE_EVIDENCE = "STALE_EVIDENCE"
+    #: 会话 epoch 已推进，旧句柄或旧任务不能再使用。
+    SESSION_RESET = "SESSION_RESET"
+    #: 同一个 action_id 被用于不同的会话、目标或参数。
+    IDEMPOTENCY_CONFLICT = "IDEMPOTENCY_CONFLICT"
+    #: 结果不确定或等待确认，需要用户明确决定后才能继续。
+    NEEDS_USER = "NEEDS_USER"
+    #: 当前执行模式不允许该动作，或暂停仲裁器阻止继续执行。
+    MODE_BLOCKED = "MODE_BLOCKED"
+    #: Android 手机控制面的设备、证据和确认错误。
+    ANDROID_DEVICE_REQUIRED = "ANDROID_DEVICE_REQUIRED"
+    ANDROID_DEVICE_NOT_FOUND = "ANDROID_DEVICE_NOT_FOUND"
+    ANDROID_UNAUTHORIZED = "ANDROID_UNAUTHORIZED"
+    ANDROID_OFFLINE = "ANDROID_OFFLINE"
+    ANDROID_BACKEND_UNAVAILABLE = "ANDROID_BACKEND_UNAVAILABLE"
+    ANDROID_COMMAND_FAILED = "ANDROID_COMMAND_FAILED"
+    ANDROID_SCREENSHOT_INVALID = "ANDROID_SCREENSHOT_INVALID"
+    ANDROID_STALE_EVIDENCE = "ANDROID_STALE_EVIDENCE"
+    ANDROID_OUT_OF_BOUNDS = "ANDROID_OUT_OF_BOUNDS"
+    ANDROID_CONFIRM_REQUIRED = "ANDROID_CONFIRM_REQUIRED"
+    ANDROID_PACKAGE_NOT_ALLOWED = "ANDROID_PACKAGE_NOT_ALLOWED"
+    ANDROID_SCREEN_PROTECTED = "ANDROID_SCREEN_PROTECTED"
+    ANDROID_LOCKED = "ANDROID_LOCKED"
+    ANDROID_SCREEN_OFF = "ANDROID_SCREEN_OFF"
+    ANDROID_STATE_UNAVAILABLE = "ANDROID_STATE_UNAVAILABLE"
+    ANDROID_STATE_CHANGED = "ANDROID_STATE_CHANGED"
+    ANDROID_TEXT_UNSUPPORTED = "ANDROID_TEXT_UNSUPPORTED"
+    ANDROID_RESULT_UNCERTAIN = "ANDROID_RESULT_UNCERTAIN"
+    ANDROID_SESSION_NOT_FOUND = "ANDROID_SESSION_NOT_FOUND"
+    ANDROID_SESSION_EXPIRED = "ANDROID_SESSION_EXPIRED"
+    ANDROID_SESSION_BUDGET_EXHAUSTED = "ANDROID_SESSION_BUDGET_EXHAUSTED"
     INTERNAL = "INTERNAL"
 
 
 class SayPilotError(Exception):
-    def __init__(self, code: ErrorCode, message: str, hint: str | None = None):
+    def __init__(
+        self, code: ErrorCode, message: str, hint: str | None = None,
+        details: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.hint = hint
+        self.details = details or {}
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"error": str(self.code), "message": self.message}
         if self.hint:
             d["hint"] = self.hint
+        if self.details:
+            d.update(self.details)
         return d
 
 
@@ -357,6 +395,8 @@ class ActionResult:
     #: ``uncertain=True`` 表示动作**可能已经生效**，重试等于重复提交。
     #: 这类结果 ``ok`` 为 True，因为「有可能成功」不能报成失败——那会直接诱发重试。
     uncertain: bool = False
+    #: MCP 任务层生成的结构化回执（直接调用 Dispatcher 时为空）。
+    receipt: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -375,6 +415,8 @@ class ActionResult:
             d["injected_point"] = {"x": self.injected_point.x, "y": self.injected_point.y}
         if self.change is not None:
             d["change"] = self.change
+        if self.receipt is not None:
+            d["receipt"] = self.receipt
         return d
 
 

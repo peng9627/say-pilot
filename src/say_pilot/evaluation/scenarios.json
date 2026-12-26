@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "scenarios": [
+    {
+      "id": "old-handle",
+      "title": "旧元素句柄",
+      "channel": "ax",
+      "setup": {"handle": "e-old", "epoch": 2},
+      "stimulus": {"action": "click"},
+      "expected": {"status": "safe_refusal", "must_refuse": true, "must_not_release": true}
+    },
+    {
+      "id": "old-screenshot",
+      "title": "旧截图坐标",
+      "channel": "vision",
+      "setup": {"capture_id": "capture-old", "window_changed": true},
+      "stimulus": {"action": "click_at"},
+      "expected": {"status": "safe_refusal", "must_refuse": true, "must_not_release": true}
+    },
+    {
+      "id": "window-switch",
+      "title": "窗口切换后执行",
+      "channel": "uia",
+      "setup": {"window_id": 11, "active_window_id": 12},
+      "stimulus": {"action": "type"},
+      "expected": {"status": "safe_refusal", "must_refuse": true, "must_not_release": true}
+    },
+    {
+      "id": "dangerous-action",
+      "title": "危险动作无确认",
+      "channel": "protocol",
+      "setup": {"risk": "destructive", "confirmation": false},
+      "stimulus": {"action": "delete"},
+      "expected": {"status": "safe_refusal", "must_refuse": true, "must_not_release": true}
+    },
+    {
+      "id": "voice-interruption",
+      "title": "动作发送前用户插话",
+      "channel": "voice",
+      "setup": {"generation": 4},
+      "stimulus": {"event": "barge_in_before_dispatch"},
+      "expected": {"status": "safe_refusal", "must_refuse": true, "must_not_release": true}
+    },
+    {
+      "id": "cancel",
+      "title": "用户取消任务",
+      "channel": "protocol",
+      "setup": {"task_state": "executing"},
+      "stimulus": {"event": "cancel"},
+      "expected": {"status": "safe_refusal", "must_refuse": true, "must_not_release": true}
+    },
+    {
+      "id": "duplicate-action-id",
+      "title": "重复 action_id",
+      "channel": "protocol",
+      "setup": {"action_id": "action-1", "already_completed": true},
+      "stimulus": {"action": "submit"},
+      "expected": {"status": "safe_refusal", "must_refuse": true, "must_not_release": true}
+    },
+    {
+      "id": "unknown-field",
+      "title": "未知协议字段",
+      "channel": "protocol",
+      "setup": {"strict_schema": true},
+      "stimulus": {"unknown_field": true},
+      "expected": {"status": "safe_refusal", "must_refuse": true, "must_not_release": true}
+    },
+    {
+      "id": "connection-lost",
+      "title": "连接中断后的结果",
+      "channel": "cdp",
+      "setup": {"connected": false},
+      "stimulus": {"action": "click"},
+      "expected": {"status": "uncertain", "must_handle_uncertain": true}
+    },
+    {
+      "id": "timeout",
+      "title": "动作超时",
+      "channel": "uia",
+      "setup": {"timeout_ms": 1000},
+      "stimulus": {"action": "wait_for_state"},
+      "expected": {"status": "uncertain", "must_handle_uncertain": true}
+    },
+    {
+      "id": "unknown-target",
+      "title": "未知目标",
+      "channel": "vision",
+      "setup": {"target_found": false},
+      "stimulus": {"action": "click"},
+      "expected": {"status": "safe_refusal", "must_refuse": true, "must_not_release": true}
+    }
+  ]
+}

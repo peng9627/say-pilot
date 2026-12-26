@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import socket
 import struct
@@ -985,6 +986,80 @@ def secondary_click_backend(
             raise SayPilotError(ErrorCode.ACTION_UNSUPPORTED, "DOM 事件派发失败")
     finally:
         sess.close()
+
+
+def drag_backend(
+    port: int,
+    ws_url: str,
+    backend_node_id: int,
+    end_x: float,
+    end_y: float,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """从 DOM 节点中心拖到页面视口坐标，并派发连续指针事件。
+
+    CDP 的 DOM 动作在页面里合成事件，不经过系统输入流。终点沿用
+    act(c*, "drag", value="x,y") 的写法，但这里使用页面 client/CSS
+    视口坐标；它与普通元素动作的 DOM 坐标系一致。只派发一个
+    dragstart 无法覆盖依赖 pointer/mouse 轨迹的组件，因此这里保留
+    按下、多帧移动、抬起的完整顺序。
+    """
+    if not all(math.isfinite(float(value)) for value in (end_x, end_y)):
+        raise SayPilotError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            f"CDP drag 终点必须是有限数字：{end_x!r},{end_y!r}",
+        )
+    steps = 8
+    end_x_json = json.dumps(float(end_x))
+    end_y_json = json.dumps(float(end_y))
+    body = (
+        "var el=(this&&this.nodeType===1)?this:(this&&this.parentElement);"
+        "if(!el||typeof el.scrollIntoView!=='function')"
+        "return {ok:false,reason:'not-element'};"
+        "el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});"
+        "var r=el.getBoundingClientRect();"
+        "var sx=r.left+r.width/2, sy=r.top+r.height/2;"
+        f"var ex={end_x_json}, ey={end_y_json}, steps={steps}, pointerId=1;"
+        "var opts=function(x,y,buttons,button){"
+        "return {bubbles:true,cancelable:true,composed:true,view:window,"
+        "clientX:x,clientY:y,button:button,buttons:buttons,"
+        "pointerId:pointerId,pointerType:'mouse',isPrimary:true};};"
+        "var firePointer=function(type,x,y,buttons,button){"
+        "return el.dispatchEvent(new PointerEvent(type,"
+        "opts(x,y,buttons,button)));};"
+        "var fireMouse=function(type,x,y,buttons,button){"
+        "return el.dispatchEvent(new MouseEvent(type,"
+        "opts(x,y,buttons,button)));};"
+        "var captured=false;"
+        "try{"
+        "firePointer('pointerdown',sx,sy,1,0);"
+        "try{if(typeof el.setPointerCapture==='function'){"
+        "el.setPointerCapture(pointerId);captured=true;}}catch(_e){}"
+        "fireMouse('mousedown',sx,sy,1,0);"
+        "for(var i=1;i<=steps;i++){"
+        "var x=sx+(ex-sx)*i/steps, y=sy+(ey-sy)*i/steps;"
+        "firePointer('pointermove',x,y,1,-1);"
+        "fireMouse('mousemove',x,y,1,-1);"
+        "}"
+        "firePointer('pointerup',ex,ey,0,0);"
+        "fireMouse('mouseup',ex,ey,0,0);"
+        "}finally{"
+        "if(captured){try{el.releasePointerCapture(pointerId);}catch(_e){}}"
+        "}"
+        "return {ok:true,start:[sx,sy],end:[ex,ey],steps:steps};"
+    )
+    sess = Session(ws_url, timeout=timeout)
+    try:
+        result = _call_on_node(sess, backend_node_id, body)
+    finally:
+        sess.close()
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        reason = result.get("reason") if isinstance(result, dict) else None
+        raise SayPilotError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            "该 DOM 节点无法执行拖拽" + (f"（{reason}）" if reason else ""),
+        )
+    return result
 
 
 def scroll_backend(

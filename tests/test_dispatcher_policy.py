@@ -109,6 +109,12 @@ def test_custom_rule_blocks_label(patched):
     assert "send" in ei.value.message
 
 
+def test_semantic_risky_label_is_blocked_before_ax_dispatch(patched):
+    with pytest.raises(SayPilotError) as ei:
+        _dispatch(_ax_target("提交订单"), action="press")
+    assert ei.value.code == ErrorCode.RISKY_BLOCKED
+
+
 def test_allow_whitelist_overrides_rule(patched):
     rules = load_rules(paths=[], explicit={"allow": ["取消删除"]})
     res = _dispatch(_coord_target("取消删除"), rules=rules)

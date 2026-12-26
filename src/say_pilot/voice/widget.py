@@ -41,9 +41,58 @@ def _interrupt_playback(key: str | None) -> bool:
     return True
 
 
-def _bind_close(root: Any, close: Callable[[], None]) -> None:
+def _arm_session_pause(session_key: str | None) -> bool:
+    try:
+        barge_in.arm(session_key)
+    except OSError:
+        return False
+    return True
+
+
+def _release_session_pause(session_key: str | None) -> bool:
+    try:
+        generation = barge_in.generation(session_key)
+        return barge_in.release(session_key, generation=generation)
+    except OSError:
+        return False
+
+
+ESC_DOUBLE_WINDOW_MS = 350
+
+
+def _bind_close(
+    root: Any,
+    close: Callable[[], None],
+    pause: Callable[[], None] | None = None,
+) -> None:
     root.protocol("WM_DELETE_WINDOW", close)
-    root.bind("<Escape>", lambda _event: close())
+
+    state: dict[str, float | None] = {"last": None}
+
+    def handle_escape(_event: Any) -> str:
+        now = time.monotonic()
+        previous = state["last"]
+        if previous is not None and (now - previous) * 1000 <= ESC_DOUBLE_WINDOW_MS:
+            state["last"] = None
+            (pause or close)()
+            return "break"
+        state["last"] = now
+        after = getattr(root, "after", None)
+        if not callable(after):
+            state["last"] = None
+            close()
+            return "break"
+        token = now
+
+        def close_single() -> None:
+            if state["last"] == token:
+                state["last"] = None
+                close()
+
+        after(ESC_DOUBLE_WINDOW_MS, close_single)
+        return "break"
+
+    root.bind("<Escape>", handle_escape)
     if sys.platform == "darwin":
         root.createcommand("::tk::mac::Quit", close)
 
@@ -126,7 +175,8 @@ class VoiceLoop:
         try:
             config = SttConfig.from_env(language=self.language)
             session = VoiceSession(
-                TranscriptionClient(config), language=self.language, early=False
+                TranscriptionClient(config), language=self.language, early=False,
+                session_key=self.session_key,
             )
             if stop_event.is_set():
                 return
@@ -134,6 +184,7 @@ class VoiceLoop:
                 candidate = full_duplex.FullDuplexListener(
                     session_key=self.session_key,
                     max_ms=int(self.max_seconds * 1000),
+                    on_partial=session.prepare_partial,
                 )
                 self._listener = candidate
                 try:
@@ -162,6 +213,16 @@ class VoiceLoop:
                                 pass
                             listener = None
                         continue
+                    if item.get("kind") == "partial":
+                        generation = item.get("generation", version)
+                        if generation == barge_in.generation(self.session_key):
+                            self._emit({
+                                "type": "partial",
+                                "transcript": str(item.get("transcript") or ""),
+                                "generation": generation,
+                                "final": False,
+                            })
+                        continue
                     pcm = bytes(item.get("pcm") or b"")
                     version = item.get("generation", version)
                     if not pcm:
@@ -173,6 +234,7 @@ class VoiceLoop:
                         session_key=self.session_key,
                         release_barge_in=self.execute,
                         generation=version, stop_event=stop_event,
+                        early=item.get("early"),
                     )
                     if item.get("barge_in") and not str(result.get("transcript") or "").strip():
                         barge_in.release(self.session_key, generation=version)
@@ -281,7 +343,7 @@ class FloatingVoiceWidget:
             self.root.attributes("-alpha", 0.97)
         except tk.TclError:
             pass
-        _bind_close(self.root, self.close)
+        _bind_close(self.root, self.close, pause=self._pause_from_escape)
 
         family = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
         if managed:
@@ -360,6 +422,7 @@ class FloatingVoiceWidget:
         self._stop_marker_seen = self._read_stop_marker()
         if self._managed and self._start_auto():
             return
+        _release_session_pause(self.session_key)
         if self.loop.start():
             self._listening = True
             self.button_var.set("暂停监听")
@@ -369,11 +432,22 @@ class FloatingVoiceWidget:
             self.status_var.set("正在结束上一轮监听…")
 
     def _pause(self, message: str) -> None:
+        _arm_session_pause(getattr(self, "session_key", None))
         self.loop.stop()
         self._listening = False
         self.button_var.set("开始监听")
         self._style_button(hover=False)
         self.status_var.set(message)
+
+    def _pause_from_escape(self) -> None:
+        if self._auto_active:
+            self._stop_auto("双击 Esc 已暂停")
+        elif self._listening:
+            self._pause("双击 Esc 已暂停")
+        else:
+            _arm_session_pause(getattr(self, "session_key", None))
+            _interrupt_playback(getattr(self, "session_key", None))
+            self.status_var.set("双击 Esc 已暂停")
 
     def _style_button(self, *, hover: bool) -> None:
         if self._listening or self._auto_active:
@@ -430,6 +504,7 @@ class FloatingVoiceWidget:
         try:
             from . import auto
 
+            _release_session_pause(self.session_key)
             state = auto.read_state(self.session_key)
             thread_id = str(state.get("thread_id") or "").strip() or auto.latest_thread_id()
             if not thread_id:
@@ -452,6 +527,7 @@ class FloatingVoiceWidget:
         return False
 
     def _stop_auto(self, message: str) -> None:
+        _arm_session_pause(self.session_key)
         try:
             from . import auto
 
@@ -542,6 +618,7 @@ class FloatingVoiceWidget:
                 if self._listening:
                     self._pause("已停止监听 · 其他会话关闭了窗口")
                 if self._auto_active:
+                    _arm_session_pause(self.session_key)
                     self._auto_active = False
                     self.button_var.set("开始监听")
                     self._style_button(hover=False)
@@ -554,6 +631,10 @@ class FloatingVoiceWidget:
                 kind = event.get("type")
                 if kind == "transcript":
                     self._on_transcript(event["result"])
+                elif kind == "partial":
+                    text = self._short(str(event.get("transcript") or ""), 36)
+                    if text and not self._listening:
+                        self.status_var.set(f"识别中 · {text}")
                 elif kind == "error":
                     self._pause(f"失败：{self._short(str(event.get('message') or ''), 30)}")
                 elif kind == "result":
@@ -575,6 +656,7 @@ class FloatingVoiceWidget:
         if self._closed:
             return
         self._closed = True
+        _arm_session_pause(getattr(self, "session_key", None) or full_duplex.DEFAULT_SESSION_KEY)
         self.loop.stop()
         key = getattr(self, "session_key", None)
         _interrupt_playback(None if broadcast and not key else key or full_duplex.DEFAULT_SESSION_KEY)
@@ -649,7 +731,7 @@ class VoicePanel:
         self.root.resizable(False, False)
         self.root.configure(bg=_panel.BG)
         self.root.attributes("-topmost", True)
-        _bind_close(self.root, self.close)
+        _bind_close(self.root, self.close, pause=self._pause_all)
         _panel.configure_buttons(self.root)
         self.width = min(456, self.root.winfo_screenwidth() - 32)
         header = tk.Frame(self.root, bg=_panel.BG, padx=_panel.INSET, pady=_panel.GUTTER)
@@ -741,6 +823,7 @@ class VoicePanel:
             if key not in labels:
                 row = self._rows.pop(key)
                 if not registry.is_closed(key) and auto.read_state(key).get("parent_pid") == os.getpid():
+                    _arm_session_pause(key)
                     _interrupt_playback(key)
                     auto.stop(key, thread_id=row.thread_id)
                 row.frame.destroy()
@@ -767,6 +850,20 @@ class VoicePanel:
         self._notice_until = time.monotonic() + 3.0
         self.header_var.set(message)
 
+    def _pause_all(self) -> None:
+        from . import auto, registry
+
+        entries = [entry for entry in registry.entries() if not entry.get("closed")]
+        for entry in entries:
+            key = str(entry.get("session_key") or "")
+            if not key:
+                continue
+            _arm_session_pause(key)
+            _interrupt_playback(key)
+            auto.stop(key, thread_id=entry.get("thread_id"))
+        self._notice("双击 Esc 已暂停全部监听")
+        self._refresh()
+
     # -- 动作 -------------------------------------------------------------
     def _toggle(self, key: str) -> None:
         from . import auto, registry
@@ -776,8 +873,10 @@ class VoicePanel:
         if not thread_id or entry.get("closed"):
             return
         if auto.status(key, thread_id=thread_id).get("running"):
+            _arm_session_pause(key)
             result = auto.stop(key, thread_id=thread_id)
         else:
+            _release_session_pause(key)
             result = auto.start(
                 thread_id=thread_id, language=self.language,
                 session_key=key, project=entry.get("project"), wait_until_ready=False,
@@ -794,6 +893,7 @@ class VoicePanel:
             if not entry or entry.get("closed"):
                 return
             registry.mark_closed(key)
+            _arm_session_pause(key)
             interrupted = _interrupt_playback(key)
             result = auto.stop(key, thread_id=entry.get("thread_id"))
             if not result["ok"] or not interrupted or not registry.is_closed(key):

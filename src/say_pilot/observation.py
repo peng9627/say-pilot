@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import os
 import time
+import uuid
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -88,7 +91,7 @@ class Costs:
 
 @dataclass
 class ObservationHistory:
-    """仅保留上一个范围的数字，过期重新采样。绝不缓存像素。"""
+    """仅保留上一个范围的数字和快照元数据，过期重新采样。绝不缓存像素。"""
 
     key: tuple | None = None
     tree_chars: int = 0
@@ -98,14 +101,37 @@ class ObservationHistory:
     expires: float = 0.0
     actionable: bool = False
     sensitive: bool = False
+    scope: tuple[int | None, int | None] | None = None
+    tree_version: str | None = None
+    capture_metadata: dict[str, Any] | None = None
+    invalidation_reason: str | None = None
 
-    def record_tree(self, tree: str, ms: float, cached: bool, actionable: bool, sensitive: bool) -> None:
+    def __post_init__(self) -> None:
+        if self.capture_metadata is None:
+            self.capture_metadata = {}
+
+    def record_tree(
+        self, tree: str, ms: float, cached: bool, actionable: bool, sensitive: bool,
+        *, scope: tuple[int | None, int | None] | None = None,
+        tree_version: str | None = None, capture_metadata: dict[str, Any] | None = None,
+    ) -> None:
         self.tree_chars = len(tree)
         self.tree_tokens = math.ceil(len(tree.encode("utf-8")) / 3) + 60
         if not cached:
             self.tree_ms = ms
             self.expires = time.monotonic() + 10
+            self.invalidation_reason = None
+        if scope is not None:
+            self.scope = scope
+        if tree_version is not None:
+            self.tree_version = str(tree_version)
+        if capture_metadata is not None:
+            self.capture_metadata = dict(capture_metadata)
         self.actionable, self.sensitive = actionable, sensitive
+
+    def invalidate(self, reason: str) -> None:
+        self.expires = 0.0
+        self.invalidation_reason = str(reason)
 
     def costs(self, tokens: int, for_action: bool, round_ms: float | None, *,
               collected: bool, result_limit: int | None) -> Costs:
@@ -122,3 +148,202 @@ class ObservationHistory:
 
     def can_skip_tree(self) -> bool:
         return self.tree_tokens > 0 and not self.sensitive and time.monotonic() < self.expires
+
+
+def _query_digest(query: str | None) -> str:
+    """查询原文可能包含姓名或令牌，缓存只保留不可逆摘要。"""
+    value = "" if query is None else str(query)
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _safe_metadata(value: Any) -> Any:
+    """只保留诊断需要的结构化元数据，防止调用方误把截图路径或正文写入记录。"""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {
+            str(key): _safe_metadata(item)
+            for key, item in value.items()
+            if str(key) not in {"path", "image_path", "tree", "text", "value"}
+        }
+    if isinstance(value, (list, tuple)):
+        return [_safe_metadata(item) for item in value[:64]]
+    return str(type(value).__name__)
+
+
+@dataclass
+class ObservationRecord:
+    """一次观察的版本元数据；不保存树正文、像素或可执行句柄。"""
+
+    record_id: str
+    version: int
+    session: str
+    channel: str
+    pid: int | None
+    window_id: int | None
+    query_digest: str
+    tree_version: str
+    node_count: int
+    truncated: bool
+    created_at: float
+    expires_at: float
+    metadata: dict[str, Any]
+    invalidation_reason: str | None = None
+    invalidated_at: float | None = None
+
+    def active(self, now: float | None = None) -> bool:
+        current = time.time() if now is None else float(now)
+        return self.invalidation_reason is None and current < self.expires_at
+
+    def to_dict(self, now: float | None = None) -> dict[str, Any]:
+        current = time.time() if now is None else float(now)
+        return {
+            "record_id": self.record_id,
+            "version": self.version,
+            "session": self.session,
+            "channel": self.channel,
+            "pid": self.pid,
+            "window_id": self.window_id,
+            "query_digest": self.query_digest[:16],
+            "tree_version": self.tree_version,
+            "node_count": self.node_count,
+            "truncated": self.truncated,
+            "age_ms": round(max(0.0, current - self.created_at) * 1000, 1),
+            "active": self.active(current),
+            "invalidation_reason": self.invalidation_reason,
+            "metadata": dict(self.metadata),
+        }
+
+
+class ObservationCache:
+    """有界、带版本的观察元数据账本。
+
+    这里刻意不保存可复用的树正文、坐标、截图文件或像素。调用方可以查看某次
+    观察的版本与失效原因，但仍必须重新采集才能得到可执行句柄。
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = 10.0,
+        max_records: int = 256,
+        clock=time.time,
+    ) -> None:
+        self.ttl_seconds = max(0.01, float(ttl_seconds))
+        self.max_records = max(1, int(max_records))
+        self._clock = clock
+        self._records: deque[ObservationRecord] = deque(maxlen=self.max_records)
+        self._version = 0
+        self._last_invalidation: dict[str, Any] | None = None
+
+    def record(
+        self,
+        *,
+        session: str,
+        channel: str,
+        pid: int | None = None,
+        window_id: int | None = None,
+        query: str | None = None,
+        tree_version: str | None = None,
+        node_count: int = 0,
+        truncated: bool = False,
+        metadata: dict[str, Any] | None = None,
+        ttl_seconds: float | None = None,
+    ) -> ObservationRecord:
+        now = float(self._clock())
+        ttl = self.ttl_seconds if ttl_seconds is None else max(0.01, float(ttl_seconds))
+        self._version += 1
+        version = self._version
+        source_version = str(tree_version or "")
+        record = ObservationRecord(
+            record_id=f"obs-{version:08d}-{uuid.uuid4().hex[:8]}",
+            version=version,
+            session=str(session),
+            channel=str(channel),
+            pid=None if pid is None else int(pid),
+            window_id=None if window_id is None else int(window_id),
+            query_digest=_query_digest(query),
+            tree_version=source_version or f"record-{version}",
+            node_count=max(0, int(node_count)),
+            truncated=bool(truncated),
+            created_at=now,
+            expires_at=now + ttl,
+            metadata=_safe_metadata(dict(metadata or {})),
+        )
+        self._records.append(record)
+        return record
+
+    def latest(
+        self,
+        *,
+        session: str,
+        channel: str | None = None,
+        pid: int | None = None,
+        window_id: int | None = None,
+        query: str | None = None,
+        active_only: bool = True,
+    ) -> ObservationRecord | None:
+        now = float(self._clock())
+        digest = _query_digest(query) if query is not None else None
+        for record in reversed(self._records):
+            if record.session != str(session):
+                continue
+            if channel is not None and record.channel != str(channel):
+                continue
+            if pid is not None and record.pid != int(pid):
+                continue
+            if window_id is not None and record.window_id != int(window_id):
+                continue
+            if digest is not None and record.query_digest != digest:
+                continue
+            if active_only and not record.active(now):
+                continue
+            return record
+        return None
+
+    def invalidate(
+        self,
+        reason: str,
+        *,
+        session: str | None = None,
+        channel: str | None = None,
+        pid: int | None = None,
+        window_id: int | None = None,
+    ) -> int:
+        now = float(self._clock())
+        changed = 0
+        for record in self._records:
+            if not record.active(now):
+                continue
+            if session is not None and record.session != str(session):
+                continue
+            if channel is not None and record.channel != str(channel):
+                continue
+            if pid is not None and record.pid != int(pid):
+                continue
+            if window_id is not None and record.window_id != int(window_id):
+                continue
+            record.invalidation_reason = str(reason)
+            record.invalidated_at = now
+            changed += 1
+        self._last_invalidation = {
+            "reason": str(reason),
+            "records": changed,
+            "at": now,
+        }
+        return changed
+
+    def snapshot(self, *, recent: int = 12) -> dict[str, Any]:
+        now = float(self._clock())
+        active = sum(record.active(now) for record in self._records)
+        limit = max(0, min(int(recent), self.max_records))
+        records = list(self._records)[-limit:] if limit else []
+        return {
+            "enabled": True,
+            "cache_scope": "metadata_only",
+            "version": self._version,
+            "records_total": len(self._records),
+            "records_active": active,
+            "last_invalidation": self._last_invalidation,
+            "recent": [record.to_dict(now) for record in records],
+        }

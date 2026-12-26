@@ -21,14 +21,19 @@
 | `activate` 的 AX 返回码判定 | ✅ **真机验证 + 单测**：`AXRaise` 与 `AXFocused` 都检查返回码（真机复现：文本编辑的 `AXHelpTag` 上 `AXRaise`→-25206、`AXFocused`→-25205，改造前直接 `return`，把一次完全没生效的置焦报告成 `ok=true / detail="AXRaise e3"`）。成功路径也验过：同应用两个窗口时对旧窗口 `activate`，z-order `[782, 754] → [754, 782]`，前台应用不变 |
 | 树节点 `actions` | ✅ **真机验证**：`get_ui_tree` 返回的节点带支持的动作（AX 由 `AXUIElementCopyActionNames` 映射、UIA 由 Pattern 实测、CDP 按角色 + `focusable`/`disabled`/`readonly` 属性推断），不靠模型猜；`set_value` 额外探 `AXUIElementIsAttributeSettable`（它不是动作名，探测不出来），密码框不探也不报。只在非空时输出，静态文本不占 token |
 | 采集预算（`get_ui_tree`） | ✅ 单测覆盖：`max_nodes` / `max_depth` / `text_limit` 可按调用收紧，不传时默认值等于各通道历史常量（AX 3000/40/不截、UIA 4000/1000），输出与旧版逐字节相同；被裁时带 `truncated_reason` |
-| 工具注解 | ✅ 端到端验证：十一个工具全部声明 `ToolAnnotations`，`act` / `quick` / `act_sequence` / `voice_listen` 标 `destructiveHint`；只读类（`permissions` / `list_windows` / `get_ui_tree`）标 `readOnlyHint` + `idempotentHint` |
+| 工具注解 | ✅ 端到端验证：34 个工具全部声明 `ToolAnnotations`，`act` / `quick` / `act_sequence` / `voice_listen`、5 个 Android 写工具和 `phone_session_step` 标 `destructiveHint`；只读类（`permissions` / `list_windows` / `get_ui_tree` / `phone_list_devices` / `phone_session_status`）标 `readOnlyHint` + `idempotentHint` |
+| 任务协议与证据账本 | ✅ 单测覆盖：`begin_task` / `task_status` / `finish_task` / `verify_task` / `stop_task` / `confirm_action`；结构化回执、`action_id` 幂等和 `IDEMPOTENCY_CONFLICT`；插话前后检查点分别得到 `rejected`（无副作用）与 `uncertain`（`irreversible=true`）；旧 epoch / 跨会话句柄返回 `SESSION_RESET`，旧截图和视觉句柄返回 `STALE_EVIDENCE`；`verify_task` 重新观察，确定性 checks 优先，无 checks 时调用独立 reviewer，不接受调用方传入 `checks_passed`；三态授权已覆盖 Dispatcher、`act`、`quick`、`act_sequence`；`InteractionMonitor` 在任务检查点检测用户键鼠接管和窗口离开前台并暂停失效旧 epoch |
+| 语音边界优化 | ✅ 单测覆盖：全双工 partial transcript 已驱动 `PartialPlanner` 生成只读预览，模型不接收工具、不会执行动作；speech start / end / stop 和 generation 变化会取消旧预览，最终转写到达时清空；`voice_auto_status` 公开 `partial_transcript` 与 `partial_plan`；STT future 绑定 session generation、worker generation 和 PCM，watchdog 超时后会废弃旧 worker 并重建执行器；悬浮窗和语音面板内 350ms 双击 Esc 暂停，单击仍延迟关闭。真实音频设备、回声抑制和停声延迟仍待验收 |
+| 视觉与评测基础 | ✅ `screenshot` 和视觉观察已附带 frame delta；截图预算按数量、字节和 TTL 淘汰并同步失效 evidence；区域 OCR 是可注入后端，已接入 `get_ui_tree(region=...)`，未配置时回退原路径；Streamable HTTP 只允许 loopback 并经安全中间件校验；离线 runner 含 11 个场景，`ScenarioExecutor` 驱动真实 `TaskRuntime`，硬件基线工具支持读写，无真实样本时保持 `unmeasured` |
 | `type_text` 剪贴板还原（macOS） | ✅ **真机验证**：四个场景（ASCII / 中文含标点 / emoji / 305 字符长文本）全部落地且读回一致；剪贴板哨兵在调用后仍完整存在。修掉两个缺陷：①`NSPasteboardItem` 没有 `copyWithZone:`，旧代码 `item.copy()` 抛异常使快照恒为 `None`，还原被跳过——每次 `type_text` 都会把用户剪贴板永久换成粘贴文本（实测哨兵消失）；改为按 UTI `dataForType:` 深拷贝 + `setData_forType:` 重建。②`Cmd+V` 后立刻还原会让目标应用读到旧内容，表现为「返回 ok 但一个字没进去」（冷启动进程 4/4 复现）；改为等 `PASTE_RESTORE_DELAY_SEC=0.08` 再还原，复测 3/3 落地 |
 | `type_text` 键盘落点校验（Windows） | ✅ 拒绝侧 + 放行侧均有真机证据：注入前读 UIA `FocusedElement`，焦点 ≠ 目标 / 不在本窗口 / 不是可编辑控件 / 只读一律拒绝，且拒绝发生在注入之前；读不了焦点时只放行「窗口内唯一可编辑控件」。拒绝侧：隔离桌面上的 WPF 夹具拿不到真实键盘焦点（`in_window=false`），两个输入框都报 `RISKY_BLOCKED`。放行侧：用 `CreateProcessW` + `lpDesktop="winsta0\Default"` 把同一夹具放到交互桌面后，`focus` → `focus_state` 报 `has_focus=True / in_window=True / is_edit=True / aid=txtInput`，`assert_typing_target` 正常放行并返回「焦点在输入控件 txtInput」。再往下 `SendInput` 被本机策略拒绝（`0/20`，错误 5），那是注入层限制，不是校验逻辑 |
+| `type_text` 键盘落点校验（macOS） | ✅ 单测覆盖（真机待验收）：注入前读取 `AXFocusedUIElement`，校验窗口归属、控件身份、角色、只读 / 可写与密码框；密码框允许输入但不读取 `AXValue`；焦点不可读时只接受完整枚举中唯一一个可编辑控件，否则报 `UNRESOLVABLE` |
 | 截图几何 fail-closed | ✅ 单测覆盖：`screens.fit_rect` 先判窗口是否完整落在一块显示器内，不完整或比例不自洽时 `screenshot` / 视觉降级**不交出图**，返回 `OUT_OF_BOUNDS` + 恢复指引；`register_points(pixel=true)` 同样拒换算 |
 | AX 动作结果三态 | ✅ 单测覆盖：`SUCCESS` / `REJECTED` / `UNCERTAIN`。超时类错误（`kAXErrorCannotComplete`）归入不确定，**不降级为点击**、不重试，返回「结果不确定，请重新观察」，审计记 `uncertain` |
 | UIA 密码字段与写后回读 | ✅ 单测覆盖 + 只读控件真机验证：快照读 `IsPassword`，密码控件不读值（输出 `password: true`）、不报 `set_value`、写入口直接拒；`set_value` 写完回读精确比对，不一致报 `VALUE_NOT_APPLIED` 且只重读不重写。只读控件另走 `RISKY_BLOCKED`：`ValuePattern.SetValue` 对只读控件抛 `InvalidOperationException`、被 PowerShell 包成 `MethodInvocationException`，旧桥接只看顶层类型会归成 `EXCEPTION` → `INTERNAL`（真机踩到），现在前置判 `IsReadOnly` 并递归解包异常层；真机实测 `txtReadOnly` 报「是只读的，拒绝写入（当前值 'locked'）」 |
 | `RangeValue` 步进 `NaN` 防护 | ✅ **真机验证**（WPF 夹具）+ 单测：不支持微调的控件返回 `SmallChange = double.NaN`，而 PowerShell 里 `NaN -le 0` 为 `False`，旧判据会把 `NaN` 带进加法、`SetValue(NaN)`，却仍回 `ok=true`。现改为 `[double]::IsNaN($step) -or $step -le 0`，`NaN` 时退化为步长 `1`。真机实测：`sldNaN` 读 5 → 6 → 读回 6；`sldMax`（已在最大 10）报 `AT_EDGE` 而不是假成功。WPF `Slider` 默认 `SmallChange=0.1`（不是 `1`），所以断言写「方向正确 + 回读一致 + step 非空」，写死步长会把正确实现判成失败 |
-| MCP 工具面 | ✅ 15 个工具注册成功，工具层端到端验证通过（`quick` / `act_sequence` / `voice_listen` / `voice_next` / `voice_speak` / `voice_auto_start` / `voice_auto_stop` / `voice_auto_status`） |
+| MCP 工具面 | ✅ 34 个工具注册成功，工具层端到端验证通过（`quick` / `act_sequence` / 语音工具、6 个任务工具，以及 13 个 `phone_*` 工具：`phone_list_devices` / `phone_screenshot` / `phone_confirm` / `phone_tap` / `phone_swipe` / `phone_input_text` / `phone_nav` / `phone_launch_app` / `phone_start_session` / `phone_send_instruction` / `phone_session_status` / `phone_session_step` / `phone_cancel_session`） |
+| Android 手机控制 | ✅ 控制面与单测覆盖：ADB 后端、`AndroidDeviceManager`、`PhoneService`、`AndroidSessionManager` 和 13 个 `phone_*` 工具（含模型驱动会话的状态机、预算、TTL、新鲜截图、幂等步骤与重启恢复）；写动作必须经过任务、确认票据、证据边界、任务回执与审计；默认包名白名单为空，文本仅接受不超过 500 字符的可打印 ASCII；动作后证据失效，异常结果进入 `uncertain` 且不自动重试。真实 Android 设备尚未验收，也没有并列注册 `skyphone` |
 | 快命令与批量动作 | ✅ 单测与 MCP 工具层验证：中英固定句式本地解析、重复滚动 15s 窗口、最多 50 步的批量执行与失败即停；都复用原有 Dispatcher 安全链 |
 | 语音输入 | ✅ 端点检测、提前转写复用、MCP 工具、CLI 与 macOS 真实麦克风回环已测（系统朗读 → 内建麦克风 → STT 得到“请帮我打开浏览器。”）；Windows 端到端仍待 Windows 真机 |
 | 语音输出与悬浮控制 | ✅ macOS 实测 MCP `voice_speak`、系统 TTS 回环与悬浮面板开始 / 暂停；多会话列表、thread 隔离、队列隔离与关窗全局停止已有自动化测试；Windows 分支有自动化测试，待真机验收 |
@@ -100,7 +105,7 @@ cd /Users/yi/IdeaProjects/say-pilot
 - 通用快捷键：`undo`、`copy`、`paste`、`cut`、`select all`、`zoom in`、`zoom out`
 - 继续滚动：上次成功滚动后 15 秒内说 `再来一次` 或 `again`；`a little more` 会把步长减半
 
-`act_sequence` 一次顺序执行最多 50 步。每步可用 `{"text": "scroll down"}`、`{"element_id": "e3", "action": "press"}`，也可以指定窗口、角色与完整标题。默认失败即停，每步都经过原有安全检查。
+`act_sequence` 一次顺序执行最多 50 步。每步可用 `{"text": "scroll down"}`、`{"element_id": "e3", "action": "press"}`，也可以指定窗口、角色与完整标题。默认失败即停，每步都经过原有安全检查。传 `check_steps=true` 或在步骤里提供 `checks` 时，每步动作后会强制 fresh observation，并返回 `step_done` 与 `needs_replan`。
 
 已知窗口、角色和唯一标题时，可把定位、操作与复查合并。下面用 MCP 参数示意。
 
@@ -109,7 +114,30 @@ act_sequence(steps=[{"window_id":9,"role":"Button","label":"保存","action":"pr
              observe_window_id=9, observe_query="已保存")
 ```
 
-精确定位会实读节点，只支持 `press`、`focus`、`set_value`。重名、禁用、密码框或树不完整时拒绝操作。`snapshot` 是动作后的新节点结果，需核对预期状态。异步刷新时按需用 `wait_change` 再观察，复查失败时先确认结果，避免重复执行。模拟模型逐步请求定位、操作、复查、回答需要 4 轮，这个例子合并后只需 2 轮，实际次数取决于模型如何规划。
+精确定位会实读节点，只支持 `press`、`focus`、`set_value`。重名、禁用、密码框或树不完整时拒绝操作。`snapshot` 是动作后的新节点结果，需核对预期状态。异步刷新时按需用 `wait_change` 再观察，复查失败时先确认结果，避免重复执行。传入步骤级 `checks` 后，条件不满足会停止后续步骤并标记 `needs_replan`。模拟模型逐步请求定位、操作、复查、回答需要 4 轮，这个例子合并后只需 2 轮，实际次数取决于模型如何规划。
+
+### 任务协议与动作回执
+
+需要区分「动作已发送」「动作已完成」和「用户目标已验证」时，用任务工具把一次多步操作串起来。不调用它们时，旧工具的行为保持不变。
+
+- `begin_task(goal)`：开始一个显式任务，取消本会话旧任务并推进 epoch，返回 `task_id`、`generation`、`epoch`
+- `task_status(task_id?)`：查看任务状态、动作回执、证据摘要、epoch 与暂停来源；不传 `task_id` 时看当前任务
+- `finish_task(task_id?)`：结束动作链，任务进入 `completed`；它只说明动作链跑完，不等于目标已验证
+- `verify_task(task_id?, checks?, pid?, window_id?, ...)`：服务端重新观察界面并按确定性条件核验，只有条件全部满足才进入 `verified`
+- `stop_task(task_id?, reason?)`：取消任务并推进 epoch，旧回执不能再继续，已发送的动作保持不可撤回
+- `confirm_action(element_id?, action, text?, task_id?, uses?, ttl?, ...)`：由用户或宿主显式调用，签发绑定任务、epoch、窗口、目标和动作的短期确认票据；它不在 Agent 模型工具 schema 中
+
+`act` / `quick` / `act_sequence` 可选传 `task_id` 与 `action_id`。返回里的 `receipt` 记录 `stage`（`accepted` → `dispatched` → `completed` / `verified` / `uncertain` / `rejected`）、`action_id`、`task_id`、`generation`、`epoch`、`window_id`、`element_id`、`action`、`irreversible`。`action_id` 只允许字母、数字与 `_.:-`，长度 1-128。
+
+同一 `action_id` 在同会话、同目标、同参数下重放时直接返回原回执（`idempotent_replay: true`），不会再次投递动作；换目标或参数复用同一 ID 返回 `IDEMPOTENCY_CONFLICT`。重放优先于旧句柄检查，所以宿主重试时不会因为句柄过期而重复执行动作。
+
+任务状态包括 `accepted`、`planning`、`executing`、`waiting_user`、`completed`、`verified`、`blocked`、`cancelled`、`uncertain`。`uncertain` 的任务不能 `finish_task`，也不能自动进入 `verified`；`blocked` / `waiting_user` 带 `waiting_for` 与 `hint` 说明下一步。
+
+`verify_task` 的 `checks` 是条件列表，每项形如 `{"kind":"present","role":"Button","label":"已保存"}`，支持 `present`、`absent`、`value`、`count`（可带 `min` / `max`），可用过滤字段为 `role`、`label`、`label_contains`、`value`、`enabled`、`focused`。服务端会强制重新观察（不走视觉兜底），树被截断、观察失败或窗口无效时任务进入 `blocked`，不带 `checks` 也按未通过处理。调用方不能传 `checks_passed`，验证结论只由服务端给出。
+
+新增错误码：`STALE_EVIDENCE`（截图、坐标或观察过期，或窗口已变化）、`SESSION_RESET`（epoch 已推进或句柄属于别的会话）、`IDEMPOTENCY_CONFLICT`（同一 `action_id` 绑到了别的目标或参数）、`NEEDS_USER`（结果不确定或等待用户决定）、`MODE_BLOCKED`（当前模式或暂停仲裁不允许）。用户插话发生在发送前时返回 `VOICE_INTERRUPTED` 且无副作用；发生在发送后时回执为 `uncertain` 且 `irreversible=true`。
+
+截图、坐标登记与 `e*` / `v*` / `c*` 句柄都记入会话级账本：绑定 session、epoch、窗口、bounds、动作序号与 TTL。新任务、`stop_task`、插话会推进 epoch，旧 epoch 的句柄返回 `SESSION_RESET`；窗口 bounds 变化、动作之后再用旧截图或旧视觉句柄返回 `STALE_EVIDENCE`。
 
 ### 语音输入
 
@@ -232,7 +260,7 @@ say-pilot-agent --text "在浏览器里打开搜索并查找今天北京的天�
 | `SAY_PILOT_MODEL_ROUND_MS` | 可选，覆盖单次模型请求预计总耗时。独立 Agent 使用本次任务已完成请求的平均耗时，MCP 无宿主计时时默认估算 700 毫秒 |
 | `SAY_PILOT_IMAGE_TOKENS` | 可选，用实际供应商的单图 Token 预算覆盖分块估算。另计图片坐标说明 |
 
-Agent 先尝试 `quick`，命中就不请求模型；未命中才进入默认最多 12 轮的模型循环。模型可调用 `list_windows`、`get_ui_tree`、`act`、`quick`、`act_sequence` 与 `wait_change`。`allow_risky` 不在工具参数白名单里，即使模型传了也会被拒绝，执行层固定为不自动放行危险动作；单次工具结果超过 12000 字符会截断并提示收窄查询。
+Agent 先为每次输入创建任务，再尝试 `quick`，命中就不请求模型；未命中才进入默认最多 12 轮的模型循环。模型可调用 `list_windows`、`get_ui_tree`、`act`、`quick`、`act_sequence`、`wait_change`、`task_status`、`verify_task` 和 `finish_task`。执行层会注入当前 `task_id` / `action_id` 并在每轮检查 generation。`allow_risky` 与 `confirm_action` 不在工具参数白名单里，模型不能自行生成用户批准；单次工具结果超过 12000 字符会截断并提示收窄查询。
 
 独立 Agent 在启用图片后还可调用 `register_points`。图片只随下一次模型请求发送，后续请求保留文字结果。上述两个成本参数在 MCP 服务和独立 Agent 进程中都可设置。
 
@@ -782,7 +810,9 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 - `type_text` 走剪贴板粘贴（`pbcopy` + Cmd+V），会短暂占用剪贴板，结束后按快照原位还原（含图片/文件/富文本，按 UTI 逐项存取）；中文/emoji 只能走这条路。发完 `Cmd+V` 后要等 80ms 再还原，否则目标应用会读到旧剪贴板内容、表现为「返回成功但没写进去」
 - Windows 上的 `type_text` 是 SendInput Unicode 事件流，落点是当前焦点控件。注入前会校验 UIA 焦点，
   不匹配就报 `RISKY_BLOCKED` / `ACTION_UNSUPPORTED` / `UNRESOLVABLE`（`quiet=false` 不放行这类拒绝）；
-  焦点查不出来时只放行「窗口内唯一可编辑控件」，多个可编辑控件一律拒绝。macOS 侧暂未加这条校验
+  焦点查不出来时只放行「窗口内唯一可编辑控件」，多个可编辑控件一律拒绝。macOS 的剪贴板粘贴同样依赖
+  当前键盘焦点：注入前读取 `AXFocusedUIElement`，校验窗口归属、控件身份、角色、只读 / 可写与密码框；
+  焦点不可读时只接受完整枚举中唯一一个可编辑控件，否则报 `UNRESOLVABLE`
 - 坐标注入强制要求目标窗口是**前台窗口**，否则拒绝执行。UIA 语义动作（含 `scroll`）不受这条约束——
   它们是进程内 IPC，不进系统事件流。只有语义滚动失败后落到滚轮注入才需要前台
 - `scroll` 在 Windows 的 UIA 目标上走 `ScrollPattern`：不动前台、不抢焦点，滚到边界报 `AT_EDGE`
@@ -832,8 +862,16 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 - 快命令只做整句匹配，不做长句里的局部动作识别；浏览器限定句式只在识别到浏览器进程时生效，复杂请求应交给模型或 `act`
 - 语音链路已完成 macOS 真实麦克风回环、系统默认 TTS、TTS→STT 回环与悬浮窗开始 / 暂停验收；Windows 上的麦克风采集、`System.Speech` 和 Tk 悬浮窗目前只有自动化测试，仍需 Windows 真机验收
 - 第三方模型与转写只验证了协议和本地 HTTP 环回，没有向任何真实第三方服务发过请求；不同模型对 `tools` / function calling 的支持程度仍需按服务商确认
-- 没有统一硬件环境下的延迟基准，因此只能确认快命令减少了模型往返、批量动作减少了工具往返、提前转写减少了尾部等待，不能给出未经测量的加速百分比
+- 仓库没有统一硬件环境下的延迟测量报告；`evaluation/baseline.py` 已能读写和聚合固定设备样本，缺失时仍标记 `unmeasured`。因此只能确认快命令减少了模型往返、批量动作减少了工具往返，不能给出未经测量的加速百分比
 - Claude Code 插件采用标准目录与清单布局，但本机没有 `claude` CLI，尚未运行官方插件校验或在客户端内做安装验收
+- 任务状态、动作回执、确认票据、危险动作账本、证据元数据、句柄账本与模块状态支持可选 JSON 持久化：`SAY_PILOT_STATE_FILE` 指定路径（默认 `~/.config/say-pilot/task-state.json`，设为 `off` 关闭）。schema 1 采用原子写入、0600 权限、大小上限与严格校验；损坏文件 fail closed，写入失败回滚并报 `INTERNAL`，落盘前脱敏凭据与输入正文。`get_module_state` / `set_module_state` 提供带命名空间校验、深拷贝隔离和失败回滚的模块状态，Android 会话记录保存在其中。句柄解析所需的元素对象、截图文件与图像像素不落盘，服务重启后仍需重新观察；同一个 session 内有效
+- `verify_task` 会强制服务端重新观察。传入 checks 时按确定性语义树条件（`present` / `absent` / `value` / `count`）判定；没有 checks 时调用独立 reviewer，但必须配置 `SAY_PILOT_REVIEWER_BASE_URL` 和 `SAY_PILOT_REVIEWER_MODEL`（以及可选 API key / timeout），未配置、异常、超时或 `unknown` 都不会进入 `verified`。树被截断、观察失败或 ghost window 时直接不通过；确定性 checks 失败也不能被 reviewer 覆盖
+- 三态授权 `policy.authorize_action` 已接入 Dispatcher、`act`、`quick`、`act_sequence`；`PauseArbiter` 已接入停止事件、语音暂停、面板信号、悬浮窗 / 面板获得焦点时的 350ms 双击 Esc，以及 `InteractionMonitor` 的任务检查点采样。采样发现用户键鼠接管或任务窗口离开前台时会暂停并失效旧 epoch；它不是常驻 OS 事件线程，检测时机取决于检查点。`observe` / `plan` / `dry_run` 模式与 `paused_by` 仍由调用参数传入
+- 确认票据已绑定任务、epoch、窗口、目标指纹、动作、TTL 和有限次数。`confirm_action` 只能由用户或宿主直接调用，Agent 模型 schema 不暴露它。危险动作账本会阻止 `uncertain` 后自动重试和已完成目标的无授权重复投递
+- 内置模型循环（`agent/loop.py`）已使用 `task_id` / `action_id` 并可调用 `verify_task`；存在 step checks 时自动收尾会先调用 `verify_task`，没有 checks 时只调用 `finish_task`，不会伪造 `verified`。`act_sequence` 已支持 `check_steps` / `step_done` / `needs_replan`
+- 全双工 early / partial transcript、STT worker watchdog 和 session / worker generation 隔离已实现。partial 已驱动只读规划预览，配置项为 `SAY_PILOT_PARTIAL_PLANNER_*`；模型不接收工具、不会触发动作，最终完整转写仍由正式 Agent 决策。真实麦克风、回声和停声延迟仍需平台验收
+- frame delta 已接入 `screenshot` 与视觉观察，截图预算会同步删除过期 capture 和 evidence。区域 OCR 通过 `OCRBackend` 注入，未配置时回退原观察路径；`IncrementalOCRCache` 按 frame delta 只重识别变化区域，首帧、尺寸 / 后端 / TTL 变化、变化过大、token 触边、数量异常或后端错误时回退整图 OCR。观察元数据由 `ObservationCache` 记录（TTL、容量上限、query 摘要与失效原因，不保存像素）。Streamable HTTP 与 WebSocket 均已接入并限制为 loopback，WebSocket 要求 `mcp` 子协议。离线 runner、11 个场景和 `ScenarioExecutor` 已实现，未知平台动作仍需注入后端；固定设备延迟基线尚未用真实报告生成
+- Android 控制面通过 ADB、`AndroidDeviceManager`、`PhoneService`、`AndroidSessionManager` 和 13 个 `phone_*` 工具提供，不并列注册 `skyphone`。`phone_screenshot` 后的写动作需要用户确认票据，`SAY_PILOT_ANDROID_ALLOWED_PACKAGES` 默认空，文本仅支持可打印 ASCII 且不超过 500 字符；动作后旧证据失效，`uncertain` 不自动重试。模型驱动会话（`phone_start_session` / `phone_send_instruction` / `phone_session_status` / `phone_session_step` / `phone_cancel_session`）提供状态机、步骤预算、TTL、新鲜截图、`action_id` 幂等和重启恢复，仍需用户确认票据。真实 USB / 无线连接、授权、断连、旋转、锁屏、输入法和启动场景仍需 Android 真机验收
 
 ## 刻意不做的取舍
 

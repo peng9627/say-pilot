@@ -11,7 +11,7 @@ import types
 
 import pytest
 
-from voice_samples import voiced_frame
+from tests.voice_samples import voiced_frame
 
 from say_pilot.voice import capture
 from say_pilot.voice.endpoint import EndpointDetector

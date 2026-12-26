@@ -185,3 +185,52 @@ def test_default_rules_cover_both_languages():
     en = [w for w in r.words if w.isascii()]
     zh = [w for w in r.words if not w.isascii()]
     assert en and zh, "中英文都必须在基线表里，否则等于少拦一半"
+
+
+# --------------------------------------------------------------------------
+# 三态授权（ALLOW / CONFIRM / REFUSE）
+# --------------------------------------------------------------------------
+
+
+def test_authorize_action_allows_benign_target():
+    decision = policy.authorize_action("保存", action="press", rules=_rules())
+    assert decision.outcome is policy.Authorization.ALLOW
+    assert decision.allowed and not decision.requires_confirmation
+
+
+def test_authorize_action_requires_confirmation_for_dangerous_target():
+    decision = policy.authorize_action("删除文件", action="click", rules=_rules())
+    assert decision.outcome is policy.Authorization.CONFIRM
+    assert decision.requires_confirmation and not decision.allowed
+    assert decision.rule == "删除"
+    assert decision.hint
+
+
+def test_authorize_action_allow_risky_promotes_confirm_to_allow():
+    decision = policy.authorize_action(
+        "删除文件", action="click", rules=_rules(), allow_risky=True,
+    )
+    assert decision.outcome is policy.Authorization.ALLOW
+    assert decision.allowed
+
+
+@pytest.mark.parametrize("mode", ["observe", "plan", "dry_run"])
+def test_authorize_action_refuses_non_executing_modes(mode):
+    decision = policy.authorize_action("保存", action="press", rules=_rules(), mode=mode)
+    assert decision.outcome is policy.Authorization.REFUSE
+    assert decision.rule == "mode"
+
+
+def test_authorize_action_refuses_while_paused():
+    decision = policy.authorize_action(
+        "保存", action="press", rules=_rules(), paused_by="voice_pause",
+    )
+    assert decision.outcome is policy.Authorization.REFUSE
+    assert decision.rule == "pause"
+
+
+def test_authorization_decision_serializes_outcome_and_reason():
+    decision = policy.authorize_action("提交", action="press", rules=_rules())
+    data = decision.to_dict()
+    assert data["decision"] == "confirm"
+    assert "提交" in data["reason"]

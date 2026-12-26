@@ -67,3 +67,32 @@ def _isolate_audit_file(tmp_path_factory):
 def _isolate_plugin_config(monkeypatch, tmp_path):
     """测试不读取用户真实的 ``say-pilot.conf``。"""
     monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "missing-say-pilot.conf"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_task_state(monkeypatch):
+    """单测默认关闭任务状态落盘；持久化用例会显式指向 tmp_path。"""
+    monkeypatch.setenv("SAY_PILOT_STATE_FILE", "off")
+
+
+@pytest.fixture(autouse=True)
+def _fake_macos_typing_focus(monkeypatch):
+    """默认把 macOS 键盘焦点桩成「正好在可编辑目标上」。
+
+    与 _fake_macos_capabilities 同一约定：单测不在真机上跑，也不依赖
+    pyobjc。需要验证拒绝路径的用例会自己覆盖 typing_focus_state，
+    这里的默认值只让无关用例走通注入路径。
+    """
+    from say_pilot.ax import provider
+
+    monkeypatch.setattr(
+        provider,
+        "typing_focus_state",
+        lambda window_id, target=None: {
+            "ok": True, "has_focus": True, "in_window": True, "is_edit": True,
+            "is_readonly": False, "is_password": False, "writable": True,
+            "editable_count": 1, "editable_count_complete": True,
+            "role": "AXTextField", "subrole": "", "title": "", "identifier": "",
+            "target_identity_known": False, "matches_target": True,
+        },
+    )

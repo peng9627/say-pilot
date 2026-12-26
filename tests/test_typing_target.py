@@ -15,6 +15,7 @@ import pytest
 
 from say_pilot import dispatcher as disp_mod
 from say_pilot import platform as plat_mod
+from say_pilot.ax import provider as ax_provider
 from say_pilot.dispatcher import Dispatcher
 from say_pilot.types import (
     SayPilotError,
@@ -260,3 +261,123 @@ def test_no_window_id_skips_the_check(env, on_windows):
         _dispatch(_uia_target(), window_id=None)
     assert ei.value.code is ErrorCode.NOT_QUIET_CAPABLE
     assert env == []
+
+
+def _mac_focus(**over) -> dict:
+    data = {
+        "ok": True, "has_focus": True, "in_window": True,
+        "is_edit": True, "is_readonly": False, "is_password": False,
+        "writable": True, "editable_count": 0,
+        "editable_count_complete": False, "role": "AXTextField",
+        "subrole": "", "title": "姓名", "identifier": "name-field",
+        "target_identity_known": True, "matches_target": True,
+    }
+    data.update(over)
+    return data
+
+
+def test_macos_typing_accepts_focused_writable_target(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        ax_provider, "typing_focus_state",
+        lambda window_id, target=None: seen.append((window_id, target)) or _mac_focus(),
+    )
+    note = ax_provider.assert_typing_target(77, None)
+    assert "AX 焦点" in note
+    assert seen[0][0] == 77
+
+
+def test_macos_typing_rejects_focus_outside_window(monkeypatch):
+    monkeypatch.setattr(
+        ax_provider, "typing_focus_state",
+        lambda window_id, target=None: _mac_focus(in_window=False),
+    )
+    with pytest.raises(SayPilotError) as caught:
+        ax_provider.assert_typing_target(77)
+    assert caught.value.code is ErrorCode.RISKY_BLOCKED
+
+
+def test_macos_typing_rejects_other_control(monkeypatch):
+    monkeypatch.setattr(
+        ax_provider, "typing_focus_state",
+        lambda window_id, target=None: _mac_focus(
+            matches_target=False, identifier="email-field", title="邮箱",
+        ),
+    )
+    with pytest.raises(SayPilotError) as caught:
+        ax_provider.assert_typing_target(77)
+    assert caught.value.code is ErrorCode.RISKY_BLOCKED
+    assert "不是要输入的目标控件" in caught.value.message
+
+
+@pytest.mark.parametrize(
+    ("over", "code"),
+    [
+        ({"is_edit": False, "role": "AXButton"}, ErrorCode.ACTION_UNSUPPORTED),
+        ({"is_readonly": True}, ErrorCode.ACTION_UNSUPPORTED),
+        ({"writable": False}, ErrorCode.ACTION_UNSUPPORTED),
+    ],
+)
+def test_macos_typing_rejects_nonwritable_focus(monkeypatch, over, code):
+    monkeypatch.setattr(
+        ax_provider, "typing_focus_state",
+        lambda window_id, target=None: _mac_focus(**over),
+    )
+    with pytest.raises(SayPilotError) as caught:
+        ax_provider.assert_typing_target(77)
+    assert caught.value.code is code
+
+
+def test_macos_typing_allows_password_without_reading_value(monkeypatch):
+    monkeypatch.setattr(
+        ax_provider, "typing_focus_state",
+        lambda window_id, target=None: _mac_focus(
+            is_password=True, writable=False, role="AXSecureTextField",
+        ),
+    )
+    assert "不读取 AXValue" in ax_provider.assert_typing_target(77)
+
+
+@pytest.mark.parametrize(
+    ("count", "complete", "allowed"),
+    [(1, True, True), (2, True, False), (1, False, False)],
+)
+def test_macos_missing_focus_requires_single_complete_editable_control(
+    monkeypatch, count, complete, allowed,
+):
+    monkeypatch.setattr(
+        ax_provider, "typing_focus_state",
+        lambda window_id, target=None: {
+            "ok": True, "has_focus": False, "editable_count": count,
+            "editable_count_complete": complete,
+        },
+    )
+    if allowed:
+        assert "count=1" in ax_provider.assert_typing_target(77)
+    else:
+        with pytest.raises(SayPilotError) as caught:
+            ax_provider.assert_typing_target(77)
+        assert caught.value.code is ErrorCode.UNRESOLVABLE
+
+
+def test_macos_dispatcher_rejects_before_injection(monkeypatch):
+    calls = []
+    visual = Target(
+        kind="coord", element_id="v1", role=Role.TEXT_FIELD,
+        bounds=Rect(10, 10, 100, 24), channel="vision", label="姓名",
+    )
+    monkeypatch.setattr(disp_mod.win_mod, "get_window", lambda wid: WIN)
+    monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: True)
+    monkeypatch.setattr(coords, "execute", lambda *args, **kwargs: calls.append(args))
+    monkeypatch.setattr(
+        ax_provider, "typing_focus_state",
+        lambda window_id, target=None: _mac_focus(in_window=False),
+    )
+
+    with pytest.raises(SayPilotError) as caught:
+        Dispatcher(lambda pid, wid, eid: visual).dispatch(
+            visual, WIN.pid, WIN.window_id, "type_text", "张三", False, False, True,
+        )
+
+    assert caught.value.code is ErrorCode.RISKY_BLOCKED
+    assert calls == []

@@ -38,6 +38,7 @@ from .endpoint import (
     CONTINUOUS_END_SILENCE_MS, CONTINUOUS_MAX_SECONDS, EndpointDetector, EndpointEvent,
     frame_level, has_pitch, is_tonal,
 )
+from .stt import clean_transcript
 
 DEFAULT_SESSION_KEY = "default"
 CONFIRM_MS = 160
@@ -396,11 +397,16 @@ class FullDuplexListener:
         max_ms: int = int(CONTINUOUS_MAX_SECONDS * 1000),
         confirm_ms: int = CONFIRM_MS,
         on_pause: Callable[[bytes], Future[str] | None] | None = None,
+        on_partial: Callable[[bytes, int], Future[str] | None] | None = None,
     ) -> None:
         self.session_key = _socket_key(session_key)
         self.max_ms = max(1000, int(max_ms))
         self.on_pause = on_pause
+        self.on_partial = on_partial
         self._early: Future[str] | None = None
+        self._partial_future: Future[str] | None = None
+        self._partial_token: object | None = None
+        self._partial_sequence = 0
         self.error: str | None = None
         self.error_hint: str | None = None
         self._detector = EndpointDetector(
@@ -514,6 +520,12 @@ class FullDuplexListener:
         if self._stopped:
             return
         self._stopped = True
+        for future in (self._early, self._partial_future):
+            if future is not None:
+                future.cancel()
+        self._early = None
+        self._partial_future = None
+        self._partial_token = None
         self.request_stop()
         proc = self._proc
         if proc is not None and proc.poll() is None:
@@ -554,11 +566,43 @@ class FullDuplexListener:
             self._utterances.put_nowait(item)
         except queue.Full:
             if item is not None:
+                # partial 只是提示，队列满时优先淘汰它，保证完整 utterance
+                # 可以进入队列。非 partial 仍然触发原有的溢出保护。
+                retained: list[dict[str, Any] | None] = []
+                dropped = False
+                while True:
+                    try:
+                        existing = self._utterances.get_nowait()
+                    except queue.Empty:
+                        break
+                    if (
+                        not dropped
+                        and isinstance(existing, dict)
+                        and existing.get("kind") == "partial"
+                    ):
+                        dropped = True
+                        continue
+                    retained.append(existing)
+                for existing in retained:
+                    self._utterances.put_nowait(existing)
+                if dropped:
+                    try:
+                        self._utterances.put_nowait(item)
+                        return
+                    except queue.Full:
+                        pass
                 self._overflow = MicError("待转写语音过多，已暂停录音", "检查转写服务响应速度后重新监听")
                 self.error = str(self._overflow)
                 self._wake_pending("TRANSCRIPTION_OVERFLOW", self.error)
                 with self._write_lock:
                     self._send_command_locked({"cmd": "quit"})
+
+    def _enqueue_partial(self, item: dict[str, Any]) -> None:
+        try:
+            self._utterances.put_nowait(item)
+        except queue.Full:
+            # partial 可丢弃，不能因为提示积压而暂停完整录音。
+            return
 
     def next_utterance(self, timeout: float | None = 0.5) -> dict[str, Any] | None:
         if self._overflow is not None:
@@ -997,6 +1041,12 @@ class FullDuplexListener:
     def _consume_events(self, events: list[EndpointEvent]) -> None:
         for event in events:
             if event.kind == "speech_start":
+                if self._early is not None:
+                    self._early.cancel()
+                if self._partial_future is not None:
+                    self._partial_future.cancel()
+                    self._partial_future = None
+                self._partial_token = None
                 self._early = None
             elif event.kind == "pause":
                 if event.pcm and self.on_pause is not None:
@@ -1004,10 +1054,51 @@ class FullDuplexListener:
                         self._early.cancel()
                     self._early = None
                     try:
-                        self._early = self.on_pause(event.pcm)
+                        try:
+                            self._early = self.on_pause(event.pcm, self._generation)
+                        except TypeError:
+                            self._early = self.on_pause(event.pcm)
                     except Exception:  # noqa: BLE001 - 提前转写失败不影响最终转写
                         pass
+                if event.pcm and self.on_partial is not None:
+                    if self._partial_future is not None:
+                        self._partial_future.cancel()
+                    try:
+                        future = self.on_partial(event.pcm, self._generation)
+                    except Exception:  # noqa: BLE001 - partial 失败不影响最终转写
+                        future = None
+                    self._partial_future = future
+                    if future is not None:
+                        generation = self._generation
+                        self._partial_sequence += 1
+                        marker = self._partial_sequence
+                        self._partial_token = marker
+
+                        def emit_partial(done: Future[str]) -> None:
+                            try:
+                                text = clean_transcript(done.result())
+                            except Exception:  # noqa: BLE001 - 丢弃失败的 partial
+                                return
+                            if (
+                                not text
+                                or self._stop_event.is_set()
+                                or marker is not self._partial_token
+                                or generation != barge_in.generation(self.session_key)
+                            ):
+                                return
+                            self._enqueue_partial({
+                                "kind": "partial",
+                                "transcript": text,
+                                "generation": generation,
+                                "final": False,
+                            })
+
+                        future.add_done_callback(emit_partial)
             elif event.kind == "end":
+                if self._partial_future is not None:
+                    self._partial_future.cancel()
+                    self._partial_future = None
+                self._partial_token = None
                 self._enqueue({
                     "pcm": event.pcm or b"",
                     "reason": event.reason or "silence",

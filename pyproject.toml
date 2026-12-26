@@ -47,6 +47,7 @@ where = ["src"]
     "macos_audio_helper.m",
     "macos_audio_info.plist",
 ]
+"say_pilot.evaluation" = ["scenarios.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

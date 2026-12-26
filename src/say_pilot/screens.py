@@ -21,7 +21,10 @@ Windows 上本来就没有 Quartz，硬依赖会让每一次坐标注入都被�
 from __future__ import annotations
 
 import ctypes
+import json
+import subprocess
 import sys
+import time
 from dataclasses import astuple, dataclass
 
 from .types import SayPilotError, ErrorCode, Point, Rect
@@ -194,10 +197,128 @@ def list_displays() -> list[Display]:
     return out
 
 
+_MACOS_DISPLAY_CACHE: tuple[float, list[Display]] | None = None
+
+
+def _macos_plist_displays() -> list[Display]:
+    """Quartz 不可导入时，从公开的 WindowServer plist 读取当前布局。
+
+    这是能力回退而不是私有 API。plist 里只有当前用户的显示器几何和像素尺寸，
+    不包含截图或输入权限，因此不能绕过系统安全设置。读取结果短暂缓存，避免
+    每次坐标动作都启动一次 ``plutil``。
+    """
+    global _MACOS_DISPLAY_CACHE
+    now = time.monotonic()
+    if _MACOS_DISPLAY_CACHE is not None and now - _MACOS_DISPLAY_CACHE[0] < 2.0:
+        return list(_MACOS_DISPLAY_CACHE[1])
+    try:
+        completed = subprocess.run(
+            [
+                "plutil", "-convert", "json", "-o", "-",
+                "/Library/Preferences/com.apple.windowserver.plist",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        payload = json.loads(completed.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise SayPilotError(
+            ErrorCode.INTERNAL,
+            "缺少 Quartz，且无法读取 macOS WindowServer 显示器布局",
+            "安装 pyobjc-framework-Quartz，或确认当前用户能读取 WindowServer 配置",
+        ) from exc
+
+    sets = payload.get("DisplayAnyUserSets")
+    if not isinstance(sets, list):
+        raise SayPilotError(
+            ErrorCode.INTERNAL,
+            "macOS WindowServer 配置中没有显示器布局",
+            "安装 pyobjc-framework-Quartz 后重试",
+        )
+
+    entries: list[dict] = []
+    for candidate in sets:
+        if not isinstance(candidate, list):
+            continue
+        current = [item for item in candidate if isinstance(item, dict) and item.get("Active", 1)]
+        if current:
+            entries = current
+            break
+    if not entries:
+        raise SayPilotError(
+            ErrorCode.INTERNAL,
+            "macOS WindowServer 配置中没有活动显示器",
+            "确认当前用户已登录图形桌面",
+        )
+
+    displays: list[Display] = []
+    seen_ids: set[int] = set()
+    for entry in entries:
+        try:
+            display_id = int(entry.get("DisplayID"))
+            logical_width = float(entry.get("Width") or entry.get("UnmirroredWidth"))
+            logical_height = float(entry.get("Height") or entry.get("UnmirroredHeight"))
+            origin_x = float(entry.get("OriginX", entry.get("UnmirroredOriginX", 0)))
+            origin_y = float(entry.get("OriginY", entry.get("UnmirroredOriginY", 0)))
+        except (TypeError, ValueError):
+            continue
+        if display_id in seen_ids or logical_width <= 0 or logical_height <= 0:
+            continue
+        mode = entry.get("Mode") if isinstance(entry.get("Mode"), dict) else {}
+        try:
+            pixel_width = int(
+                mode.get("kCGDisplayPixelsWide")
+                or entry.get("UnmirroredLimitsWidth")
+                or round(logical_width * float(entry.get("Resolution", 1) or 1))
+            )
+            pixel_height = int(
+                mode.get("kCGDisplayPixelsHigh")
+                or entry.get("UnmirroredLimitsHeight")
+                or round(logical_height * float(entry.get("Resolution", 1) or 1))
+            )
+        except (TypeError, ValueError):
+            continue
+        if pixel_width <= 0 or pixel_height <= 0:
+            continue
+        seen_ids.add(display_id)
+        displays.append(
+            Display(
+                display_id=display_id,
+                bounds=Rect(origin_x, origin_y, logical_width, logical_height),
+                pixel_width=pixel_width,
+                pixel_height=pixel_height,
+                scale=pixel_width / logical_width,
+                is_main=origin_x == 0.0 and origin_y == 0.0,
+            )
+        )
+    if not displays:
+        raise SayPilotError(
+            ErrorCode.INTERNAL,
+            "无法从 macOS WindowServer 配置解析显示器几何",
+            "安装 pyobjc-framework-Quartz 后重试",
+        )
+    if not any(display.is_main for display in displays):
+        displays[0] = Display(
+            display_id=displays[0].display_id,
+            bounds=displays[0].bounds,
+            pixel_width=displays[0].pixel_width,
+            pixel_height=displays[0].pixel_height,
+            scale=displays[0].scale,
+            is_main=True,
+        )
+    displays.sort(key=lambda display: not display.is_main)
+    _MACOS_DISPLAY_CACHE = (now, displays)
+    return list(displays)
+
+
 def _fallback_displays() -> list[Display]:
-    """没有 Quartz 时的显示器枚举（目前只实现了 Windows）。"""
+    """没有 Quartz 时的显示器枚举。"""
     if sys.platform == "win32":
         return _windows_displays()
+    if sys.platform == "darwin":
+        return _macos_plist_displays()
     raise SayPilotError(
         ErrorCode.INTERNAL,
         f"当前平台（{sys.platform}）没有可用的显示器枚举实现",

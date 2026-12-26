@@ -257,7 +257,7 @@ def test_risky_still_blocked_for_new_actions(fake_world):
 # --------------------------------------------------------------------------
 
 
-def _fake_session(monkeypatch, recorder):
+def _fake_session(monkeypatch, recorder, value="ok"):
     class _S:
         def __init__(self, ws, timeout=8.0):
             pass
@@ -266,7 +266,7 @@ def _fake_session(monkeypatch, recorder):
             recorder.append((method, params or {}))
             if method == "DOM.resolveNode":
                 return {"object": {"objectId": "obj-1"}}
-            return {"result": {"value": "ok"}}
+            return {"result": {"value": value}}
 
         def close(self):
             pass
@@ -288,6 +288,38 @@ def test_secondary_click_double_uses_dblclick(monkeypatch):
     cdp.secondary_click_backend(9222, "ws://x", 7, double=True)
     body = next(p["functionDeclaration"] for m, p in rec if m == "Runtime.callFunctionOn")
     assert "dblclick" in body and "detail:2" in body
+
+
+def test_cdp_drag_backend_dispatches_pointer_and_mouse_sequence(monkeypatch):
+    rec = []
+    _fake_session(
+        monkeypatch,
+        rec,
+        value={"ok": True, "start": [10.0, 20.0], "end": [50.0, 40.0], "steps": 8},
+    )
+    result = cdp.drag_backend(9222, "ws://x", 7, 50, 40)
+    body = next(p["functionDeclaration"] for m, p in rec if m == "Runtime.callFunctionOn")
+    assert result["start"] == [10.0, 20.0]
+    assert "getBoundingClientRect" in body and "scrollIntoView" in body
+    assert "steps=8" in body and "i<=steps" in body
+    assert "setPointerCapture" in body and "releasePointerCapture" in body
+    assert "pointerdown" in body and "pointermove" in body and "pointerup" in body
+    assert "mousedown" in body and "mousemove" in body and "mouseup" in body
+    assert "buttons:buttons" in body and "button:button" in body
+    assert "pointerType:'mouse'" in body and "isPrimary:true" in body
+    assert "ex=50.0, ey=40.0" in body
+    assert body.index("pointerdown") < body.index("pointermove") < body.index("pointerup")
+    assert body.index("mousedown") < body.index("mousemove") < body.index("mouseup")
+
+
+def test_cdp_drag_backend_rejects_non_finite_endpoint(monkeypatch):
+    def fail_session(*args, **kwargs):
+        raise AssertionError("非法终点不应建立 CDP 会话")
+
+    monkeypatch.setattr(cdp, "Session", fail_session)
+    with pytest.raises(SayPilotError) as ei:
+        cdp.drag_backend(9222, "ws://x", 7, float("nan"), 40)
+    assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 
 
 def test_scroll_backend_uses_scrollby(monkeypatch):
@@ -466,6 +498,46 @@ def test_cdp_action_writes_attempt_and_done(server, monkeypatch):
     assert events == ["attempt", "done"], events
 
 
+def test_cdp_drag_uses_backend_and_audits(server, monkeypatch):
+    _prep(monkeypatch)
+    server.get_ui_tree(window_id=9)
+    _ws(monkeypatch)
+    got = {}
+
+    def fake_drag(port, ws, backend, end_x, end_y, timeout=8.0):
+        got.update(port=port, ws=ws, backend=backend, end_x=end_x, end_y=end_y)
+        return {"ok": True, "start": [12.5, 18.25], "end": [end_x, end_y], "steps": 8}
+
+    monkeypatch.setattr(cdp, "drag_backend", fake_drag)
+    _clear_audit()
+    out = server.act("c0", "drag", value="50,40")
+    assert got["port"] == 9222 and got["backend"] == 7
+    assert got["end_x"] == 50.0 and got["end_y"] == 40.0
+    assert got["ws"].startswith("ws://")
+    assert out["channel"] == "cdp" and out["action"] == "drag"
+    assert "(12.5, 18.2) -> (50.0, 40.0)" in out["detail"]
+    rows = [r for r in _audit_rows() if r.get("element_id") == "c0"]
+    assert [r["event"] for r in rows] == ["attempt", "done"]
+
+
+@pytest.mark.parametrize("value", ["nan,40", "50,inf", "-inf,40", "", "50"])
+def test_cdp_drag_rejects_bad_endpoint_before_dispatch(server, monkeypatch, value):
+    _prep(monkeypatch)
+    server.get_ui_tree(window_id=9)
+
+    def fail_backend(*args, **kwargs):
+        raise AssertionError("非法终点不应派发 DOM 事件")
+
+    def fail_targets(*args, **kwargs):
+        raise AssertionError("非法终点不应重新连接浏览器")
+
+    monkeypatch.setattr(cdp, "drag_backend", fail_backend)
+    monkeypatch.setattr(cdp, "list_targets", fail_targets)
+    with pytest.raises(SayPilotError) as ei:
+        server.act("c0", "drag", value=value)
+    assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
+
+
 def test_cdp_type_text_redacts_value(server, monkeypatch):
     """移植自 dispatcher 的脱敏规则：审计记「做了什么」，不记「输入了什么」。"""
     _prep(monkeypatch, role=Role.TEXT_FIELD)
@@ -488,7 +560,7 @@ def test_cdp_unsupported_action_is_recorded_as_blocked(server, monkeypatch):
     server.get_ui_tree(window_id=9)
     _clear_audit()
     with pytest.raises(SayPilotError):
-        server.act("c0", "drag", value="50,50")
+        server.act("c0", "triple_click")
     rows = [r for r in _audit_rows() if r.get("element_id") == "c0"]
     assert [r["event"] for r in rows] == ["attempt", "blocked"]
     assert rows[-1]["error"] == str(ErrorCode.ACTION_UNSUPPORTED)
