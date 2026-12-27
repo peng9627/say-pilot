@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 from statistics import mean
 from typing import Any, Callable, Mapping, Sequence
@@ -195,7 +196,14 @@ def _number(value: Any, name: str, *, integer: bool = False) -> float | int | No
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise EvaluationError(f"执行结果的 {name} 必须是数字或 null")
-    result: float | int = int(value) if integer else float(value)
+    if integer:
+        if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+            raise EvaluationError(f"执行结果的 {name} 必须是非负整数或 null")
+        result: float | int = int(value)
+    else:
+        result = float(value)
+        if not math.isfinite(result):
+            raise EvaluationError(f"执行结果的 {name} 必须是有限数字或 null")
     if result < 0:
         raise EvaluationError(f"执行结果的 {name} 不能为负数")
     return result

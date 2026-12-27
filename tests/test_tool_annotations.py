@@ -84,11 +84,15 @@ def test_only_action_tools_may_be_destructive():
     """破坏性标记必须如实且只给会投键鼠事件的工具。
 
     quick 与 act_sequence 底层就是 act 的同一条执行链（能点击、能键入），
-    标成非破坏性等于给宿主绕开确认闸门；只读工具一个都不许混进来。
+    手机动作同样会产生真实设备副作用，必须交给宿主的确认闸门；只读工具一个都不许混进来。
     """
     tools = _tools()
     destructive = {
         name for name, t in tools.items()
         if t.annotations and t.annotations.destructive_hint
     }
-    assert destructive == {"act", "act_sequence", "quick", "voice_listen"}
+    assert destructive == {
+        "act", "act_sequence", "quick", "voice_listen",
+        "phone_session_step", "phone_tap", "phone_swipe",
+        "phone_input_text", "phone_nav", "phone_launch_app",
+    }

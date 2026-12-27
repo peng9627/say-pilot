@@ -57,6 +57,19 @@ def test_same_action_id_replays_without_second_execution():
     assert caught.value.code is ErrorCode.IDEMPOTENCY_CONFLICT
 
 
+def test_implicit_action_keeps_legacy_path_outside_interaction_probe():
+    calls = []
+    runtime = TaskRuntime(interaction_probe=lambda: calls.append("probe"))
+    execution, replay = runtime.begin_action(
+        "alpha", action_id="legacy-1", fingerprint="target-a",
+    )
+
+    assert execution is not None and replay is None
+    with execution_scope(execution):
+        checkpoint("before_dispatch")
+    assert calls == []
+
+
 def test_batch_handle_binding_rolls_back_on_persistence_failure(tmp_path, monkeypatch):
     runtime = TaskRuntime(state_path=tmp_path / "state.json")
 

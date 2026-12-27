@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import time
 from typing import Any, Mapping, Sequence
@@ -57,7 +58,14 @@ def _measurement(value: Any, label: str, *, integer: bool = False) -> float | in
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BaselineError(f"{label} 必须是数字或 null")
-    number: float | int = int(value) if integer else float(value)
+    if integer:
+        if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+            raise BaselineError(f"{label} 必须是非负整数或 null")
+        number: float | int = int(value)
+    else:
+        number = float(value)
+        if not math.isfinite(number):
+            raise BaselineError(f"{label} 必须是有限数字或 null")
     if number < 0:
         raise BaselineError(f"{label} 不能为负数")
     return number
@@ -168,8 +176,11 @@ def load_hardware_baseline(source: str | Path | Mapping[str, Any]) -> HardwareBa
                 and sample["model_round_trips"] is None):
             raise BaselineError(f"{label} 没有任何已测指标")
         samples.append(sample)
+    raw_metrics = document.get("metrics")
+    if not isinstance(raw_metrics, Mapping):
+        raise BaselineError("硬件基线 metrics 必须是对象")
     metrics = _metrics(samples)
-    if isinstance(document.get("metrics"), Mapping) and dict(document["metrics"]) != metrics:
+    if dict(raw_metrics) != metrics:
         raise BaselineError("硬件基线 metrics 与 samples 不一致")
     return HardwareBaseline(device, os_name, model, captured_at, metrics, tuple(samples))
 

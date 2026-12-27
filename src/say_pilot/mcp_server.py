@@ -15,6 +15,7 @@ import math
 import re
 import argparse
 import inspect
+import json
 import threading
 import time
 from functools import wraps
@@ -3098,6 +3099,7 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
 
                 handlers[CallToolRequest] = handle_tool_request
     cu = SayPilot(session_key=voice_session_key)
+    from mcp.types import CallToolResult, TextContent
 
     def wrap(fn):
         """统一错误转换：把 SayPilotError 转成可读文本返回给模型。"""
@@ -3105,7 +3107,13 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
             try:
                 return fn(*a, **kw)
             except SayPilotError as e:
-                return e.to_dict()
+                return CallToolResult(
+                    content=[TextContent(
+                        type="text",
+                        text=json.dumps(e.to_dict(), ensure_ascii=False, indent=2),
+                    )],
+                    isError=True,
+                )
         return inner
 
     @app.tool(annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))

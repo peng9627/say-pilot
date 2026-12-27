@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -96,4 +97,56 @@ def test_baseline_file_rejects_mismatched_metrics_and_empty_samples(tmp_path):
     document["metrics"]["average_action_ms"] = 5.0
     document["samples"] = []
     with pytest.raises(BaselineError, match="非空"):
+        load_hardware_baseline(document)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("action_ms", math.nan),
+    ("observation_ms", math.inf),
+    ("model_round_trips", 1.5),
+])
+def test_baseline_rejects_invalid_measurements(field, value):
+    document = {
+        "schema_version": 1,
+        "device": "Pixel 8",
+        "os": "Android 16",
+        "model": "gpt-test",
+        "captured_at": "2026-12-26T00:00:00Z",
+        "metrics": {
+            "sample_count": 1,
+            "average_action_ms": 1.0,
+            "average_observation_ms": "unmeasured",
+            "average_model_round_trips": 1.0,
+        },
+        "samples": [{
+            "scenario_id": "sample",
+            "action_ms": 1.0,
+            "observation_ms": None,
+            "model_round_trips": 1,
+        }],
+    }
+    document["samples"][0][field] = value
+
+    with pytest.raises(BaselineError, match="必须"):
+        load_hardware_baseline(document)
+
+
+@pytest.mark.parametrize("metrics", [None, [], "invalid"])
+def test_baseline_requires_metrics_object(metrics):
+    document = {
+        "schema_version": 1,
+        "device": "Pixel 8",
+        "os": "Android 16",
+        "model": "gpt-test",
+        "captured_at": "2026-12-26T00:00:00Z",
+        "metrics": metrics,
+        "samples": [{
+            "scenario_id": "sample",
+            "action_ms": 1.0,
+            "observation_ms": None,
+            "model_round_trips": 1,
+        }],
+    }
+
+    with pytest.raises(BaselineError, match="metrics 必须是对象"):
         load_hardware_baseline(document)

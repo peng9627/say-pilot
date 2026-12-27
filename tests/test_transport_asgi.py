@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 
 import pytest
@@ -33,6 +34,29 @@ def _websocket_mcp_client():
         base_url="http://127.0.0.1:8765",
         client=("127.0.0.1", 50000),
     )
+
+
+def _initialize_websocket(websocket, request_id):
+    websocket.send_json({
+        "jsonrpc": "2.0", "id": request_id, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        },
+    })
+    initialized = websocket.receive_json()
+    assert initialized["id"] == request_id
+    websocket.send_json({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+
+def _call_websocket_tool(websocket, request_id, name, arguments, *, thread_id):
+    websocket.send_json({
+        "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments, "_meta": {"threadId": thread_id}},
+    })
+    response = websocket.receive_json()
+    text = response["result"]["content"][0]["text"]
+    return json.loads(text)
 
 
 def test_streamable_http_mcp_initializes_through_loopback_middleware():
@@ -192,6 +216,61 @@ def test_websocket_mcp_initializes_and_lists_task_tools_through_loopback():
             listed = websocket.receive_json()
             names = {tool["name"] for tool in listed["result"]["tools"]}
             assert {"begin_task", "task_status", "act", "phone_list_devices"} <= names
+
+
+def test_websocket_connections_isolate_thread_sessions_without_voice_widget():
+    with _websocket_mcp_client() as client:
+        headers = {
+            "host": "127.0.0.1:8765",
+            "origin": "http://127.0.0.1:8765",
+        }
+        with client.websocket_connect("/mcp", headers=headers, subprotocols=["mcp"]) as first:
+            with client.websocket_connect("/mcp", headers=headers, subprotocols=["mcp"]) as second:
+                _initialize_websocket(first, 1)
+                _initialize_websocket(second, 2)
+                first_task = _call_websocket_tool(
+                    first, 3, "begin_task", {"goal": "websocket-a"}, thread_id="thread-a",
+                )
+                second_task = _call_websocket_tool(
+                    second, 4, "begin_task", {"goal": "websocket-b"}, thread_id="thread-b",
+                )
+                first_status = _call_websocket_tool(
+                    first, 5, "task_status", {}, thread_id="thread-a",
+                )
+                second_status = _call_websocket_tool(
+                    second, 6, "task_status", {}, thread_id="thread-b",
+                )
+
+    assert first_task["session_id"] != second_task["session_id"]
+    assert first_status["goal"] == "websocket-a"
+    assert second_status["goal"] == "websocket-b"
+
+
+def test_websocket_business_error_sets_mcp_is_error():
+    with _websocket_mcp_client() as client:
+        with client.websocket_connect(
+            "/mcp",
+            headers={
+                "host": "127.0.0.1:8765",
+                "origin": "http://127.0.0.1:8765",
+            },
+            subprotocols=["mcp"],
+        ) as websocket:
+            _initialize_websocket(websocket, 1)
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "begin_task",
+                    "arguments": {"goal": ""},
+                    "_meta": {"threadId": "protocol-error"},
+                },
+            })
+            response = websocket.receive_json()
+
+    assert response["result"]["isError"] is True
+    assert json.loads(response["result"]["content"][0]["text"])["error"] == "UNRESOLVABLE"
 
 
 @pytest.mark.parametrize(("path", "subprotocols"), [

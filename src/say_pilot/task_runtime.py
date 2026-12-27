@@ -1498,7 +1498,10 @@ class TaskRuntime:
 
     def _check_task_epoch(self, task: TaskRecord, *, before_dispatch: bool = True) -> None:
         sid = task.session_id
-        if self.interaction_probe is not None:
+        # 旧版 MCP 允许直接调用单次动作。该路径创建的是隐式任务，没有完整
+        # 的前台窗口/用户接管上下文，不能因为探测到宿主窗口变化就误杀动作。
+        # 显式任务仍在每个检查点执行交互探测。
+        if task.explicit and self.interaction_probe is not None:
             try:
                 self.interaction_probe()
             except Exception as exc:  # noqa: BLE001 - 接管探测失败必须阻止继续执行

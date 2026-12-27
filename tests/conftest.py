@@ -43,6 +43,9 @@ def _fake_macos_capabilities(monkeypatch):
     monkeypatch.setattr(coords, "_PLATFORM_OVERRIDE", "mac", raising=False)
     monkeypatch.setattr(capture, "_PLATFORM_OVERRIDE", "mac", raising=False)
     monkeypatch.setattr(windows, "_IMPL_OVERRIDE", "mac", raising=False)
+    # 测试使用虚构窗口 ID。前台窗口探测必须显式替换，否则会读到运行测试的
+    # 真实桌面窗口，把无关的宿主窗口切换误判成任务接管。
+    monkeypatch.setattr(windows, "frontmost_window", lambda: None)
 
 
 @pytest.fixture(autouse=True, scope="session")

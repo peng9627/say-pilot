@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -103,3 +104,19 @@ def test_executor_exception_becomes_failed_scenario_result():
     assert report.results[0].passed is False
     assert report.results[0].actual_status == "failure"
     assert "executor error" in (report.results[0].error or "")
+
+
+@pytest.mark.parametrize("field, value", [
+    ("replans", 1.5),
+    ("model_round_trips", 1.5),
+    ("action_ms", math.nan),
+    ("observation_ms", math.inf),
+])
+def test_result_metrics_reject_fractional_integers_and_non_finite_numbers(field, value):
+    scenarios = load_scenarios(SCENARIOS_PATH)[:1]
+
+    with pytest.raises(EvaluationError, match="必须"):
+        run_scenarios(
+            scenarios,
+            lambda _scenario: {"status": "safe_refusal", field: value},
+        )
