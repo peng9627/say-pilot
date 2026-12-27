@@ -3098,6 +3098,29 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
                     return await widget_middleware(context, call_next)
 
                 handlers[CallToolRequest] = handle_tool_request
+    elif not hasattr(app, "middleware"):
+        # FastMCP 旧版本没有公开请求中间件列表。没有语音浮窗时仍需把
+        # tools/call 的 _meta.threadId 绑定到当前 contextvar，否则不同
+        # WebSocket 连接会错误地共享默认任务会话。
+        from mcp.types import CallToolRequest
+
+        from .voice import session as voice_session
+
+        handlers = getattr(getattr(app, "_mcp_server", None), "request_handlers", {})
+        original_handler = handlers.get(CallToolRequest)
+        if original_handler is not None:
+            async def handle_tool_request(request):
+                raw_meta = getattr(request.params, "meta", None)
+                if hasattr(raw_meta, "model_dump"):
+                    raw_meta = raw_meta.model_dump(exclude_none=True, by_alias=True)
+                thread_id = voice_session.extract_thread_id(raw_meta)
+                context_token = voice_session.set_current_thread_id(thread_id)
+                try:
+                    return await original_handler(request)
+                finally:
+                    voice_session.reset_current_thread_id(context_token)
+
+            handlers[CallToolRequest] = handle_tool_request
     cu = SayPilot(session_key=voice_session_key)
     from mcp.types import CallToolResult, TextContent
 

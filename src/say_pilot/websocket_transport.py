@@ -7,12 +7,26 @@ from collections.abc import Mapping
 from typing import Any
 
 import anyio
-import mcp_types as types
 
-from mcp.shared._context_streams import create_context_streams
+try:
+    import mcp_types as types
+except ModuleNotFoundError:
+    from mcp import types
+
+try:
+    from mcp.shared._context_streams import create_context_streams
+except ModuleNotFoundError:
+    create_context_streams = anyio.create_memory_object_stream
 from mcp.shared.message import SessionMessage
 
 from .voice import session as voice_session
+
+
+def _parse_jsonrpc_message(payload: str) -> Any:
+    adapter = getattr(types, "jsonrpc_message_adapter", None)
+    if adapter is not None:
+        return adapter.validate_json(payload, by_name=False)
+    return types.JSONRPCMessage.model_validate_json(payload)
 
 
 class WebSocketMCPApp:
@@ -68,7 +82,7 @@ class WebSocketMCPApp:
                 if payload is None:
                     continue
                 try:
-                    parsed = types.jsonrpc_message_adapter.validate_json(payload, by_name=False)
+                    parsed = _parse_jsonrpc_message(payload)
                 except Exception as exc:
                     await send_stream.send(exc)
                     continue

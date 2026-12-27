@@ -38,7 +38,7 @@ AirCue 的 Swift、Rust、WebRTC 产品架构不纳入迁移范围。`say-pilot`
 | 编排 | `instant.py` 支持本地快命令，`agent/loop.py` 自动创建任务并携带 `task_id` / `action_id`；有 step checks 时自动调用 `verify_task`，没有 checks 时只调用 `finish_task`，不伪造 `verified` | 无 |
 | 验证 | 独立离线 runner、严格 schema、11 个安全 / 异常场景和驱动真实 `TaskRuntime` 的 `ScenarioExecutor` 已建立；硬件基线支持读写与聚合，缺失样本保持 `unmeasured` | 未知平台动作需要注入执行后端；固定设备延迟基线尚未用真实测量报告生成 |
 | 本地传输 | `--transport streamable-http` 与 `--transport websocket` 已接入，只允许绑定 `127.0.0.1` / `::1`，由 loopback 安全中间件校验 Host、Origin、DNS、转发头与 WebSocket Origin | 外部 MCP 宿主与真实 WebSocket 连接仍需按部署验收 |
-| 手机控制 | ADB 适配器、`AndroidDeviceManager`、`PhoneService` 和 13 个 `phone_*` MCP 工具已实现，含模型驱动会话的预算、TTL、新鲜截图、幂等步骤与重启恢复；默认包名白名单为空，写动作要求确认票据，动作后证据失效，`uncertain` 不自动重试 | 尚未完成 Android 真机验收 |
+| 手机控制 | ADB 适配器、`AndroidDeviceManager`、`PhoneService` 和 13 个 `phone_*` MCP 工具已实现，含模型驱动会话的预算、TTL、新鲜截图、幂等步骤与重启恢复；默认包名白名单为空，写动作要求确认票据，动作后证据失效，`uncertain` 不自动重试 | 已完成 MuMu 无线模拟器冒烟验收，覆盖点击、滑动和 ASCII 输入；真实手机和更多系统场景仍待验收 |
 
 ## 优先级总览
 
@@ -52,9 +52,9 @@ AirCue 的 Swift、Rust、WebRTC 产品架构不纳入迁移范围。`say-pilot`
 | O-06 | P1 | 任务状态对外表达与用户决策边界 | 已实现（MCP 与 Agent 返回状态、提示和回执；有 step checks 时自动 `verify_task`，无 checks 只 `finish_task`，不伪造 `verified`） | `types.py`、`task_runtime.py`、`agent/loop.py` |
 | O-07 | P2 | 快脑与慢脑分工 | 已实现（契约见 `DESIGN.md` §16.4；`Agent.run` 先试 `quick`，未命中交给模型循环） | `instant.py`、`agent/loop.py`、`voice/pipeline.py` |
 | O-08 | P2 | 观察证据缓存与采集预算 | 已实现（`ObservationCache` 只存元数据，带 TTL、容量上限、query 摘要、失效原因与快照；不缓存像素） | `observation.py`、`mcp_server.py`、`ax/observer.py`、`query.py` |
-| O-09 | P2 | 分层验证与延迟基线 | 已实现验证工具（全量 `1374 passed, 19 skipped`；离线执行器与基线读写已建立；真实固定设备基线仍未测量） | `tests/`、`evaluation/`、`README.md`、`DESIGN.md` |
+| O-09 | P2 | 分层验证与延迟基线 | 已实现验证工具（全量 `1387 passed, 19 skipped`；离线执行器与基线读写已建立；真实固定设备基线仍未测量） | `tests/`、`evaluation/`、`README.md`、`DESIGN.md` |
 | O-10 | P3 | 平台验收与运行诊断 | 本地诊断核心已实现（`task_status` 暴露 session、generation、epoch、动作通道、降级、uncertain、等待决定、证据生命周期和最终验证依据）；真实 macOS/Windows 平台验收仍待完成 | `task_runtime.py`、`mcp_server.py`、`voice/`、`uia/`、`screens.py`、文档 |
-| O-11 | P1 | Android 手机控制与设备安全边界 | 已实现控制面（ADB 适配器、`PhoneService`、13 个 `phone_*`，含 `AndroidSessionManager` 预算会话；确认票据、白名单、审计与动作后证据失效已接入；真机未验收） | `android/`、`mcp_server.py`、`task_runtime.py`、`audit.py` |
+| O-11 | P1 | Android 手机控制与设备安全边界 | 已实现并完成 MuMu 无线模拟器冒烟验收（ADB 连接、截图、确认票据、坐标点击、滑动、ASCII 输入、导航、白名单启动、动作后证据失效、断开重连）；真实手机和旋转 / 锁屏 / 输入法 / 未授权等场景仍待验收 | `android/`、`mcp_server.py`、`task_runtime.py`、`audit.py` |
 | O-12 | P0 | 会话级句柄账本与 epoch 失效 | 已实现（`SessionLedger`；e*/v*/c*/capture 绑定 session 与 epoch） | `task_runtime.py`、`mcp_server.py` |
 | O-13 | P0 | 三态授权闸门与暂停仲裁 | 已实现（三态授权、面板信号及 `InteractionMonitor` 检查点采样已接入；用户输入或窗口离开前台会暂停并失效旧 epoch） | `policy.py`、`dispatcher.py`、`mcp_server.py`、`task_runtime.py`、`interaction.py` |
 | O-14 | P0 | 每步 fresh observation、目标复查与重新规划 | 已实现核心（`verify_task` 强制重新观察；`act_sequence` 支持 `check_steps`、`step_done`、`needs_replan`） | `mcp_server.py`、`agent/loop.py`、`observation.py` |
@@ -91,9 +91,9 @@ AirCue 的 Swift、Rust、WebRTC 产品架构不纳入迁移范围。`say-pilot`
 - 离线评测：`evaluation/` 提供严格 JSON schema、场景 ID 唯一性校验、统一指标、11 个安全 / 异常场景、驱动真实 `TaskRuntime` 的 `ScenarioExecutor`，以及固定设备硬件基线的读写与聚合。未知平台动作需要注入 `action_backend`，不会默认伪造成成功；没有真实样本时基线保持 `unmeasured`。
 - 新增错误码：`STALE_EVIDENCE`、`SESSION_RESET`、`IDEMPOTENCY_CONFLICT`、`NEEDS_USER`、`MODE_BLOCKED`；`SayPilotError` 支持 `details` 并原样并入 `to_dict()`。
 
-代码级路线项已经接入运行路径。剩余工作主要是需要外部环境或真机数据的验收：Android ADB、白名单和真实设备场景；独立 reviewer、partial planner 与 OCR 后端的真实配置；固定设备上的延迟与误差基线；macOS 真实麦克风、回声和合成输入权限；Windows UIA 与合成输入。Android 控制面没有并列注册 `skyphone`，因为直接并列会绕过 `say-pilot` 的确认票据、包名白名单、证据失效和审计边界；模型驱动的会话通过 `phone_start_session` 等工具复用同一安全边界。
+代码级路线项已经接入运行路径。剩余工作主要是需要外部环境或真机数据的验收：Android 真实手机场景（当前已完成 MuMu 无线模拟器冒烟，覆盖连接、截图、确认票据、点击、滑动、ASCII 输入、导航、白名单启动和断开重连；旋转、锁屏、输入法、未授权与延迟基线仍待验收）；独立 reviewer、partial planner 与 OCR 后端的真实配置；固定设备上的延迟与误差基线；macOS 真实麦克风、回声和合成输入权限；Windows UIA 与合成输入。Android 控制面没有并列注册 `skyphone`，因为直接并列会绕过 `say-pilot` 的确认票据、包名白名单、证据失效和审计边界；模型驱动的会话通过 `phone_start_session` 等工具复用同一安全边界。
 
-本轮新增任务协议、账本、授权、交互接管、Android 控制面与模型驱动会话、语音预览、视觉预算与增量 OCR、观察缓存、任务状态持久化、本地传输（含 WebSocket）和离线评测测试。完整测试结果：`1374 passed, 19 skipped, 1 warning`。跳过项包括缺少 `pyobjc` 的 macOS 专属用例、需要 Windows + Windows PowerShell 5.1 的 UIA 真机用例，以及当前 `mcp` 版本不存在的旧内部导入路径；没有失败项。唯一 warning 来自 Starlette 测试客户端对 `httpx` 的弃用提示。真实麦克风、回声抑制、真实 Android / 桌面平台输入和固定设备延迟仍不在单测可证明的范围内。
+本轮新增任务协议、账本、授权、交互接管、Android 控制面与模型驱动会话、语音预览、视觉预算与增量 OCR、观察缓存、任务状态持久化、本地传输（含 WebSocket）和离线评测测试。完整测试结果：`1387 passed, 19 skipped`。跳过项包括需要 Windows + Windows PowerShell 5.1 的 UIA 真机用例，以及当前环境未提供的其他平台专属用例；没有失败项。测试客户端仍有 Starlette 对 `httpx` 的弃用提示。真实麦克风、回声抑制、真实 Android / 桌面平台输入和固定设备延迟仍不在单测可证明的范围内。
 
 ## 详细优化项
 
@@ -250,7 +250,7 @@ executing → uncertain
 
 当前 `pyproject.toml` 只声明了 pytest 入口。构建、类型检查和 lint 需要沿用仓库现有环境，不在本路线中擅自新增工具链。
 
-本轮已执行 `python3 -m compileall -q src tests`、语音与边界相关目标测试以及完整测试。完整测试为 `1349 passed, 19 skipped`。跳过原因是本机缺少 `pyobjc`、Windows UIA 真机环境和一个旧版 `mcp` 内部导入路径。`ScenarioExecutor` 已驱动真实 `TaskRuntime`、授权和协议校验，未知平台动作必须注入后端；硬件基线工具可读写聚合测量结果，但仓库没有真实固定设备报告，因此默认仍是 `unmeasured`。
+本轮已执行编译检查、语音与边界相关目标测试以及完整测试。完整测试为 `1387 passed, 19 skipped`。跳过项主要是 Windows UIA 真机环境和其他平台专属用例。`ScenarioExecutor` 已驱动真实 `TaskRuntime`、授权和协议校验，未知平台动作必须注入后端；硬件基线工具可读写聚合测量结果，但仓库没有真实固定设备报告，因此默认仍是 `unmeasured`。
 
 ### O-10 平台验收与运行诊断
 
@@ -293,7 +293,7 @@ macOS 已增加 `WindowServer` plist 回退，可在没有 Quartz 时读取显�
 - 已投递动作出现异常时返回 `uncertain` 并使证据失效，禁止自动重试、自动降级或直接报告目标完成
 - 写动作进入任务回执和审计，日志记录长度或摘要，不记录完整输入文本
 
-单元测试已覆盖设备作用域、确认票据、幂等、白名单、文本边界、证据过期、旋转、锁屏、`FLAG_SECURE`、断连、输入法切换、启动失败和坐标边界。真实 Android 设备仍需验收 USB 与无线连接、ADB 未授权、设备断开重连、真实旋转与锁屏、输入法、应用启动和 ADB 延迟。真机完成前只应称为“控制面已实现”，不能称为“真机可用”。
+单元测试已覆盖设备作用域、确认票据、幂等、白名单、文本边界、证据过期、旋转、锁屏、`FLAG_SECURE`、断连、输入法切换、启动失败和坐标边界。2026-12-27 已在 MuMu 无线模拟器 `192.168.0.110:7555`（型号 `V2344A`，1080×1920）完成真实冒烟：设备枚举、截图证据、缺少确认票据的拒绝、确认后的 `home` 导航、桌面空白坐标点击、上下滑动、在 WLAN 代理主机字段输入 `saypilot123`、白名单启动 `com.android.settings`、动作后旧证据失效，以及 ADB 断开 / 重连均通过。输入回执只记录长度 11 和 SHA-256 摘要，未记录正文。真实 Android 手机、ADB 未授权、真实旋转与锁屏、输入法和 ADB 延迟基线仍需验收，因此当前结论是“模拟器冒烟通过”，不能扩展为“所有 Android 设备可用”。
 
 模型驱动的会话由 `android/session.py` 的 `AndroidSessionManager` 管理。`phone_start_session` 绑定显式设备、任务、epoch 与 generation，默认 `max_steps=8`（1–20）、`ttl_s=300`（1–3600）；`phone_screenshot(session_id=...)` 记录该会话唯一的新鲜截图，`phone_session_step` 必须使用最新 `capture_id` 与仍然有效的 `phone_confirm` 票据，并在预算内执行 `phone_tap` / `phone_swipe` / `phone_input_text` / `phone_nav` / `phone_launch_app`。会话状态机为 `planning` / `ready` / `executing` / `blocked` / `uncertain` / `completed` / `cancelled` / `expired`，每次状态推进 revision；`action_id` 是稳定幂等键，相同参数重放原结果，换参数返回 `IDEMPOTENCY_CONFLICT`。`uncertain` 后不能通过新指令或新步骤绕过；`phone_send_instruction` 不重置预算、不延长 TTL 并立即让旧截图失效。会话记录通过 `TaskRuntime` 的 `module_state` 持久化（最多 64 条）：重启后 `executing` 转 `uncertain`、`ready` 转 `planning`，新鲜截图不落盘，指令只保存长度与 sha256，不保存正文。单元测试覆盖会话状态机、预算、TTL、新鲜截图、幂等重放与冲突、重启恢复、不确定阻断和取消。
 
@@ -447,7 +447,7 @@ Freefall 的安全 gate parity、Anil-matcha/open-skydive 的协议测试、Mini
 12. 已完成实现：`TaskRuntime.diagnostics()` 与 `task_status` 运行诊断已接入，第三方许可证归属记录见「参考边界」；跨平台真机冒烟仍待验收
 13. 已完成实现：通过 ADB 适配器、`PhoneService` 和 13 个 `phone_*` 工具接入本地 Android 控制面（含 `AndroidSessionManager` 预算会话）；未并列注册 `skyphone`
 14. 已完成实现：手机动作已绑定 `device_serial`、手机证据、确认票据、专用错误码、风险边界和审计字段
-15. 待验收：完成真实 Android 设备冒烟测试（模型驱动的手机任务会话控制面已实现）
+15. 已完成部分验收：MuMu 无线模拟器已完成连接、截图、确认票据、坐标点击、滑动、ASCII 输入、导航、白名单启动、动作后证据失效和断开重连冒烟；真实手机及旋转、锁屏、输入法、未授权和延迟场景仍待验收（模型驱动的手机任务会话控制面已实现）
 
 ## 完成定义
 
