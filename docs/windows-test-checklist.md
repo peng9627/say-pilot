@@ -13,9 +13,21 @@ python scripts\windows_uia_selftest.py --no-notepad      # 不自动起记事本
 
 它会把取树 / `set_value` / `focus` + `type_text` / 拒绝路径 / 错误码可区分性串起来跑，打印 PASS / FAIL。
 
+新增的真机自检脚本（都在临时隔离配置目录里运行，不碰用户配置与状态文件）：
+
+```powershell
+python scripts\windows_input_selftest.py                         # 真实 WPF 夹具 + Dispatcher 输入 / UIA 降级
+python scripts\windows_input_selftest.py --baseline-out docs\windows-hardware-baseline.json
+python scripts\windows_voice_selftest.py                         # System.Speech 真实朗读 + 真实 Tk 悬浮窗
+```
+
+本机结果：`windows_input_selftest.py` 为 **2/11 PASS**（带 `--baseline-out` 重采时为 3/12 PASS）。通过的是真实 WPF 夹具（101 个 UIA 节点、目标控件均可见、`paintedLabel` 无 `press`）与 `quiet=true` 拒绝后台降级（`NOT_QUIET_CAPABLE`、零注入）；其余 9 项（左键、右键、双击、三击、中键、滚轮、拖拽、`key_press`、`type_text`）全部卡在 `SendInput 0/x, Win32 5`，即本机系统策略拒绝合成输入。`quiet=false` 对自绘控件的 `press` 已真实走到「UIA press 失败，已降级为 click（元素 e4）」，只差最后一步点击落地。`windows_voice_selftest.py` 为 **8 PASS / 1 SKIP**：System.Speech 合成 WAV（123860 字节 PCM）与 `tts.speak` 真实朗读（`Microsoft Huihui Desktop`）、真实 Tk 悬浮窗创建与 topmost、开始按钮启动 VoiceLoop 并在缺 `sounddevice` 时自动暂停、双击 Esc 暂停、transcript 写入真实剪贴板并恢复、关闭清理全部通过；WASAPI 真实麦克风采集因未安装可选依赖 `sounddevice` 跳过。
+
+Windows 全量自动化回归使用 `python -m pytest -q`；本机实测 **1463 passed, 15 skipped**（无失败）。跳过项都是 macOS / POSIX 专属能力：pyobjc、Quartz、AX、POSIX 文件锁、macOS SDK 与全双工套接字。Windows 平台适配、UIA（含 `wait_change`）、Hub、状态文件 ACL 等路径均已通过。
+
 为什么需要 `--hwnd`：`list_windows` 优先枚举输入桌面、只回退到当前线程桌面、两者不合并，所以目标窗口恰好开在代理自己的隔离桌面上时，按 pid 一条都找不到。句柄模式不按 pid 定位，也不会去杀进程（那个窗口不归脚本管理）。
 
-`tests/test_uia.py` 里还有一套 WPF 夹具真机用例（`pytest tests/test_uia.py`），覆盖滑块（`RangeValuePattern`）、复选框（`TogglePattern`）、列表项（`SelectionItemPattern`）、`ScrollPattern` 与桌面错误分支。以前挂在「需人工造场景」下的三条（`NaN` 防护、上界步进、跨桌面错误码）已经全部落到自动化用例里，不再需要手改系统状态。
+`tests/test_uia.py` 里还有一套 WPF 夹具真机用例（`pytest tests/test_uia.py`），覆盖滑块（`RangeValuePattern`）、复选框（`TogglePattern`）、列表项（`SelectionItemPattern`）、`ScrollPattern`、`wait_change` 的真实 UIA 属性事件与超时 / 取消路径，以及桌面错误分支。以前挂在「需人工造场景」下的三条（`NaN` 防护、上界步进、跨桌面错误码）已经全部落到自动化用例里，不再需要手改系统状态。
 
 ## 一、脚本已覆盖
 
@@ -75,6 +87,8 @@ python scripts\windows_uia_selftest.py --no-notepad      # 不自动起记事本
 
 看什么：返回 `uncertain=true` 而不是 `ok=false`；且**没有**静默降级成滚轮注入（前台窗口不应变化）。
 
+另修了一处真机暴露的竞态：`ScrollPattern.Scroll` 是异步请求，桥接调用后立刻读 `VerticalScrollPercent` 会在高负载下读到旧值，把已生效的滚动误报成 `NOT_SCROLLED`（全量回归里 `test_scroll_back_to_edge_is_reported_as_at_edge` 曾偶发失败）。现在调用后在 300ms 内每 20ms 轮询一次，直到百分比变化或超时；百分比未知（`< 0`）立即结束，未位移仍保留 `AT_EDGE` / `NOT_SCROLLED` / `UNVERIFIED` 判定。
+
 ### 5. `VALUE_NOT_APPLIED` 的读回比对
 
 `set_value` 写完会回读精确比对。
@@ -87,7 +101,7 @@ python scripts\windows_uia_selftest.py --no-notepad      # 不自动起记事本
 
 ### 6. `drag` 的副屏与负 origin 坐标
 
-`vision/coords.py` 的 `_move_input()` 已改为 `ABSOLUTE | VIRTUALDESK` 并按虚拟桌面换算，但只有单测覆盖负 origin。
+`vision/coords.py` 的 `_move_input()` 已改为 `ABSOLUTE | VIRTUALDESK` 并按虚拟桌面换算；`screens.py` 现用 `EnumDisplayMonitors` + `GetMonitorInfoW` 逐屏枚举（保留负 origin 与屏间间隙，主屏排前，每屏物理矩形，`scale` 仍为 `1.0`）。多屏布局、负 origin 与主副排序由 `tests/test_screens.py` / `tests/test_capture_geometry.py` 覆盖，但本机只有单块 1920×1080 / 100% 显示器，真实多屏与高 DPI 场景仍未验。
 
 造场景：副屏摆在主屏左侧（副屏 origin 为负），把窗口拖到副屏，`act(action='drag', value='<副屏内终点>')`。
 
@@ -99,16 +113,28 @@ python scripts\windows_uia_selftest.py --no-notepad      # 不自动起记事本
 
 **行为契约已有单测锁定**：`test_quiet.py` 的 `test_ax_failure_does_not_silently_degrade_to_foreground_action` 断言 `press` 的 AX 失败后降级成 `click`（要前台）时被拦在降级处、报 `NOT_QUIET_CAPABLE` 且不留注入痕迹；成对的是 `test_ax_failure_degrades_normally_when_quiet_false`，断言 `quiet=false` 时同样失败会正常降级。另 `test_ax_uncertain.py` 的 `test_dispatcher_does_not_degrade_on_uncertain` 钉住「结果不确定绝不补一次点击」（与 quiet 取值无关）。
 
-未验的是真机上的自绘按钮（无 `InvokePattern`）：沙箱里切不了前台，`quiet=false` 的点击降级路径会先被前台闸门拦下。
+本次的 `scripts\windows_input_selftest.py` 已在真实 WPF 自绘控件 `paintedLabel`（无 `press`）上验证：`quiet=true` 报 `NOT_QUIET_CAPABLE` 且零注入；`quiet=false` 已真实走到「UIA press 失败，已降级为 click」，只差最后的 `SendInput` 点击落地——本机策略返回 `0/2, Win32 5`。在允许注入的桌面上复跑该脚本即可补齐最后一步。
 
 造场景：对自绘按钮（无 `InvokePattern`）发 `press`。
 
 看什么：`quiet=true` → 明确失败；`quiet=false` → 降级为点击且 `degraded=true`。
 
+### 8. `wait_change` 的 UIA 事件订阅
+
+Windows 的 `wait_change` 走 UIA 事件处理器，与 macOS 的 AXObserver 返回同一形状。默认订阅名称、边界、启用、离屏、控件类型、键盘焦点这六类属性，以及结构和焦点事件；默认不含 `ValuePatternIdentifiers.ValueProperty`，避免滚动和逐字输入把等待提前结束。
+
+**已有真机覆盖**：`tests/test_uia.py` 启动真实 WPF 窗口，等待线程订阅后由另一桥接进程点击按钮，断言收到 `UIAPropertyChanged` / `AutomationElementIdentifiers.NameProperty` 且元素是 `lblState`；同时验证无变化时超时返回、取消后能迅速结束长等待。纯逻辑用例在 `tests/test_uia_observer.py`，工具层平台分派在 `tests/test_wait_change.py`。
+
+手工观察时，若目标应用不投递所选 UIA 事件，应返回 `timed_out=true` 而不是假成功；此时直接重取 `get_ui_tree` 或传更具体的 UIA 属性名。对高频控件不要默认加入值变化事件。
+
 ## 三、已知未覆盖
 
-- 混合 DPI 多屏（不同 scale）：`scale_check` 在单屏验证过，跨屏未验
+- 混合 DPI 多屏（不同 scale）：`screens.py` 已逐屏枚举（保留负 origin 与间隙，主屏排前，每屏物理矩形，`scale` 固定 `1.0`）并有单测；本机只有一块 1920×1080 / 100% 显示器，跨屏真实行为未验
 - 高 DPI（150% / 200%）下的截图几何：`verify_scale` 的按像素判据依赖「位图宽 == `_window_rect` 宽」，两者在 Windows 上都出自 `DWMWA_EXTENDED_FRAME_BOUNDS`，单测已钉住同源，但真机未验。造场景：把系统缩放设成 150%，截记事本，看 `scale_check` 是否为 `ok=true` 且 note 为 `scale=1.500`；再点窗口左下角一个已知控件，确认落点不偏
 - 跨桌面的**读取与语义动作**已在本机实测（隔离桌面 `exebox-*` 上跑代理，目标在 `Default`）：把 WPF 夹具用 `CreateProcessW` + `lpDesktop="winsta0\\Default"` 放到交互桌面后，`snapshot` / `press` / `set_value` / `increment` / `scroll` / `focus_state` **6/6 通过**（`snapshot` 99 节点、`press` 命中 `InvokePattern` 且状态 `IDLE → INVOKED`、`set_value` 回读 `cross-desktop`、`increment` 50 → 50.1、`scroll` 0 → 1.42%、`focus_state` 报 `aid=txtInput has_focus=True`）。零配置直接 `snapshot` 枚举 `Default` 上 Chrome / ChatGPT 等 8 个真实窗口也是 8/8 成功。
 - 真正跨不过去的是**注入类动作**：同样跨桌面调 `type_text`，前置闸门全放行（`is_front_window=True`、`assert_typing_target` 报「焦点在输入控件 txtInput」），但 `SendInput` 只注入 `0/20` 个事件、`GetLastError=5 (ERROR_ACCESS_DENIED)`，回读 `txtInput` 仍是 `seed`。所以「`type_text` 真把字打进去」只能在交互桌面上手验
-- `wait_change` 在 UIA 目标上的通知名：目前只有 AX 侧的实测记录
+- 真实自绘容器（Electron / Qt）的 `ScrollPattern`：控件自报可滚但 `VerticalScrollPercent=-1` 时应返回 `uncertain=true`、不降级成滚轮；WPF `ScrollViewer` 一律能报百分比，这类第三方控件本机未验（单测已锁定契约）
+- 真实格式化控件忽略合法 `set_value`：应报 `VALUE_NOT_APPLIED` 且不自动重试；WPF 夹具里只有只读控件（真机实测 `RISKY_BLOCKED`），输入掩码 / 日期格式化控件本机未验（单测已锁定契约）
+- Windows 语音的 WASAPI 真实麦克风采集：本机未安装可选依赖 `sounddevice`，也没有可用麦克风输入；`scripts\windows_voice_selftest.py` 该项 SKIP，其余 8 项（System.Speech 合成 / 真实朗读、Tk 悬浮窗开始 / 双击 Esc 暂停 / transcript 剪贴板 / 关闭清理）全部 PASS
+- 真实第三方 LLM / STT / TTS：环境与配置文件里没有任何相关凭据或 base URL，只验证了协议与本地环回；需要配置真实服务后再做端到端验收
+- Windows 动作 / 观察延迟基线已生成到 `docs/windows-hardware-baseline.json`（Windows 10 19045，10 个样本：`average_action_ms=1444.117`、`average_observation_ms=1835.244`），模型往返仍为 `unmeasured`

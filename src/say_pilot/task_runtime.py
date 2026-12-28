@@ -1046,6 +1046,10 @@ class TaskRuntime:
                 prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent),
             )
             temporary = Path(name)
+            if os.name == "nt":
+                from .windows_acl import harden_private_file
+
+                harden_private_file(temporary)
             try:
                 os.fchmod(fd, 0o600)
             except (AttributeError, OSError):
@@ -1056,6 +1060,10 @@ class TaskRuntime:
                 os.fsync(handle.fileno())
             os.replace(temporary, target)
             temporary = None
+            if os.name == "nt":
+                from .windows_acl import harden_private_file
+
+                harden_private_file(target)
             try:
                 os.chmod(target, 0o600)
             except OSError:
@@ -1206,6 +1214,11 @@ class TaskRuntime:
                         self._persist_permission_hardened = True
                     except OSError:
                         pass
+            else:
+                from .windows_acl import harden_private_file
+
+                if harden_private_file(self.state_path):
+                    self._persist_permission_hardened = True
             payload = _required_dict(
                 json.loads(self.state_path.read_text(encoding="utf-8")), "根",
             )

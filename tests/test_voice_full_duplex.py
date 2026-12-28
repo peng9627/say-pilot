@@ -30,6 +30,11 @@ from say_pilot.voice.full_duplex import (
 RATE = 16000
 FRAME_MS = 20
 
+_POSIX_SOCKET_HOST = pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(socket, "AF_UNIX"),
+    reason="全双工监听仅在 macOS 启用，集成替身依赖 Unix 套接字与 POSIX 启动器",
+)
+
 
 def _sine(ms: int, amp: float, freq: float = 220.0) -> bytes:
     count = RATE * ms // 1000
@@ -499,6 +504,16 @@ def test_request_speak_returns_none_without_listener(isolated_config):
     assert request_speak(path, session_key=None, started=time.time()) is None
 
 
+def test_stale_regular_file_is_treated_as_no_listener(isolated_config):
+    path = full_duplex.socket_path(None)
+    path.write_text("stale", encoding="utf-8")
+    assert full_duplex.listener_available(None) is False
+    assert full_duplex.request_interrupt(None) is False
+    audio = isolated_config / "voice.wav"
+    audio.write_bytes(b"RIFF")
+    assert request_speak(audio, session_key=None, started=time.time()) is None
+
+
 def test_normalize_session_key_matches_auto_rules():
     assert normalize_session_key(" ab/../c! ") == "abc"
     assert normalize_session_key("x" * 80) == "x" * 32
@@ -525,6 +540,7 @@ def _start_listener(monkeypatch, executable: Path, **kwargs) -> FullDuplexListen
     return listener
 
 
+@_POSIX_SOCKET_HOST
 def test_stalled_input_fails_pending_playback_and_listener(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_HELPER_MODE", "stalled")
     monkeypatch.setattr(full_duplex, "_AUDIO_TIMEOUT_SECONDS", 0.25, raising=False)
@@ -539,6 +555,7 @@ def test_stalled_input_fails_pending_playback_and_listener(tmp_path, monkeypatch
         listener.stop()
 
 
+@_POSIX_SOCKET_HOST
 def test_listener_streams_utterance_and_plays_via_socket(tmp_path, monkeypatch):
     utterance = silence(200) + speech(600) + silence(1200)
     monkeypatch.setenv("FAKE_HELPER_MODE", "utterance")
@@ -570,6 +587,7 @@ def test_listener_streams_utterance_and_plays_via_socket(tmp_path, monkeypatch):
     assert full_duplex.listener_available(listener.session_key) is False
 
 
+@_POSIX_SOCKET_HOST
 def test_listener_barge_in_interrupts_playback_and_keeps_user_speech(tmp_path, monkeypatch):
     frames = _chunks(speech(300) + silence(1200))
     schedule = [[0.02, chunk] for chunk in frames]
@@ -602,6 +620,7 @@ def test_listener_barge_in_interrupts_playback_and_keeps_user_speech(tmp_path, m
         listener.stop()
 
 
+@_POSIX_SOCKET_HOST
 def test_listener_suppresses_other_session_speech_but_allows_own(tmp_path, monkeypatch):
     executable = _write_fake_helper(tmp_path)
     monkeypatch.setenv("FAKE_HELPER_MODE", "instant")
@@ -620,6 +639,7 @@ def test_listener_suppresses_other_session_speech_but_allows_own(tmp_path, monke
         listener.stop()
 
 
+@_POSIX_SOCKET_HOST
 def test_listener_start_failure_raises_with_hint_and_cleans_socket(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_HELPER_MODE", "fatal")
     executable = _write_fake_helper(tmp_path)

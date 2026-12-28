@@ -32,6 +32,7 @@ from .interaction import InteractionMonitor, sample_input_serial
 from .observation import ObservationCache, ObservationHistory, compact_tree, image_tokens
 from .resolver import Resolver, refresh_ax, refresh_uia
 from .types import Action, ActionResult, SayPilotError, ErrorCode, Rect, Role, Target, WindowInfo
+from .uia import observer as uia_observer
 from .vision import capture as vision_capture
 from .vision import cdp
 from .vision import coords
@@ -315,8 +316,9 @@ def _apply_query(result: dict[str, Any], roots: list, expr: str, area: Rect | No
     return result
 
 
-#: ``wait_change`` 默认订阅的通知。刻意不含 ``AXValueChanged``——它在滚动和
-#: 动画期间会连续触发，"等到第一次变化"会立刻返回，失去等待的意义。
+#: macOS ``wait_change`` 默认订阅的通知。刻意不含 ``AXValueChanged``——它在滚动
+#: 和动画期间会连续触发，"等到第一次变化"会立刻返回，失去等待的意义。
+#: Windows 使用 ``uia_observer.NOTIFICATIONS`` 对应的一组 UIA 事件。
 _WAIT_NOTIFICATIONS = (
     "AXTitleChanged",
     "AXWindowResized",
@@ -687,27 +689,48 @@ class SayPilot:
     ) -> dict[str, Any]:
         """等界面变完再继续，替代固定 sleep。
 
-        AXObserver 的事件回调只在**订阅的那个进程**里排队；调用方常见的顺序是
-        ``act(...)`` → ``wait_change(...)`` → ``get_ui_tree(...)``，中间那次等待
-        决定了重读时能不能看到新状态。
+        macOS 用 AXObserver，Windows 用 UIA 事件处理器；事件只在**订阅的那个
+        进程**里排队。调用方常见的顺序是 ``act(...)`` → ``wait_change(...)`` →
+        ``get_ui_tree(...)``，中间那次等待决定了重读时能不能看到新状态。
 
-        只订阅窗口级通知（标题/尺寸/位置/子树增删），不订阅 ``AXValueChanged``：
-        后者在滚动、动画、光标闪烁时会疯狂触发，导致"等到第一次变化"提前返回。
+        默认只订阅名称、尺寸、位置、子树与焦点变化，不订阅值变化：后者在滚动、
+        动画、光标闪烁时会疯狂触发，导致"等到第一次变化"提前返回。Windows 只传
+        pid 时会自动选该进程最靠前的可见窗口作为 UIA 订阅根。
         """
         barge_in.check()
-        if pid is None:
-            if window_id is None:
-                raise SayPilotError(
-                    ErrorCode.UNRESOLVABLE,
-                    "必须提供 pid 或 window_id",
-                    "先调用 list_windows 拿到窗口 ID",
-                )
-            pid = win_mod.get_window(window_id).pid
-        names = tuple(notifications) if notifications else _WAIT_NOTIFICATIONS
-        result = ax_observer.wait_change(
-            pid, timeout=timeout, notifications=names,
-            abort_check=barge_in.cancelled,
-        )
+        if pid is None and window_id is None:
+            raise SayPilotError(
+                ErrorCode.UNRESOLVABLE,
+                "必须提供 pid 或 window_id",
+                "先调用 list_windows 拿到窗口 ID",
+            )
+        if plat.WINDOWS:
+            if window_id is not None:
+                win = win_mod.get_window(window_id)
+                if pid is not None and int(pid) != int(win.pid):
+                    raise SayPilotError(
+                        ErrorCode.UNRESOLVABLE,
+                        f"pid {pid} 与窗口 {window_id} 不属于同一进程",
+                        "UIA 事件以窗口为订阅根；只传 window_id，或传与窗口一致的 pid",
+                    )
+            else:
+                win = win_mod.resolve_window(pid=pid)
+            names = tuple(notifications) if notifications else uia_observer.NOTIFICATIONS
+            result = uia_observer.wait_change(
+                win.window_id,
+                pid=win.pid,
+                timeout=timeout,
+                notifications=names,
+                abort_check=barge_in.cancelled,
+            )
+        else:
+            if pid is None:
+                pid = win_mod.get_window(window_id).pid
+            names = tuple(notifications) if notifications else _WAIT_NOTIFICATIONS
+            result = ax_observer.wait_change(
+                pid, timeout=timeout, notifications=names,
+                abort_check=barge_in.cancelled,
+            )
         barge_in.check()
         if result.get("changes"):
             with self._lock:

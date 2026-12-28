@@ -174,6 +174,22 @@ def test_verify_scale_large_window_needs_pixel_level_check():
     assert not ok and "相差" in note
 
 
+@pytest.mark.parametrize("scale", [1.5, 2.0])
+def test_verify_scale_accepts_150_and_200_percent_exact_geometry(scale):
+    """150% / 200% 下只要截图与窗口边界同倍率，几何校验必须通过。"""
+    win = WindowInfo(1, 2, "App", "t", Rect(100, 80, 800, 600))
+    cap = capture.Capture(
+        Path("/dev/null"),
+        win,
+        int(800 * scale),
+        int(600 * scale),
+        scale,
+    )
+    ok, note = capture.verify_scale(cap)
+    assert ok is True, note
+    assert capture.coordinate_problem(cap) is None
+
+
 # ---------------------------------------------------------------------------
 # capture_window 把判定带进结果对象
 # ---------------------------------------------------------------------------

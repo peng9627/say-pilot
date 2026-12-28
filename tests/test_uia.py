@@ -17,6 +17,7 @@ WinForms 不行——它的按钮只暴露为 ``ControlType.Pane``，不带 ``In
 from __future__ import annotations
 
 import json
+import threading
 import time
 
 import pytest
@@ -36,6 +37,7 @@ from say_pilot.types import (
     TreeNode,
 )
 from say_pilot.uia import actions as uia_actions
+from say_pilot.uia import observer as uia_observer
 from say_pilot.uia import tree as uia_tree
 from say_pilot.uia import win as uia_win
 
@@ -956,6 +958,89 @@ def test_uia_degrade_to_click_still_requires_front(monkeypatch):
     assert "press" in ei.value.message
 
 
+def _uia_button_dispatcher(monkeypatch, *, front: bool = True):
+    """构造真实 UIA 异常路径会经过的 Dispatcher 与坐标通道替身。"""
+    from say_pilot import screens
+    from say_pilot import windows as win_mod
+    from say_pilot.types import WindowInfo
+    from say_pilot.vision import coords
+
+    r = Resolver()
+    node = TreeNode(
+        element_id="e0", role=Role.BUTTON, label="自绘按钮",
+        bounds=Rect(100, 100, 80, 40),
+    )
+    snap = TreeSnapshot(channel="uia", roots=[node], node_count=1)
+    r.load_ax(pid=1, window_id=2, snap=snap, elements=[{"automation_id": "painted"}])
+    win = WindowInfo(window_id=2, pid=1, app="x", title="t", bounds=Rect(0, 0, 800, 600))
+    calls = []
+
+    monkeypatch.setattr(win_mod, "get_window", lambda wid: win)
+    monkeypatch.setattr(win_mod, "is_front_window", lambda wid: front)
+    monkeypatch.setattr(screens, "display_at", lambda p, ds=None: object())
+
+    def fake_coord(target, action, value, point, **kw):
+        calls.append((action, point))
+        return ActionResult(
+            ok=True, element_id=target.element_id, action=action,
+            channel="vision", injected_point=point,
+        )
+
+    monkeypatch.setattr(coords, "execute", fake_coord)
+    return Dispatcher(r), calls
+
+
+def test_uia_action_unsupported_exception_degrades_to_click(monkeypatch):
+    """真实桥接用异常报告无可用模式，不能绕过已有的 press→click 降级链。"""
+    def unsupported(*a, **kw):
+        raise SayPilotError(ErrorCode.ACTION_UNSUPPORTED, "元素没有 InvokePattern")
+
+    monkeypatch.setattr(uia_actions, "execute", unsupported)
+    dispatcher, calls = _uia_button_dispatcher(monkeypatch)
+
+    res = dispatcher.act(pid=1, window_id=2, element_id="e0", action="press", quiet=True)
+
+    assert res.ok is True and res.channel == "vision" and res.degraded is True
+    assert len(calls) == 1 and calls[0][0] == "click"
+    assert (calls[0][1].x, calls[0][1].y) == (140.0, 120.0)
+    assert "UIA" in res.detail and "press" in res.detail and "click" in res.detail
+
+
+def test_uia_action_unsupported_exception_still_obeys_quiet_gate(monkeypatch):
+    """异常降级与返回 ok=False 的降级都必须经过安静模式闸门。"""
+    def unsupported(*a, **kw):
+        raise SayPilotError(ErrorCode.ACTION_UNSUPPORTED, "元素没有 InvokePattern")
+
+    monkeypatch.setattr(uia_actions, "execute", unsupported)
+    dispatcher, calls = _uia_button_dispatcher(monkeypatch, front=False)
+
+    with pytest.raises(SayPilotError) as ei:
+        dispatcher.act(pid=1, window_id=2, element_id="e0", action="press", quiet=True)
+
+    assert ei.value.code is ErrorCode.NOT_QUIET_CAPABLE
+    assert "UIA" in ei.value.message and "press" in ei.value.message
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "code",
+    [ErrorCode.RISKY_BLOCKED, ErrorCode.INTERNAL, ErrorCode.VOICE_INTERRUPTED],
+)
+def test_uia_non_unsupported_exception_never_degrades(monkeypatch, code):
+    """安全拒绝、未知内部错误与语音打断不属于「控件没模式」，绝不能补点一次。"""
+    def failed(*a, **kw):
+        raise SayPilotError(code, f"fatal {code}")
+
+    monkeypatch.setattr(uia_actions, "execute", failed)
+    dispatcher, calls = _uia_button_dispatcher(monkeypatch)
+
+    with pytest.raises(SayPilotError) as ei:
+        dispatcher.act(pid=1, window_id=2, element_id="e0", action="press", quiet=False)
+
+    assert ei.value.code is code
+    assert calls == []
+
+
 # ---------------------------------------------------------------------------
 # 5) 真机集成：WPF 窗口上跑一遍 InvokePattern
 # ---------------------------------------------------------------------------
@@ -1024,7 +1109,8 @@ $btn = $win.FindName('btnPress')
 $chk = $win.FindName('chkToggle')
 $list = $win.FindName('scrollList')
 
-$btn.Add_Click({ $lbl.Text = 'INVOKED' })
+# 每次点击都产生新的 Name 值，供多次订阅测试可靠触发属性事件。
+$btn.Add_Click({ $lbl.Text = 'INVOKED ' + [DateTime]::UtcNow.Ticks })
 # TogglePattern.Toggle() 走 ToggleButton.OnToggle，raise 的是 Checked/Unchecked，
 # 不是 Click。用 Click 做断言会把正确行为判成失败。
 # （实测：ToggleState Off->On 翻转成功，但 Click 处理器从未执行。）
@@ -1149,6 +1235,121 @@ def test_press_button_changes_state_via_invoke_pattern(wpf_fixture):
 
     after = uia_win.wait_text(hwnd, "lblState", contains="INVOKED", timeout=10)
     assert "INVOKED" in after["name"]
+
+
+@requires_wpf
+def test_wait_change_receives_real_uia_property_event(wpf_fixture):
+    """真机：另一个桥接进程点击按钮，订阅者必须收到 NameProperty 变化。"""
+    hwnd = int(wpf_fixture["hwnd"])
+    outcome: dict = {}
+
+    def waiter() -> None:
+        try:
+            outcome["result"] = uia_observer.wait_change(
+                hwnd,
+                timeout=8.0,
+                notifications=["AutomationElementIdentifiers.NameProperty"],
+            )
+        except BaseException as exc:  # noqa: BLE001 - 线程异常带回主线程断言
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=waiter, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 12
+    try:
+        # 桥接启动需要时间；循环点击直到事件订阅真正建立并捕获到下一次变化。
+        while thread.is_alive() and time.monotonic() < deadline:
+            uia_win.press(hwnd, "btnPress")
+            thread.join(timeout=0.2)
+    finally:
+        thread.join(timeout=10)
+
+    assert not thread.is_alive(), "wait_change 在给定时间内没有返回"
+    if "error" in outcome:
+        raise outcome["error"]
+    result = outcome["result"]
+    assert result["timed_out"] is False
+    assert result["count"] >= 1
+    name_changes = [
+        change
+        for change in result["changes"]
+        if change.get("notification") == "UIAPropertyChanged"
+        and change.get("property") == "AutomationElementIdentifiers.NameProperty"
+    ]
+    assert name_changes
+    assert any(
+        change.get("automation_id") == "lblState"
+        and str(change.get("name") or "").startswith("INVOKED")
+        for change in name_changes
+    )
+
+
+@requires_wpf
+def test_wait_change_default_subscription_receives_focus_change(wpf_fixture):
+    hwnd = int(wpf_fixture["hwnd"])
+    outcome: dict = {}
+
+    def waiter() -> None:
+        try:
+            outcome["result"] = uia_observer.wait_change(hwnd, timeout=8.0)
+        except BaseException as exc:  # noqa: BLE001 - 线程异常带回主线程断言
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=waiter, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 12
+    targets = ("txtInput", "txtReadOnly")
+    index = 0
+    try:
+        while thread.is_alive() and time.monotonic() < deadline:
+            uia_win.focus(hwnd, targets[index % len(targets)])
+            index += 1
+            thread.join(timeout=0.2)
+    finally:
+        thread.join(timeout=10)
+
+    assert not thread.is_alive(), "默认通知订阅没有收到焦点变化"
+    if "error" in outcome:
+        raise outcome["error"]
+    result = outcome["result"]
+    assert result["timed_out"] is False
+    assert result["registered"] >= len(uia_observer.NOTIFICATIONS)
+    assert any(
+        change.get("automation_id") in targets
+        and change.get("notification") in ("UIAFocusChanged", "UIAPropertyChanged")
+        for change in result["changes"]
+    )
+
+
+@requires_wpf
+def test_wait_change_times_out_without_changes(wpf_fixture):
+    hwnd = int(wpf_fixture["hwnd"])
+    result = uia_observer.wait_change(hwnd, timeout=0.4)
+    assert result["registered"] > 0
+    assert result["timed_out"] is True
+    assert result["count"] == 0
+    assert result["changes"] == []
+
+
+@requires_wpf
+def test_wait_change_abort_stops_long_wait(wpf_fixture):
+    hwnd = int(wpf_fixture["hwnd"])
+    started = time.monotonic()
+    aborted_at: list[float] = []
+
+    def abort_check() -> bool:
+        if not aborted_at and time.monotonic() - started >= 1.0:
+            aborted_at.append(time.monotonic())
+            return True
+        return False
+
+    result = uia_observer.wait_change(
+        hwnd, timeout=20.0, abort_check=abort_check
+    )
+
+    assert result["aborted"] is True
+    assert result["changes"] == []
+    assert time.monotonic() - started < 10.0
 
 
 @requires_wpf

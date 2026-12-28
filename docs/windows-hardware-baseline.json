@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "device": "Windows 桌面（Intel64 Family 6 Model 165 Stepping 3, GenuineIntel）",
+  "os": "Windows-10-10.0.19045-SP0",
+  "model": "unmeasured",
+  "captured_at": "2026-12-28T09:22:01Z",
+  "metrics": {
+    "sample_count": 10,
+    "average_action_ms": 1444.117,
+    "average_observation_ms": 1835.244,
+    "average_model_round_trips": "unmeasured"
+  },
+  "samples": [
+    {
+      "scenario_id": "windows-real-action-1",
+      "action_ms": 1402.984,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "windows-real-action-2",
+      "action_ms": 1350.072,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "windows-real-action-3",
+      "action_ms": 1616.418,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "windows-real-action-4",
+      "action_ms": 1517.289,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "windows-real-action-5",
+      "action_ms": 1333.823,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "windows-real-observation-1",
+      "action_ms": null,
+      "observation_ms": 1865.591,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "windows-real-observation-2",
+      "action_ms": null,
+      "observation_ms": 1798.108,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "windows-real-observation-3",
+      "action_ms": null,
+      "observation_ms": 1978.981,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "windows-real-observation-4",
+      "action_ms": null,
+      "observation_ms": 1725.632,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "windows-real-observation-5",
+      "action_ms": null,
+      "observation_ms": 1807.908,
+      "model_round_trips": null
+    }
+  ]
+}

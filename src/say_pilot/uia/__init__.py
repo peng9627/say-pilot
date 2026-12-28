@@ -5,6 +5,6 @@ Automation。两者的能力边界相似：按标识定位控件、走 IPC 触�
 坐标注入，也不要求目标窗口在前台。
 """
 
-from . import win
+from . import observer, win
 
-__all__ = ["win"]
+__all__ = ["observer", "win"]

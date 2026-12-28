@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -358,13 +359,32 @@ def test_task_state_file_permissions_are_hardened(tmp_path):
     path = tmp_path / "state.json"
     runtime = TaskRuntime(state_path=path)
     runtime.begin_task("alpha", "保存")
-    os.chmod(path, 0o644)
+    if os.name == "nt":
+        granted = subprocess.run(
+            ["icacls", str(path), "/grant", "*S-1-1-0:R"],
+            capture_output=True,
+            timeout=10,
+        )
+        assert granted.returncode == 0
+    else:
+        os.chmod(path, 0o644)
 
     restored = TaskRuntime(state_path=path)
 
     assert restored.persistence_status()["permission_hardened"] is True
     if os.name != "nt":
         assert path.stat().st_mode & 0o077 == 0
+    else:
+        listed = subprocess.run(
+            ["icacls", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        entries = [line for line in listed.stdout.splitlines() if ":(" in line]
+        assert len(entries) == 1
+        assert "(I)" not in entries[0]
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert payload["schema"] == 1
 
