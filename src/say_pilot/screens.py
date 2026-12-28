@@ -89,9 +89,6 @@ _SM_CXVIRTUALSCREEN = 78
 _SM_CYVIRTUALSCREEN = 79
 _SM_CMONITORS = 80
 
-#: ``GetDpiForSystem`` 在 Win10 1607+ 才存在；取不到就按 96dpi 处理。
-_DEFAULT_DPI = 96
-
 
 class _RECT(ctypes.Structure):
     _fields_ = [
@@ -102,39 +99,131 @@ class _RECT(ctypes.Structure):
     ]
 
 
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+_MONITORINFOF_PRIMARY = 1
+
+
+def _windows_monitor_rects(user32) -> list[tuple[Rect, bool]]:
+    """枚举每块物理显示器的桌面坐标矩形。
+
+    ``GetSystemMetrics`` 只给出所有屏幕的并集，无法表达副屏之间的间隙，也
+    无法告诉调用方每块屏各自的 bounds。``EnumDisplayMonitors`` 是能拿到逐屏
+    布局的公开 API；进程声明 DPI 感知后，得到的 RECT 已是物理像素。
+    """
+    try:
+        callback_type = ctypes.WINFUNCTYPE(
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_RECT),
+            ctypes.c_void_p,
+        )
+    except AttributeError:
+        return []
+
+    found: list[tuple[Rect, bool]] = []
+
+    def collect(hmonitor, _hdc, _clip, _lparam):
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(info)
+        try:
+            ok = user32.GetMonitorInfoW(
+                ctypes.c_void_p(hmonitor), ctypes.byref(info)
+            )
+        except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
+            return 1
+        if ok:
+            area = info.rcMonitor
+            found.append(
+                (
+                    Rect(
+                        x=float(area.left),
+                        y=float(area.top),
+                        width=float(area.right - area.left),
+                        height=float(area.bottom - area.top),
+                    ),
+                    bool(info.dwFlags & _MONITORINFOF_PRIMARY),
+                )
+            )
+        return 1
+
+    callback = callback_type(collect)
+    try:
+        user32.EnumDisplayMonitors(None, None, callback, 0)
+    except (AttributeError, OSError, ctypes.ArgumentError):
+        return []
+    return found
+
+
+def _displays_from_monitor_rects(
+    monitors: list[tuple[Rect, bool]],
+) -> list[Display]:
+    """把逐屏 RECT 转成 Display；只接收物理像素，不再乘全局 DPI。"""
+    valid = [
+        (bounds, flag)
+        for bounds, flag in monitors
+        if bounds.width > 0 and bounds.height > 0
+    ]
+    if not valid:
+        return []
+    valid.sort(key=lambda item: (not item[1], item[0].y, item[0].x))
+    has_main = any(flag for _, flag in valid)
+    displays: list[Display] = []
+    for index, (bounds, flag) in enumerate(valid, start=1):
+        displays.append(
+            Display(
+                display_id=index,
+                bounds=bounds,
+                pixel_width=int(round(bounds.width)),
+                pixel_height=int(round(bounds.height)),
+                scale=1.0,
+                is_main=flag if has_main else index == 1,
+            )
+        )
+    return displays
+
+
 def _windows_displays() -> list[Display]:
     """用 user32 枚举显示器。
 
-    坐标系与 macOS 约定保持一致：**物理像素**、主屏左上角为原点、
-    放在主屏左边/上边的副屏 origin 为负。Windows 下鼠标注入同样吃物理像素，
-    所以 ``scale`` 恒为 1.0；不做 per-monitor DPI 换算是因为那需要先让进程
-    声明 DPI 感知，否则读到的本来就是被系统缩放过的坐标。
+    主屏左上角为原点，放在主屏左边/上边的副屏 origin 为负。Windows 下鼠标
+    注入、窗口矩形与截图都使用物理像素，所以 ``scale`` 恒为 1.0。必须先声明
+    DPI 感知，否则 150% / 200% 机器上的系统度量会被虚拟化成逻辑值。
     """
+    from .windows import _ensure_dpi_aware
+
+    _ensure_dpi_aware()
     user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-    dc = user32.GetDC(0)
-    if not dc:
-        raise SayPilotError(ErrorCode.INTERNAL, "枚举显示器失败（GetDC 返回空）")
-    try:
-        dpi = _DEFAULT_DPI
-        try:
-            dpi = int(ctypes.windll.user32.GetDpiForSystem()) or _DEFAULT_DPI
-        except (AttributeError, OSError):
-            pass
-        per_px = dpi / _DEFAULT_DPI  # 例如 150% 环境返回 1.5
-        # GetSystemMetrics 报的是逻辑（被缩放过的）单位，乘回去才是物理像素。
-        vx = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN) * per_px)
-        vy = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN) * per_px)
-        vw = int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN) * per_px)
-        vh = int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN) * per_px)
-    finally:
-        user32.ReleaseDC(0, dc)
+
+    # EnumDisplayMonitors 能逐块返回真实布局（含负 origin 与屏间空隙）。
+    # 它拿到的已经是 DPI-aware 物理坐标，绝不能再乘一次缩放倍率。
+    per_monitor = _windows_monitor_rects(user32)
+    if per_monitor:
+        displays = _displays_from_monitor_rects(per_monitor)
+        if displays:
+            return displays
+
+    # 极老的系统或 API 调用失败时才退回并集度量。此时 GetSystemMetrics
+    # 在已声明 DPI 感知的进程里同样返回物理像素，直接使用原值。
+    vx = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+    vy = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+    vw = int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
+    vh = int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
 
     if vw <= 0 or vh <= 0:
         raise SayPilotError(ErrorCode.INTERNAL, "枚举显示器失败（虚拟桌面尺寸异常）")
 
     # 第一块永远是「主屏」：Windows 主屏左上角恒为 (0,0)，其余屏按虚拟桌面框成一块。
-    main_w = int(user32.GetSystemMetrics(_SM_CXSCREEN) * per_px)
-    main_h = int(user32.GetSystemMetrics(_SM_CYSCREEN) * per_px)
+    main_w = int(user32.GetSystemMetrics(_SM_CXSCREEN))
+    main_h = int(user32.GetSystemMetrics(_SM_CYSCREEN))
     main = Display(
         display_id=1,
         bounds=Rect(x=0.0, y=0.0, width=float(main_w), height=float(main_h)),

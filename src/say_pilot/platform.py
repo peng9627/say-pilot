@@ -94,10 +94,14 @@ def can_input() -> bool:
 def can_observer() -> bool:
     """变更订阅。
 
-    Windows 侧没有与 AXObserver 对等的通用通知（UIA 的事件模型还需要额外
-    实现），因此目前只有 macOS 支持。
+    macOS 走 AXObserver；Windows 走 UIA 事件处理器，依赖系统自带的 Windows
+    PowerShell 5.1。两者事件模型不同，但对调用方都提供 ``wait_change``。
     """
-    return MACOS and _has("ApplicationServices")
+    if MACOS:
+        return _has("ApplicationServices")
+    if WINDOWS:
+        return can_uia()
+    return False
 
 
 def can_window_enum() -> bool:
@@ -131,8 +135,8 @@ _WIN_FALLBACK = {
           "（force_vision=True 看截图、register_points 登记坐标）",
     "screenshot": "Windows 用 DWM 的 PrintWindow 截窗口，无需额外依赖",
     "input": "Windows 用 SendInput 注入，无需额外依赖",
-    "observer": "wait_change 目前只在 macOS 上实现；其他平台请直接重试 get_ui_tree，"
-                "或用 act(verify=true) 让服务端报告界面是否真的变了",
+    "observer": "Windows 的 wait_change 走 UIA 事件订阅，需要 Windows PowerShell 5.1；"
+                "桥接不可用时改用 get_ui_tree 轮询，或用 act(verify=true) 核对界面状态",
     "window_enum": "Windows 用 User32 的 EnumWindows 枚举，无需额外依赖",
     "uia": "Windows 的 UIA 通道需要 Windows PowerShell 5.1（系统自带）："
            "确认 %SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe 存在",

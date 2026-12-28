@@ -19,6 +19,7 @@ from say_pilot import mcp_server as srv
 from say_pilot import permissions as perm_mod
 from say_pilot import platform as plat_mod
 from say_pilot import windows as win_mod
+from say_pilot.platform import can_observer as platform_can_observer
 from say_pilot.types import (
     SayPilotError,
     ErrorCode,
@@ -51,7 +52,7 @@ def on_windows(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 能力探测：Windows 有截图/注入/枚举 + UIA，但没有 AX 与变更订阅
+# 能力探测：Windows 有截图/注入/枚举 + UIA，没有 AX；变更订阅走 UIA
 # ---------------------------------------------------------------------------
 
 
@@ -65,7 +66,17 @@ def test_windows_has_no_accessibility_tree():
     这里断言的是 ``platform.py`` 的静态判定，不碰真机。
     """
     assert plat_mod.can_accessibility() is plat_mod.MACOS
-    assert plat_mod.can_observer() is plat_mod.MACOS
+
+
+def test_can_observer_follows_uia_availability_on_windows(monkeypatch):
+    """原函数不能在 conftest 的 macOS 桩上验证，因此直接调用收集时保存的原函数。"""
+    monkeypatch.setattr(plat_mod, "WINDOWS", True)
+    monkeypatch.setattr(plat_mod, "MACOS", False)
+    monkeypatch.setattr(plat_mod, "can_uia", lambda: True)
+    assert platform_can_observer() is True
+
+    monkeypatch.setattr(plat_mod, "can_uia", lambda: False)
+    assert platform_can_observer() is False
 
 
 def test_require_accessibility_fails_with_platform_code(on_windows):

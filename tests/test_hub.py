@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import http.cookiejar
 import json
 import os
@@ -44,6 +45,10 @@ import json
 import os
 import sys
 import time
+
+for stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
 
 kind = "$kind"
 args = sys.argv[1:]
@@ -127,10 +132,24 @@ class _FakeHub:
 
 
 def _write_fake_cli(folder: Path, kind: str) -> Path:
-    path = folder / f"fake-{kind}"
-    path.write_text(_FAKE_CLI.substitute(python=sys.executable, kind=kind), encoding="utf-8")
-    path.chmod(0o755)
-    return path
+    script = _FAKE_CLI.substitute(python=sys.executable, kind=kind)
+    if sys.platform != "win32":
+        path = folder / f"fake-{kind}"
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+    script_path = folder / f"fake-{kind}.py"
+    script_path.write_text(script, encoding="utf-8")
+    launcher = folder / f"fake-{kind}.cmd"
+    launcher.write_text(
+        f'@echo off\r\n"{sys.executable}" "{script_path}" %*\r\n',
+        encoding="mbcs",
+    )
+    return launcher
+
+
+def _toml_string(value: str | Path) -> str:
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 @pytest.fixture
@@ -187,8 +206,8 @@ def test_hub_config_load_public_dict_and_project_resolution(tmp_path, monkeypatc
     lines = [
         'SAY_PILOT_HUB_AGENT = "claude"',
         'SAY_PILOT_HUB_PROJECT = "proj"',
-        'SAY_PILOT_HUB_WORKSPACE = "' + str(workspace) + '"',
-        'SAY_PILOT_HUB_STATE_DIR = "' + str(tmp_path / "state") + '"',
+        "SAY_PILOT_HUB_WORKSPACE = " + _toml_string(workspace),
+        "SAY_PILOT_HUB_STATE_DIR = " + _toml_string(tmp_path / "state"),
         'SAY_PILOT_HUB_MAX_CONCURRENT = "2"',
         'SAY_PILOT_HUB_WEB_USERS = "admin:web-pass-123"',
         "SAY_PILOT_HUB_WEB_" + "SEC" + 'RET = "web-key-456"',
@@ -687,6 +706,31 @@ def test_web_signed_cookie_survives_restart_and_rejects_tampering(tmp_path, fake
         second.stop()
 
 
+def test_web_logout_consumes_request_body_before_keepalive_reply(tmp_path, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    server = HubWebServer(_FakeHub(cfg), cfg, host="127.0.0.1", port=0, users="admin:web-pass")
+    port = server.start()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        body = json.dumps({"unused": "x" * 1024}).encode("utf-8")
+        conn.request(
+            "POST",
+            "/api/logout",
+            body=body,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+        )
+        first = conn.getresponse()
+        first.read()
+        assert first.status == 200
+        conn.request("GET", "/api/status")
+        second = conn.getresponse()
+        second.read()
+        assert second.status == 401
+    finally:
+        conn.close()
+        server.stop()
+
+
 def test_telegram_whitelist_commands_and_replies(tmp_path, monkeypatch, fake_clis):
     cfg = _make_cfg(tmp_path, fake_clis)
     cfg = replace(cfg, **{"telegram_" + "tok" + "en": "tg-key", "telegram_allowed_users": "42"})
@@ -1043,8 +1087,8 @@ def test_brain_model_config_and_cli_flags(tmp_path, monkeypatch, fake_clis):
         "\n".join([
             'SAY_PILOT_HUB_AGENT = "claude"',
             'SAY_PILOT_HUB_BRAIN_MODEL = "claude-sonnet-4-5"',
-            'SAY_PILOT_HUB_WORKSPACE = "' + str(workspace) + '"',
-            'SAY_PILOT_HUB_STATE_DIR = "' + str(tmp_path / "state") + '"',
+            "SAY_PILOT_HUB_WORKSPACE = " + _toml_string(workspace),
+            "SAY_PILOT_HUB_STATE_DIR = " + _toml_string(tmp_path / "state"),
         ])
         + "\n",
         encoding="utf-8",

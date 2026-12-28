@@ -209,3 +209,90 @@ def test_list_displays_local_environment_is_consistent():
     # 窗口描述在这台机器上必须能正常算出 scale
     info = screens.describe_rect(main.bounds, ds)
     assert info["primary_display"] == main.display_id
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows 显示器 API")
+def test_windows_monitor_enumeration_keeps_each_rect_and_negative_origin():
+    """逐屏枚举必须保留负 origin 与布局间隙，不能压成一块虚拟桌面并集。"""
+    import ctypes
+    import types
+
+    entries = {
+        11: ((-1920, 120, -500, 1200), False),
+        22: ((0, 0, 2560, 1440), True),
+    }
+
+    def get_monitor_info(hmonitor, pointer):
+        handle = hmonitor.value if hasattr(hmonitor, "value") else int(hmonitor)
+        left, top, right, bottom = entries[handle][0]
+        info = ctypes.cast(pointer, ctypes.POINTER(screens._MONITORINFO)).contents
+        info.rcMonitor.left = left
+        info.rcMonitor.top = top
+        info.rcMonitor.right = right
+        info.rcMonitor.bottom = bottom
+        info.dwFlags = 1 if entries[handle][1] else 0
+        return 1
+
+    def enum_display_monitors(_hdc, _clip, callback, _lparam):
+        for handle in entries:
+            callback(handle, None, None, 0)
+        return 1
+
+    fake_user32 = types.SimpleNamespace(
+        EnumDisplayMonitors=enum_display_monitors,
+        GetMonitorInfoW=get_monitor_info,
+    )
+    rects = screens._windows_monitor_rects(fake_user32)
+    displays = screens._displays_from_monitor_rects(rects)
+
+    assert [d.is_main for d in displays] == [True, False]
+    assert displays[0].bounds == screens.Rect(0, 0, 2560, 1440)
+    assert displays[1].bounds == screens.Rect(-1920, 120, 1420, 1080)
+    assert [(d.pixel_width, d.pixel_height, d.scale) for d in displays] == [
+        (2560, 1440, 1.0), (1420, 1080, 1.0),
+    ]
+    assert screens.display_at(screens.Point(100, 100), displays).is_main is True
+    assert screens.display_at(screens.Point(-1000, 500), displays).is_main is False
+    with pytest.raises(SayPilotError) as ei:
+        screens.display_at(screens.Point(-1000, 50), displays)
+    assert ei.value.code is ErrorCode.OUT_OF_BOUNDS
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows 显示器 API")
+@pytest.mark.parametrize(
+    ("dpi", "expected"), [(144, (2880, 1800)), (192, (3840, 2400))],
+)
+def test_windows_metric_fallback_does_not_apply_dpi_twice(
+    monkeypatch, dpi, expected,
+):
+    """DPI-aware 的 GetSystemMetrics 已是物理像素，再乘 1.5/2 会截错屏。"""
+    import ctypes
+    import types
+    from say_pilot import windows as win_mod
+
+    metrics = {
+        screens._SM_CXSCREEN: expected[0],
+        screens._SM_CYSCREEN: expected[1],
+        screens._SM_XVIRTUALSCREEN: 0,
+        screens._SM_YVIRTUALSCREEN: 0,
+        screens._SM_CXVIRTUALSCREEN: expected[0],
+        screens._SM_CYVIRTUALSCREEN: expected[1],
+    }
+    dpi_calls = []
+    fake_user32 = types.SimpleNamespace(
+        GetSystemMetrics=lambda code: metrics[code],
+        GetDpiForSystem=lambda: dpi_calls.append(dpi) or dpi,
+    )
+    monkeypatch.setattr(win_mod, "_ensure_dpi_aware", lambda: None)
+    monkeypatch.setattr(screens, "_windows_monitor_rects", lambda user32: [])
+    monkeypatch.setattr(
+        ctypes, "windll", types.SimpleNamespace(user32=fake_user32), raising=False
+    )
+
+    displays = screens._windows_displays()
+
+    assert len(displays) == 1
+    assert (displays[0].bounds.width, displays[0].bounds.height) == expected
+    assert (displays[0].pixel_width, displays[0].pixel_height) == expected
+    assert displays[0].scale == 1.0
+    assert dpi_calls == [], "DPI 感知后的系统度量不能再乘 GetDpiForSystem"

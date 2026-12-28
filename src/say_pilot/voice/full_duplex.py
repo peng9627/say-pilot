@@ -102,6 +102,8 @@ def enabled() -> bool:
 
 
 def listener_available(session_key: str | None) -> bool:
+    if not hasattr(socket, "AF_UNIX"):
+        return False
     path = socket_path(session_key)
     if not path.exists():
         return False
@@ -118,6 +120,8 @@ def listener_available(session_key: str | None) -> bool:
 
 def cleanup_stale_socket(session_key: str | None) -> None:
     """强制停止后只清理拒绝连接的原套接字，不删除同名新监听。"""
+    if not hasattr(socket, "AF_UNIX"):
+        return
     path = socket_path(session_key)
     try:
         if path.is_symlink() or not path.is_socket():
@@ -136,6 +140,8 @@ def cleanup_stale_socket(session_key: str | None) -> None:
 
 def _connect(session_key: str | None) -> socket.socket | None:
     path = socket_path(session_key)
+    if not hasattr(socket, "AF_UNIX") or not path.exists():
+        return None
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     conn.settimeout(0.5)
     try:
@@ -230,6 +236,8 @@ def request_speak(
 
 
 def _send_command(path: Path, command: dict[str, Any], timeout: float = 0.5) -> bool:
+    if not hasattr(socket, "AF_UNIX"):
+        return False
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     conn.settimeout(timeout)
     try:

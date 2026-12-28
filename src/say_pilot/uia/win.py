@@ -35,6 +35,9 @@ import base64
 import json
 import os
 import subprocess
+import threading
+import time
+from collections.abc import Callable
 from typing import Any
 
 from .. import platform as plat
@@ -739,16 +742,25 @@ try {
       $pat.Scroll($hAmt, $vAmt)
       # 回读验证：Scroll() 不会因为「已经到底」而抛异常，只是什么都不做。
       # 不回读就等于把「一动不动」报成滚动成功，调用方据此以为翻页了。
+      # Scroll() 还是异步请求：WPF 可能要到下一次调度器回合才改偏移，
+      # 立刻回读会把马上要生效的滚动误判成 NOT_SCROLLED，所以有界等待。
       $afterV = -1
       $afterH = -1
-      try {
-        $after = $pat.Current
-        $afterV = [double]$after.VerticalScrollPercent
-        $afterH = [double]$after.HorizontalScrollPercent
-      } catch { }
-      $movedV = ($vAmt -ne $SA::NoAmount -and $afterV -ne $beforeV)
-      $movedH = ($hAmt -ne $SA::NoAmount -and $afterH -ne $beforeH)
-      $moved = ($movedV -or $movedH)
+      $moved = $false
+      $deadline = [DateTime]::UtcNow.AddMilliseconds(300)
+      while ($true) {
+        try {
+          $after = $pat.Current
+          $afterV = [double]$after.VerticalScrollPercent
+          $afterH = [double]$after.HorizontalScrollPercent
+        } catch { }
+        $movedV = ($vAmt -ne $SA::NoAmount -and $afterV -ne $beforeV)
+        $movedH = ($hAmt -ne $SA::NoAmount -and $afterH -ne $beforeH)
+        $moved = ($movedV -or $movedH)
+        if ($moved -or ($afterV -lt 0 -and $afterH -lt 0)) { break }
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Milliseconds 20
+      }
       # 进度百分比读不到（自绘列表常报 -1）时无法回读验证。这时**不能**声称滚成功，
       # 也不能罐报失败：前者是数据造假，后者会诱发一次重复滚动。
       $known = ($beforeV -ge 0 -or $beforeH -ge 0)
@@ -945,6 +957,301 @@ try {
       $focusOut.Add(('is' + '_password'), $protectedField)
       $focusOut | ConvertTo-Json -Compress
     }
+    'wait_change' {
+      # UIA 事件回调必须由持续泵消息的 STA 线程接收。PowerShell 脚本块委托在
+      # UIA 回调线程里没有可用 Runspace（实测收不到事件），所以把回调和队列
+      # 放进 Add-Type 编译出的 C# 类，PowerShell 只用 DoEvents 泵消息。
+      Add-Type -AssemblyName WindowsBase
+      Add-Type -AssemblyName System.Windows.Forms
+      $watchSource = @'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Windows.Automation;
+
+public sealed class CuUiaChange {
+  public string Notification;
+  public string Property;
+  public string StructureChangeType;
+  public string Element;
+  public string AutomationId;
+  public string Name;
+  public string ControlType;
+  public int ProcessId;
+  public long NativeWindowHandle;
+  public double At;
+}
+
+public static class CuUiaWatcher {
+  static readonly ConcurrentQueue<CuUiaChange> Events = new ConcurrentQueue<CuUiaChange>();
+  static readonly List<AutomationProperty> SelectedProperties = new List<AutomationProperty>();
+  static readonly AutomationPropertyChangedEventHandler PropertyHandler = OnPropertyChanged;
+  static readonly StructureChangedEventHandler StructureHandler = OnStructureChanged;
+  static readonly AutomationFocusChangedEventHandler FocusHandler = OnFocusChanged;
+  static AutomationElement Root;
+  static long WindowHandle;
+
+  public static int Count { get { return Events.Count; } }
+
+  static double NowSeconds() {
+    DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+    return Math.Round((DateTime.UtcNow - epoch).TotalSeconds, 3);
+  }
+
+  static AutomationProperty ResolveProperty(string name) {
+    switch (name) {
+      case "AutomationElementIdentifiers.NameProperty": return AutomationElement.NameProperty;
+      case "AutomationElementIdentifiers.BoundingRectangleProperty": return AutomationElement.BoundingRectangleProperty;
+      case "AutomationElementIdentifiers.IsEnabledProperty": return AutomationElement.IsEnabledProperty;
+      case "AutomationElementIdentifiers.IsOffscreenProperty": return AutomationElement.IsOffscreenProperty;
+      case "AutomationElementIdentifiers.ControlTypeProperty": return AutomationElement.ControlTypeProperty;
+      case "AutomationElementIdentifiers.HasKeyboardFocusProperty": return AutomationElement.HasKeyboardFocusProperty;
+      case "ValuePatternIdentifiers.ValueProperty": return ValuePattern.ValueProperty;
+      case "TogglePatternIdentifiers.ToggleStateProperty": return TogglePattern.ToggleStateProperty;
+      case "RangeValuePatternIdentifiers.ValueProperty": return RangeValuePattern.ValueProperty;
+      case "SelectionItemPatternIdentifiers.IsSelectedProperty": return SelectionItemPattern.IsSelectedProperty;
+      case "ExpandCollapsePatternIdentifiers.ExpandCollapseStateProperty": return ExpandCollapsePattern.ExpandCollapseStateProperty;
+      default: return null;
+    }
+  }
+
+  static string Quote(string value) {
+    return (value ?? "").Replace("'", "\\'");
+  }
+
+  static string Describe(AutomationElement element) {
+    try {
+      AutomationElement.AutomationElementInformation c = element.Current;
+      string name = c.Name ?? "";
+      if (name.Length > 120) name = name.Substring(0, 120);
+      return "<UIAElement automation_id='" + Quote(c.AutomationId) +
+             "' name='" + Quote(name) +
+             "' control_type='" + Quote(c.ControlType.ProgrammaticName) + "'>";
+    } catch {
+      return "<UIAElement>";
+    }
+  }
+
+  static CuUiaChange BuildChange(string notification, AutomationElement element) {
+    CuUiaChange change = new CuUiaChange();
+    change.Notification = notification;
+    change.Element = Describe(element);
+    change.At = NowSeconds();
+    try {
+      AutomationElement.AutomationElementInformation c = element.Current;
+      change.AutomationId = c.AutomationId ?? "";
+      change.Name = c.Name ?? "";
+      change.ControlType = c.ControlType.ProgrammaticName ?? "";
+      change.ProcessId = c.ProcessId;
+      change.NativeWindowHandle = c.NativeWindowHandle;
+    } catch { }
+    return change;
+  }
+
+  static bool BelongsToWindow(AutomationElement element, long window) {
+    AutomationElement node = element;
+    for (int depth = 0; depth < 64 && node != null; depth++) {
+      try {
+        if (node.Current.NativeWindowHandle == window) return true;
+        node = TreeWalker.ControlViewWalker.GetParent(node);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  public static void OnPropertyChanged(object sender, AutomationPropertyChangedEventArgs e) {
+    try {
+      bool selected = false;
+      for (int i = 0; i < SelectedProperties.Count; i++) {
+        if (SelectedProperties[i].ProgrammaticName == e.Property.ProgrammaticName) {
+          selected = true;
+          break;
+        }
+      }
+      if (!selected) return;
+      AutomationElement element = sender as AutomationElement;
+      if (element == null) return;
+      CuUiaChange change = BuildChange("UIAPropertyChanged", element);
+      change.Property = e.Property.ProgrammaticName;
+      Events.Enqueue(change);
+    } catch { }
+  }
+
+  public static void OnStructureChanged(object sender, StructureChangedEventArgs e) {
+    try {
+      AutomationElement element = sender as AutomationElement;
+      if (element == null) return;
+      CuUiaChange change = BuildChange("UIAStructureChanged", element);
+      change.StructureChangeType = e.StructureChangeType.ToString();
+      Events.Enqueue(change);
+    } catch { }
+  }
+
+  public static void OnFocusChanged(object sender, AutomationFocusChangedEventArgs e) {
+    try {
+      AutomationElement element = sender as AutomationElement;
+      if (element == null || !BelongsToWindow(element, WindowHandle)) return;
+      Events.Enqueue(BuildChange("UIAFocusChanged", element));
+    } catch { }
+  }
+
+  public static int Register(
+      AutomationElement root, long window, string[] propertyNames,
+      bool structure, bool focus) {
+    Root = root;
+    WindowHandle = window;
+    SelectedProperties.Clear();
+    if (propertyNames != null) {
+      for (int i = 0; i < propertyNames.Length; i++) {
+        AutomationProperty prop = ResolveProperty(propertyNames[i]);
+        if (prop != null && !SelectedProperties.Contains(prop)) {
+          SelectedProperties.Add(prop);
+        }
+      }
+    }
+
+    int registered = 0;
+    if (SelectedProperties.Count > 0) {
+      Automation.AddAutomationPropertyChangedEventHandler(
+        root, TreeScope.Subtree, PropertyHandler, SelectedProperties.ToArray());
+      registered += SelectedProperties.Count;
+    }
+    if (structure) {
+      Automation.AddStructureChangedEventHandler(root, TreeScope.Subtree, StructureHandler);
+      registered += 1;
+    }
+    if (focus) {
+      Automation.AddAutomationFocusChangedEventHandler(FocusHandler);
+      registered += 1;
+    }
+    return registered;
+  }
+
+  public static CuUiaChange[] Drain() {
+    List<CuUiaChange> items = new List<CuUiaChange>();
+    CuUiaChange item;
+    while (Events.TryDequeue(out item)) items.Add(item);
+    return items.ToArray();
+  }
+
+  public static void Stop() {
+    try { Automation.RemoveAllEventHandlers(); } catch { }
+    Root = null;
+    SelectedProperties.Clear();
+  }
+}
+'@
+      Add-Type -TypeDefinition $watchSource -ReferencedAssemblies @('UIAutomationClient', 'UIAutomationTypes')
+
+      $requested = @()
+      if (-not [string]::IsNullOrEmpty($env:CU_UIA_WAIT_NOTIFICATIONS)) {
+        # Windows PowerShell 5.1 的 ConvertFrom-Json 把 JSON 数组作为一个
+        # Object[] 整体输出；外面再套 @() 会变成「一个元素里装着数组」，
+        # 后续 foreach 只看到整段拼接文本，属性一个都注册不上。
+        $parsedNotifications = $env:CU_UIA_WAIT_NOTIFICATIONS | ConvertFrom-Json
+        if ($null -ne $parsedNotifications) { $requested = $parsedNotifications }
+      }
+      $propertyNames = New-Object System.Collections.ArrayList
+      $wantStructure = $false
+      $wantFocus = $false
+      foreach ($notificationName in $requested) {
+        $entry = [string]$notificationName
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        if ($entry -eq 'UIAPropertyChanged') {
+          foreach ($defaultProperty in @('AutomationElementIdentifiers.NameProperty',
+              'AutomationElementIdentifiers.BoundingRectangleProperty',
+              'AutomationElementIdentifiers.IsEnabledProperty',
+              'AutomationElementIdentifiers.IsOffscreenProperty',
+              'AutomationElementIdentifiers.ControlTypeProperty',
+              'AutomationElementIdentifiers.HasKeyboardFocusProperty')) {
+            if (-not $propertyNames.Contains($defaultProperty)) {
+              [void]$propertyNames.Add($defaultProperty)
+            }
+          }
+        } elseif ($entry -eq 'UIAStructureChanged') {
+          $wantStructure = $true
+        } elseif ($entry -eq 'UIAFocusChanged') {
+          $wantFocus = $true
+        } elseif (-not $propertyNames.Contains($entry)) {
+          [void]$propertyNames.Add($entry)
+        }
+      }
+
+      $waitMs = 2000
+      if (-not [string]::IsNullOrEmpty($env:CU_UIA_WAIT_TIMEOUT_MS)) {
+        try { $waitMs = [int]$env:CU_UIA_WAIT_TIMEOUT_MS } catch { $waitMs = 2000 }
+      }
+      if ($waitMs -lt 0) { $waitMs = 0 }
+
+      $propertyArray = [string[]]$propertyNames.ToArray()
+      $registered = [CuUiaWatcher]::Register(
+        $root, $window.ToInt64(), $propertyArray, $wantStructure, $wantFocus)
+      if ($registered -le 0) {
+        [ordered]@{
+          ok = $false
+          error = 'BAD_NOTIFICATION'
+          message = $env:CU_UIA_WAIT_NOTIFICATIONS
+        } | ConvertTo-Json -Compress
+        [CuUiaWatcher]::Stop()
+        break
+      }
+
+      $deadline = [DateTime]::UtcNow.AddMilliseconds($waitMs)
+      $events = @()
+      while ($true) {
+        [System.Windows.Forms.Application]::DoEvents()
+        if ([CuUiaWatcher]::Count -gt 0) {
+          $events = @([CuUiaWatcher]::Drain())
+          break
+        }
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Milliseconds 10
+      }
+      [CuUiaWatcher]::Stop()
+
+      $changes = New-Object System.Collections.ArrayList
+      foreach ($ev in @($events)) {
+        if ($null -eq $ev) { continue }
+        $change = [ordered]@{
+          notification = [string]$ev.Notification
+          element = [string]$ev.Element
+          at = [double]$ev.At
+        }
+        if (-not [string]::IsNullOrEmpty([string]$ev.Property)) {
+          $change['property'] = [string]$ev.Property
+        }
+        if (-not [string]::IsNullOrEmpty([string]$ev.StructureChangeType)) {
+          $change['structure_change_type'] = [string]$ev.StructureChangeType
+        }
+        if (-not [string]::IsNullOrEmpty([string]$ev.AutomationId)) {
+          $change['automation_id'] = [string]$ev.AutomationId
+        }
+        if (-not [string]::IsNullOrEmpty([string]$ev.Name)) {
+          $change['name'] = [string]$ev.Name
+        }
+        if (-not [string]::IsNullOrEmpty([string]$ev.ControlType)) {
+          $change['control_type'] = [string]$ev.ControlType
+        }
+        if ([int]$ev.ProcessId -gt 0) { $change['process_id'] = [int]$ev.ProcessId }
+        if ([long]$ev.NativeWindowHandle -ne 0) {
+          $change['native_window_handle'] = [long]$ev.NativeWindowHandle
+        }
+        [void]$changes.Add($change)
+      }
+
+      $targetPid = 0
+      try { $targetPid = [int]$root.Current.ProcessId } catch { }
+      [ordered]@{
+        ok = $true
+        pid = $targetPid
+        registered = $registered
+        timed_out = ($changes.Count -eq 0)
+        count = $changes.Count
+        changes = @($changes)
+      } | ConvertTo-Json -Compress -Depth 6
+    }
     default {
       [ordered]@{ ok = $false; error = 'BAD_ACTION'; message = $env:CU_UIA_ACTION } | ConvertTo-Json -Compress
     }
@@ -1044,6 +1351,14 @@ def _parse(stdout: str) -> dict[str, Any]:
     )
 
 
+def _stream_text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return value.decode("utf-8", "replace")
+
+
 def _run(
     action: str,
     window_id: int,
@@ -1051,6 +1366,7 @@ def _run(
     value: str | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     extra_env: dict[str, str] | None = None,
+    abort_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     exe = _powershell()
     if exe is None:
@@ -1071,45 +1387,149 @@ def _run(
         env.update(extra_env)
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        cp = subprocess.run(
-            [
-                exe,
-                "-NoProfile",
-                "-NonInteractive",
-                "-STA",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-EncodedCommand",
-                _BOOTSTRAP_ENCODED,
-            ],
-            input=_encode(_PS_SCRIPT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            env=env,
-            creationflags=flags,
-        )
-    except subprocess.TimeoutExpired as e:
-        raise SayPilotError(
-            ErrorCode.TIMEOUT,
-            f"UIA {action} 超时（{timeout:g}s）",
-            "窗口可能无响应；先用 list_windows 确认窗口状态",
-        ) from e
-    except OSError as e:
-        raise SayPilotError(ErrorCode.INTERNAL, f"无法启动 UIA 桥接进程：{e}", "检查 PowerShell 是否可执行") from e
+    argv = [
+        exe,
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        _BOOTSTRAP_ENCODED,
+    ]
+    script_text = _encode(_PS_SCRIPT)
+    script_bytes = script_text.encode("ascii")
+    stdout_text = ""
+    stderr_text = ""
+    returncode = 0
+    aborted = False
 
-    if cp.returncode != 0 and not cp.stdout.strip():
-        detail = (cp.stderr or "").strip()[:300]
+    if abort_check is None:
+        try:
+            cp = subprocess.run(
+                argv,
+                input=script_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                env=env,
+                creationflags=flags,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise SayPilotError(
+                ErrorCode.TIMEOUT,
+                f"UIA {action} 超时（{timeout:g}s）",
+                "窗口可能无响应；先用 list_windows 确认窗口状态",
+            ) from e
+        except OSError as e:
+            raise SayPilotError(
+                ErrorCode.INTERNAL,
+                f"无法启动 UIA 桥接进程：{e}",
+                "检查 PowerShell 是否可执行",
+            ) from e
+        stdout_text = _stream_text(cp.stdout)
+        stderr_text = _stream_text(cp.stderr)
+        returncode = int(cp.returncode)
+    else:
+        try:
+            process = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                creationflags=flags,
+            )
+        except OSError as e:
+            raise SayPilotError(
+                ErrorCode.INTERNAL,
+                f"无法启动 UIA 桥接进程：{e}",
+                "检查 PowerShell 是否可执行",
+            ) from e
+
+        out_parts: list[bytes] = []
+        err_parts: list[bytes] = []
+
+        def read_pipe(stream: Any, bucket: list[bytes]) -> None:
+            try:
+                bucket.append(stream.read())
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        def write_script() -> None:
+            try:
+                if process.stdin is not None:
+                    process.stdin.write(script_bytes)
+                    process.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                if process.stdin is not None:
+                    try:
+                        process.stdin.close()
+                    except OSError:
+                        pass
+
+        readers = [
+            threading.Thread(target=read_pipe, args=(process.stdout, out_parts), daemon=True),
+            threading.Thread(target=read_pipe, args=(process.stderr, err_parts), daemon=True),
+        ]
+        writer = threading.Thread(target=write_script, daemon=True)
+        for thread in readers:
+            thread.start()
+        writer.start()
+
+        timed_out = False
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        try:
+            while process.poll() is None:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    process.kill()
+                    break
+                if abort_check():
+                    aborted = True
+                    process.kill()
+                    break
+                time.sleep(0.03)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            writer.join(timeout=2)
+            for thread in readers:
+                thread.join(timeout=2)
+
+        stdout_text = b"".join(out_parts).decode("utf-8", "replace")
+        stderr_text = b"".join(err_parts).decode("utf-8", "replace")
+        returncode = int(process.returncode or 0)
+        if aborted:
+            return {"ok": True, "aborted": True}
+        if timed_out:
+            raise SayPilotError(
+                ErrorCode.TIMEOUT,
+                f"UIA {action} 超时（{timeout:g}s）",
+                "窗口可能无响应；先用 list_windows 确认窗口状态",
+            )
+
+    if returncode != 0 and not stdout_text.strip():
+        detail = stderr_text.strip()[:300]
         raise SayPilotError(
             ErrorCode.INTERNAL,
-            f"UIA 桥接进程退出码 {cp.returncode}",
+            f"UIA 桥接进程退出码 {returncode}",
             detail or "没有 stderr 输出",
         )
 
-    data = _parse(cp.stdout)
+    data = _parse(stdout_text)
     if data.get("ok"):
         return data
 
@@ -1214,6 +1634,12 @@ def _run(
             f"元素 {target!r} 已经到{'最大' if edge == 'max' else '最小'}值 {data.get('value')!r}，"
             f"步长 {data.get('step')} 无法再{'增' if edge == 'max' else '减'}",
             "这是取值范围边界，不是执行失败：不需要重试，也不需要降级成按键",
+        )
+    if error == "BAD_NOTIFICATION":
+        raise SayPilotError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            "Windows UIA 没有可订阅的通知",
+            f"请求值：{message or '空'}；传入 UIA 事件名或属性 ProgrammaticName",
         )
     raise SayPilotError(
         ErrorCode.INTERNAL,

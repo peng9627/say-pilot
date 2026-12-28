@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -19,6 +21,24 @@ from say_pilot.voice.pipeline import listen_once
 def isolated_config(tmp_path, monkeypatch):
     monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "say-pilot.conf"))
     return tmp_path
+
+
+def test_windows_pid_probe_does_not_send_console_control_event(monkeypatch):
+    if os.name != "nt":
+        pytest.skip("Windows 进程句柄分支")
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                echo.os,
+                "kill",
+                lambda *args: pytest.fail("Windows 进程探测不得调用 os.kill"),
+            )
+            assert echo._pid_alive(child.pid) is True
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
 
 
 def test_speak_marks_echo_window_during_playback_and_tail(monkeypatch):

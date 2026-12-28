@@ -292,11 +292,29 @@ class Dispatcher:
         #    只是动作不是语义动作，报错文本给了完全错误的排查方向。
         if action in SEMANTIC_ACTIONS and target.kind == "ax":
             origin = action  # 降级前的动作名，错误/说明文本必须用它
+            semantic_channel = "UIA" if target.channel == "uia" else "AX"
             # verify 对语义动作同样有效：set_value / press 也会改界面，
             # 而调用方传了 verify=true 却拿到 ``change=None`` 会以为「没变化」，
             # 实际是校验根本没做（早期版本在这里直接 return，静默丢了 verify）。
             baseline = self._take_baseline(window_id, verify)
-            res = self._try_semantic(target, action, value, window_id)
+            try:
+                res = self._try_semantic(target, action, value, window_id)
+            except SayPilotError as e:
+                self._discard_baseline(baseline)
+                baseline = None
+                # 真实 UIA 桥接在控件没有 Invoke / Toggle / SelectionItem 时
+                # 抛 ACTION_UNSUPPORTED；它和旧路径返回 ok=False 表达的是同一件事，
+                # 必须进入下面的坐标降级。其他失败（安全拒绝、结果不确定、超时等）
+                # 处置不同，不能顺手降级，否则可能重复触发有副作用的动作。
+                if e.code is not ErrorCode.ACTION_UNSUPPORTED:
+                    raise
+                res = ActionResult(
+                    ok=False,
+                    element_id=target.element_id,
+                    action=action,
+                    channel=target.channel,
+                    detail=e.message,
+                )
             if res.ok:
                 self._apply_change(res, window_id, baseline, verify)
                 res.elapsed_ms = (time.perf_counter() - started) * 1000
@@ -317,14 +335,14 @@ class Dispatcher:
                         "请重新获取树/截图确认当前状态后再决定"
                     )
                 return res
-            # AX 失败 → 投影成坐标目标降级
+            # 语义通道失败 → 投影成坐标目标降级
             self._discard_baseline(baseline)
             baseline = None
             target = self._degrade_to_coord(target)
             if target is None:
                 raise SayPilotError(
                     ErrorCode.ACTION_UNSUPPORTED,
-                    f"AX 动作 {origin} 失败，且元素无可用边界无法降级",
+                    f"{semantic_channel} 动作 {origin} 失败，且元素无可用边界无法降级",
                     "检查元素是否可见，或重新获取树",
                 )
             # 语义动作在坐标通道没有对应实现，必须投影成等价的原语动作：
@@ -332,7 +350,7 @@ class Dispatcher:
             if action not in COORD_FALLBACK:
                 raise SayPilotError(
                     ErrorCode.ACTION_UNSUPPORTED,
-                    f"AX 动作 {origin} 失败，且该动作在坐标通道没有等价实现",
+                    f"{semantic_channel} 动作 {origin} 失败，且该动作在坐标通道没有等价实现",
                     "set_value 请改用 type_text；increment/decrement 请改用 key_press",
                 )
             fallback = COORD_FALLBACK[origin]
@@ -344,11 +362,14 @@ class Dispatcher:
             #     - 可诊断：消息必须说「动作 press」，否则调用方收到
             #       「动作 click 需要前台」，会怀疑自己是不是误发了 click。
             if quiet and self._needs_foreground(fallback, window_id):
-                raise self._not_quiet_error(fallback, window_id, via=origin)
+                raise self._not_quiet_error(
+                    fallback, window_id, via=origin, semantic_channel=semantic_channel
+                )
             action = fallback
             degraded_from_ax = True
             degrade_note = (
-                f"AX {origin} 失败，已降级为 {fallback}（元素 {target.element_id}）"
+                f"{semantic_channel} {origin} 失败，已降级为 {fallback}"
+                f"（元素 {target.element_id}）"
             )
 
         # 1a) AX 元素 + 只能在坐标/键盘通道实现的动作：投影成坐标目标后继续。
@@ -753,7 +774,10 @@ class Dispatcher:
 
     @staticmethod
     def _not_quiet_error(
-        action: str, window_id: int | None, via: str | None = None
+        action: str,
+        window_id: int | None,
+        via: str | None = None,
+        semantic_channel: str = "AX",
     ) -> SayPilotError:
         """构造 ``NOT_QUIET_CAPABLE``。
 
@@ -785,7 +809,7 @@ class Dispatcher:
             )
         else:
             msg = (
-                f"动作 {via} 的 AX 实现失败，其等价降级动作 {action} 需要 {window_id} "
+                f"动作 {via} 的 {semantic_channel} 实现失败，其等价降级动作 {action} 需要 {window_id} "
                 "成为前台窗口才能执行，而当前它不在前台。安静模式不做这次降级。"
             )
             hint = (

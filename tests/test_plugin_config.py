@@ -38,6 +38,7 @@ def _clean_config_env(monkeypatch):
 
 def test_config_path_uses_user_directory_on_macos_and_windows(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(plugin_config.sys, "platform", "darwin")
     expected_mac = tmp_path / ".config" / "say-pilot" / "say-pilot.conf"
     assert config_path() == expected_mac
@@ -84,7 +85,8 @@ def test_config_file_is_read_and_precedence_is_arg_env_file_default(monkeypatch,
 
     public = load_config().public_dict()
     blob = json.dumps(public, ensure_ascii=False)
-    assert str(path) in blob and "file-test-key" not in blob
+    assert public["path"] == str(path)
+    assert "file-test-key" not in blob
 
 
 def test_missing_file_keeps_defaults(monkeypatch, tmp_path):

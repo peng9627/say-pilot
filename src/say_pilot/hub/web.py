@@ -235,7 +235,11 @@ class HubWebServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 try:
-                    self._route_post()
+                    payload = self._read_json()
+                    if payload is None:
+                        self._send_json(413, {"ok": False, "error": "BODY_TOO_LARGE", "message": "请求体过大"})
+                        return
+                    self._route_post(payload)
                 except Exception:  # noqa: BLE001
                     try:
                         self._send_json(500, {"ok": False, "error": "INTERNAL_ERROR", "message": "服务内部错误"})
@@ -294,10 +298,10 @@ class HubWebServer:
                     return
                 self._send_json(404, {"ok": False, "error": "NOT_FOUND", "message": "未找到该路径"})
 
-            def _route_post(self) -> None:
+            def _route_post(self, payload: dict[str, Any]) -> None:
                 path = urlparse(self.path).path
                 if path == "/api/login":
-                    self._handle_login()
+                    self._handle_login(payload)
                     return
                 if path == "/api/logout":
                     session_value = self._cookie_token()
@@ -306,7 +310,7 @@ class HubWebServer:
                     self._send_json(200, {"ok": True}, {"Set-Cookie": cookie})
                     return
                 if path == "/api/ask":
-                    self._handle_ask()
+                    self._handle_ask(payload)
                     return
                 if path == "/api/new":
                     if not self._current_user():
@@ -320,7 +324,7 @@ class HubWebServer:
                     return
                 self._send_json(404, {"ok": False, "error": "NOT_FOUND", "message": "未找到该路径"})
 
-            def _handle_login(self) -> None:
+            def _handle_login(self, payload: dict[str, Any]) -> None:
                 ip = self._client_ip()
                 if owner._login_blocked(ip):
                     self._send_json(429, {
@@ -328,10 +332,6 @@ class HubWebServer:
                         "error": "TOO_MANY_ATTEMPTS",
                         "message": "登录失败次数过多，请 5 分钟后再试",
                     })
-                    return
-                payload = self._read_json()
-                if payload is None:
-                    self._send_json(413, {"ok": False, "error": "BODY_TOO_LARGE", "message": "请求体过大"})
                     return
                 username = str(payload.get("username") or "").strip()
                 credential = str(payload.get("pass" + "word") or "")
@@ -352,13 +352,9 @@ class HubWebServer:
                 )
                 self._send_json(200, {"ok": True, "username": username}, {"Set-Cookie": cookie})
 
-            def _handle_ask(self) -> None:
+            def _handle_ask(self, payload: dict[str, Any]) -> None:
                 if not self._current_user():
                     self._send_json(401, {"ok": False, "error": "UNAUTHORIZED", "message": "请先登录"})
-                    return
-                payload = self._read_json()
-                if payload is None:
-                    self._send_json(413, {"ok": False, "error": "BODY_TOO_LARGE", "message": "请求体过大"})
                     return
                 text = str(payload.get("text") or "").strip()
                 if not text:

@@ -524,13 +524,27 @@ class AgentRunResult:
 def _terminate(proc: subprocess.Popen, grace: float = 2.0) -> None:
     if proc.poll() is not None:
         return
-    try:
-        if os.name == "posix":
+    if os.name == "posix":
+        try:
             os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
-    except OSError:
-        pass
+        except OSError:
+            pass
+    else:
+        try:
+            stopped = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if stopped.returncode != 0:
+                proc.terminate()
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
     try:
         proc.wait(timeout=grace)
         return
