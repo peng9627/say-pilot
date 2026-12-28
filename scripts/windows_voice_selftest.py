@@ -4,6 +4,8 @@
 在隔离的临时配置目录中验证：
 
 - Windows PowerShell + System.Speech：已安装语音、合成 WAV、产品 TTS 朗读；
+- Windows 原生语音识别：用 System.Speech.Recognition 转写刚合成的 WAV；
+- WinMM 音频辅助程序：NLMS AEC 自检，以及有输入设备时的真实全双工监听；
 - 真实 Tk 悬浮窗：创建与可见性、启动 VoiceLoop、麦克风缺失时的失败状态、
   双击 Esc 暂停、transcript 事件写入剪贴板、关闭清理；
 - 当前环境是否可做 WASAPI 真实麦克风采集（缺依赖或缺设备时记为 SKIP）。
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import json
 import os
 from pathlib import Path
 import shutil
@@ -23,6 +26,7 @@ import sys
 import tempfile
 import time
 import traceback
+import wave
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -169,10 +173,88 @@ def _synth_check(ctx: dict) -> str:
     if not wav_path.exists():
         raise AssertionError("System.Speech 未生成 WAV 文件")
     info = _parse_wav(wav_path.read_bytes())
+    ctx["wav"] = str(wav_path)
+    ctx["wav_info"] = info
     return (
         f"{info['pcm_bytes']} 字节 PCM，{info['sample_rate']} Hz / {info['channels']} 声道 / "
         f"{info['bits']} bit，约 {info['duration_ms']} ms"
     )
+
+
+def _native_stt_check(ctx: dict) -> str:
+    from say_pilot.voice import windows_speech
+
+    wav_path = ctx.get("wav")
+    if not wav_path or not Path(wav_path).is_file():
+        raise SkipCheck("前置 System.Speech 合成 WAV 失败，无法验证原生识别")
+    status = windows_speech.native_status("zh")
+    if not status.get("available"):
+        raise AssertionError(
+            f"Windows 原生语音识别不可用：{status.get('error') or status}"
+        )
+    with wave.open(str(wav_path), "rb") as handle:
+        params = handle.getparams()
+        pcm = handle.readframes(handle.getnframes())
+    text = windows_speech.WindowsSpeechClient(timeout_s=60.0).transcribe(
+        pcm, sample_rate=params.framerate, language="zh"
+    )
+    if not any(token in text for token in ("语音", "自检", "完成", "Windows")):
+        raise AssertionError(f"Windows 原生语音识别结果不含预期词：{text!r}")
+    return (
+        f"{status.get('engine')} / {status.get('locale')}（{status.get('selected')}）"
+        f"识别为 {text!r}"
+    )
+
+
+def _aec_check(ctx: dict) -> str:
+    from say_pilot.voice import windows_audio
+
+    result = windows_audio.selftest_aec()
+    if not (result.get("ok") and result.get("passed")):
+        raise AssertionError(
+            f"WinMM AEC 自检未通过：{json.dumps(result, ensure_ascii=False)}"
+        )
+    erle = float(result.get("erle_db") or 0.0)
+    if erle < 8.0:
+        raise AssertionError(f"WinMM AEC 自检 ERLE 过低：{erle} dB")
+    return f"passed=true，ERLE {erle:.1f} dB；16 kHz 单声道 NLMS 回声消除"
+
+
+def _full_duplex_check(ctx: dict) -> str:
+    from say_pilot.voice import full_duplex, windows_audio
+
+    counts = windows_audio.device_counts()
+    if int(counts.get("wave_in") or 0) <= 0:
+        raise SkipCheck(
+            "本机没有 WinMM 输入设备（waveIn=0），无法启动真实全双工监听"
+        )
+    listener = full_duplex.FullDuplexListener(
+        session_key=f"windows-selftest-fd-{os.getpid()}"
+    )
+    path = full_duplex.socket_path(listener.session_key)
+    detail = ""
+    try:
+        listener.start()
+        if not listener.running:
+            raise AssertionError("FullDuplexListener 启动后 running 为 False")
+        if not path.exists() or path.suffix != ".port":
+            raise AssertionError(f"未写出 Windows TCP 端点文件：{path}")
+        endpoint = json.loads(path.read_text(encoding="utf-8"))
+        if int(endpoint.get("port") or 0) <= 0 or not endpoint.get("token"):
+            raise AssertionError("端点文件缺少端口或访问令牌")
+        if full_duplex.listener_available(listener.session_key) is not True:
+            raise AssertionError("listener_available 未确认刚启动的监听")
+        detail = (
+            f"助手就绪，TCP 127.0.0.1:{endpoint['port']}，"
+            f"输入设备 {counts.get('wave_in')} 个 / 输出设备 {counts.get('wave_out')} 个"
+        )
+    finally:
+        listener.stop()
+    if path.exists():
+        raise AssertionError(f"停止后端点文件未清理：{path}")
+    if full_duplex.listener_available(listener.session_key):
+        raise AssertionError("停止后 listener_available 仍为 True")
+    return detail
 
 
 def _speak_check(ctx: dict) -> str:
@@ -532,7 +614,10 @@ def main() -> int:
     try:
         check("System.Speech 已安装语音", lambda: _voice_list_check(ctx))
         check("System.Speech 合成 WAV", lambda: _synth_check(ctx))
+        check("Windows 原生语音识别转写合成语音", lambda: _native_stt_check(ctx))
         check("产品 tts.speak 真实朗读（provider=system）", lambda: _speak_check(ctx))
+        check("WinMM + NLMS AEC 自检", lambda: _aec_check(ctx))
+        check("真实全双工监听启动", lambda: _full_duplex_check(ctx))
         _run_widget_checks()
         check("WASAPI 真实麦克风采集", _mic_check)
     except Exception as exc:  # noqa: BLE001

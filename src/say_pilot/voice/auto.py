@@ -508,7 +508,7 @@ def _stop_locked(key: str | None, thread_id: str | None, reason: str) -> dict[st
     latest = read_state(key)
     same_instance = latest.get("pid") == pid and latest.get("started_at") == state.get("started_at")
     if active and not still and same_instance:
-        if requested and sys.platform == "darwin":
+        if requested and sys.platform in ("darwin", "win32"):
             from .full_duplex import cleanup_stale_socket
 
             cleanup_stale_socket(None if legacy_state else key)

@@ -5,8 +5,9 @@
 
 * 朗读期间冻结环境底噪，结合 WebRTC VAD、基音和短时能量变化确认插话。
 * 用户整句话继续留在检测器里，说完后作为一条完整语音交给上层转写。
-* 本会话的 TTS 进程通过 Unix socket 把合成好的音频交给监听进程播放；若监听器
-  不存在或启动失败，调用方回退旧的 ``say/afplay`` 链路。
+* macOS 通过 Unix socket、Windows 通过带令牌的本机回环 TCP 把合成好的音频交给
+  监听进程播放；若监听器不存在或启动失败，调用方回退旧的 ``say/afplay`` /
+  ``System.Speech`` 链路。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import math
 import os
 import queue
 import re
+import secrets
 import socket
 import struct
 import subprocess
@@ -32,7 +34,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..plugin_config import ConfigError, config_path, load_config
-from . import barge_in, echo, macos_audio
+from . import barge_in, echo, macos_audio, windows_audio
 from .capture import MAX_PENDING_UTTERANCES, MicError
 from .endpoint import (
     CONTINUOUS_END_SILENCE_MS, CONTINUOUS_MAX_SECONDS, EndpointDetector, EndpointEvent,
@@ -78,18 +80,23 @@ def _socket_key(session_key: str | None) -> str:
     return normalize_session_key(session_key) or DEFAULT_SESSION_KEY
 
 
+def _uses_windows_transport() -> bool:
+    return sys.platform == "win32"
+
+
 def socket_path(session_key: str | None) -> Path:
     key = _socket_key(session_key)
-    candidate = config_path().parent / f"voice-fd-{key}.sock"
+    suffix = ".port" if _uses_windows_transport() else ".sock"
+    candidate = config_path().parent / f"voice-fd-{key}{suffix}"
     if len(os.fsencode(str(candidate))) > _MAX_UNIX_PATH:
         digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:16]
-        candidate = Path(tempfile.gettempdir()) / f"saypilot-fd-{digest}.sock"
+        candidate = Path(tempfile.gettempdir()) / f"saypilot-fd-{digest}{suffix}"
     return candidate
 
 
 def enabled() -> bool:
-    """是否启用全双工：macOS 默认开启，SAY_PILOT_VOICE_FULL_DUPLEX 可强制开关。"""
-    if sys.platform != "darwin":
+    """是否启用全双工：macOS / Windows 默认开启，可用环境变量强制关闭。"""
+    if sys.platform not in ("darwin", "win32"):
         return False
     try:
         raw = load_config().get("SAY_PILOT_VOICE_FULL_DUPLEX", "auto")
@@ -101,10 +108,44 @@ def enabled() -> bool:
     return True
 
 
+def _read_endpoint(path: Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    port = payload.get("port")
+    token = payload.get("token")
+    if not isinstance(port, int) or not isinstance(token, str) or not token:
+        return None
+    return payload
+
+
+def _tcp_connect(path: Path, timeout: float = 0.5) -> tuple[socket.socket, str] | None:
+    endpoint = _read_endpoint(path)
+    if endpoint is None:
+        return None
+    conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    conn.settimeout(timeout)
+    try:
+        conn.connect(("127.0.0.1", int(endpoint["port"])))
+        return conn, str(endpoint["token"])
+    except OSError:
+        conn.close()
+        return None
+
+
 def listener_available(session_key: str | None) -> bool:
+    path = socket_path(session_key)
+    if _uses_windows_transport():
+        connected = _tcp_connect(path, timeout=0.2)
+        if connected is None:
+            return False
+        connected[0].close()
+        return True
     if not hasattr(socket, "AF_UNIX"):
         return False
-    path = socket_path(session_key)
     if not path.exists():
         return False
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -120,6 +161,19 @@ def listener_available(session_key: str | None) -> bool:
 
 def cleanup_stale_socket(session_key: str | None) -> None:
     """强制停止后只清理拒绝连接的原套接字，不删除同名新监听。"""
+    if _uses_windows_transport():
+        path = socket_path(session_key)
+        try:
+            original = path.read_text(encoding="utf-8")
+            connected = _tcp_connect(path, timeout=0.2)
+            if connected is not None:
+                connected[0].close()
+                return
+            if path.read_text(encoding="utf-8") == original:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
     if not hasattr(socket, "AF_UNIX"):
         return
     path = socket_path(session_key)
@@ -140,6 +194,9 @@ def cleanup_stale_socket(session_key: str | None) -> None:
 
 def _connect(session_key: str | None) -> socket.socket | None:
     path = socket_path(session_key)
+    if _uses_windows_transport():
+        connected = _tcp_connect(path)
+        return connected[0] if connected is not None else None
     if not hasattr(socket, "AF_UNIX") or not path.exists():
         return None
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -182,19 +239,26 @@ def request_speak(
     audio_path = str(path)
     if not Path(audio_path).is_file():
         return {"ok": False, "error": "INVALID_PATH", "message": "TTS 音频文件不存在"}
-    conn = _connect(session_key)
-    if conn is None:
-        return None
+    token: str | None = None
+    if _uses_windows_transport():
+        connected = _tcp_connect(socket_path(session_key))
+        if connected is None:
+            return None
+        conn, token = connected
+    else:
+        conn = _connect(session_key)
+        if conn is None:
+            return None
     request_id = uuid.uuid4().hex
-    payload = json.dumps(
-        {
-            "cmd": "speak",
-            "id": request_id,
-            "path": audio_path,
-            "started": float(started),
-        },
-        ensure_ascii=False,
-    ).encode("utf-8") + b"\n"
+    command: dict[str, Any] = {
+        "cmd": "speak",
+        "id": request_id,
+        "path": audio_path,
+        "started": float(started),
+    }
+    if token:
+        command["token"] = token
+    payload = json.dumps(command, ensure_ascii=False).encode("utf-8") + b"\n"
     notified = False
     try:
         conn.sendall(payload)
@@ -236,6 +300,24 @@ def request_speak(
 
 
 def _send_command(path: Path, command: dict[str, Any], timeout: float = 0.5) -> bool:
+    if _uses_windows_transport() or path.suffix == ".port":
+        connected = _tcp_connect(path, timeout=timeout)
+        if connected is None:
+            return False
+        conn = connected[0]
+        payload = dict(command)
+        payload["token"] = connected[1]
+        try:
+            conn.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+            try:
+                conn.recv(4096)
+            except OSError:
+                pass
+            return True
+        except OSError:
+            return False
+        finally:
+            conn.close()
     if not hasattr(socket, "AF_UNIX"):
         return False
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -273,7 +355,16 @@ def interrupt_all_listeners() -> int:
     count = 0
     for root in roots:
         try:
-            candidates = list(root.glob("voice-fd-*.sock")) + list(root.glob("saypilot-fd-*.sock"))
+            if _uses_windows_transport():
+                candidates = (
+                    list(root.glob("voice-fd-*.port"))
+                    + list(root.glob("saypilot-fd-*.port"))
+                )
+            else:
+                candidates = (
+                    list(root.glob("voice-fd-*.sock"))
+                    + list(root.glob("saypilot-fd-*.sock"))
+                )
         except OSError:
             continue
         for path in candidates:
@@ -442,6 +533,7 @@ class FullDuplexListener:
         self._proc: subprocess.Popen[bytes] | None = None
         self._server: socket.socket | None = None
         self._socket_file: Path | None = None
+        self._auth_token: str | None = None
         self._threads: list[threading.Thread] = []
         self._stderr_lines: list[str] = []
         self._stderr_lock = threading.Lock()
@@ -466,11 +558,18 @@ class FullDuplexListener:
         return self._playing
 
     def start(self) -> None:
-        if sys.platform != "darwin":
-            raise FullDuplexError("全双工语音目前只支持 macOS", "Windows 继续使用旧的录音链路")
+        if sys.platform not in ("darwin", "win32"):
+            raise FullDuplexError(
+                "全双工语音目前只支持 macOS 与 Windows",
+                "其他平台继续使用旧的录音链路",
+            )
+        helper_label = "Windows" if sys.platform == "win32" else "macOS"
         try:
-            executable = macos_audio.ensure_helper()
-        except macos_audio.AudioHelperError as exc:
+            if sys.platform == "win32":
+                executable = windows_audio.ensure_helper()
+            else:
+                executable = macos_audio.ensure_helper()
+        except (macos_audio.AudioHelperError, windows_audio.AudioHelperError) as exc:
             raise FullDuplexError(str(exc), exc.hint) from exc
 
         if self._stop_event.is_set():
@@ -493,7 +592,7 @@ class FullDuplexListener:
                 )
         except OSError as exc:
             self._cleanup_socket()
-            raise FullDuplexError(f"无法启动 macOS 音频辅助程序：{exc}") from exc
+            raise FullDuplexError(f"无法启动 {helper_label} 音频辅助程序：{exc}") from exc
 
         for target, name in (
             (self._read_stdout, "say-pilot-fd-stdout"),
@@ -506,12 +605,12 @@ class FullDuplexListener:
             self._threads.append(thread)
 
         if not self._ready_event.wait(_READY_TIMEOUT_SECONDS):
-            message = self.error or "启动 macOS 音频辅助程序超时"
+            message = self.error or f"启动 {helper_label} 音频辅助程序超时"
             hint = self.error_hint
             self.stop()
             raise FullDuplexError(message, hint)
         if self.error or not self.running:
-            message = self.error or "macOS 音频辅助程序未能就绪"
+            message = self.error or f"{helper_label} 音频辅助程序未能就绪"
             hint = self.error_hint
             self.stop()
             raise FullDuplexError(message, hint)
@@ -627,6 +726,55 @@ class FullDuplexListener:
             path.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
+        if _uses_windows_transport():
+            if path.exists():
+                connected = _tcp_connect(path, timeout=0.2)
+                if connected is not None:
+                    connected[0].close()
+                    raise FullDuplexError(
+                        "当前会话已有全双工监听在运行",
+                        "关闭旧的监听后再试，或使用另一个会话",
+                    )
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            token = secrets.token_urlsafe(24)
+            temp_path: Path | None = None
+            try:
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                server.bind(("127.0.0.1", 0))
+                server.listen(8)
+                server.settimeout(0.2)
+                endpoint = {
+                    "version": 1,
+                    "port": int(server.getsockname()[1]),
+                    "token": token,
+                    "pid": os.getpid(),
+                }
+                temp_path = path.with_name(
+                    f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+                )
+                with temp_path.open("x", encoding="utf-8") as handle:
+                    json.dump(endpoint, handle, ensure_ascii=False)
+                os.replace(temp_path, path)
+                temp_path = None
+            except OSError as exc:
+                server.close()
+                raise FullDuplexError(
+                    f"无法创建全双工监听端口：{exc}"
+                ) from exc
+            finally:
+                if temp_path is not None:
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            self._server = server
+            self._socket_file = path
+            self._auth_token = token
+            return
         if path.exists():
             probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             probe.settimeout(0.2)
@@ -669,10 +817,22 @@ class FullDuplexListener:
         path = self._socket_file
         self._socket_file = None
         if path is not None:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if self._auth_token is None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            else:
+                endpoint = _read_endpoint(path)
+                if (
+                    endpoint is not None
+                    and secrets.compare_digest(str(endpoint.get("token") or ""), self._auth_token)
+                ):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        self._auth_token = None
 
     def _accept_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -708,6 +868,14 @@ class FullDuplexListener:
                 return
             if not isinstance(command, dict):
                 return
+            if self._auth_token is not None:
+                provided = command.get("token")
+                if (
+                    not isinstance(provided, str)
+                    or not secrets.compare_digest(provided, self._auth_token)
+                ):
+                    self._reply(conn, {"ok": False, "error": "UNAUTHORIZED"})
+                    return
             name = str(command.get("cmd") or "")
             if name == "interrupt":
                 self._barge_in()
@@ -867,8 +1035,9 @@ class FullDuplexListener:
     def _on_helper_eof(self) -> None:
         if not self._stop_event.is_set() and not self.error:
             detail = self._stderr_tail()
-            self.error = detail or "macOS 音频辅助程序已退出"
-            self.error_hint = "检查麦克风权限与音频设备；已自动回退旧的录音链路"
+            helper = "Windows" if sys.platform == "win32" else "macOS"
+            self.error = detail or f"{helper} 音频辅助程序已退出"
+            self.error_hint = "检查麦克风权限、隐私设置与音频设备；已自动回退旧的录音链路"
         self._ready_event.set()
         self._wake_pending("HELPER_EXITED", self.error or "音频辅助程序已退出")
         self._enqueue(None)

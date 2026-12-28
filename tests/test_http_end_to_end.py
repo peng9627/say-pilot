@@ -87,7 +87,7 @@ def test_transcription_sends_multipart_wav_over_real_http():
     with _loopback_server() as (base, requests):
         client = TranscriptionClient(SttConfig(
             base_url=base + "/v1", api_key="stt-test-key", model="whisper-test",
-            language="zh", timeout_s=5,
+            provider="api", language="zh", timeout_s=5,
         ))
         assert client.transcribe(b"\x00\x01" * 80, sample_rate=16000) == "打开系统设置"
 

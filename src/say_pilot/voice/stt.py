@@ -8,9 +8,11 @@
 * ``SAY_PILOT_STT_API_KEY`` —— 可选；本地服务不填，云端第三方接口按需填
 * ``SAY_PILOT_STT_MODEL`` —— 默认 ``whisper-1``
 * ``SAY_PILOT_STT_LANGUAGE`` —— 可选，如 ``zh``；不填由服务端自动识别
-* ``SAY_PILOT_STT_PROVIDER`` —— ``api``（默认）、``macos_native`` 或 ``auto``；
-  ``macos_native`` 在 macOS 上使用 Speech.framework，失败时回退到 API；``auto``
-  在 macOS 且 Speech 可用时优先原生，其他平台使用 API
+  ``windows_native`` 或 ``auto``；原生 provider 失败时回退到 API；``auto``
+* ``SAY_PILOT_STT_PROVIDER`` —— ``auto``（默认）、``api``、``macos_native`` 或
+  ``windows_native``；原生 provider 失败时回退到 API；``auto``
+  在 macOS 优先 Speech.framework、在 Windows 优先 System.Speech.Recognition，
+  原生不可用时使用 API
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import json
 import re
 import socket
 import struct
+import sys
 import urllib.error
 import urllib.request
 import uuid
@@ -27,7 +30,7 @@ from dataclasses import dataclass
 from ..plugin_config import ConfigError, load_config
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8178/v1"
-STT_PROVIDERS = ("api", "macos_native", "auto")
+STT_PROVIDERS = ("api", "macos_native", "windows_native", "auto")
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]*?\|>")
 _NOISE_TAG_RE = re.compile(
@@ -66,11 +69,11 @@ def clean_transcript(text: str) -> str:
 
 
 def normalize_provider(value: str) -> str:
-    provider = (value or "api").strip().lower()
+    provider = (value or "auto").strip().lower()
     if provider not in STT_PROVIDERS:
         raise ConfigError(
             f"不支持的 STT provider：{provider}",
-            "SAY_PILOT_STT_PROVIDER 只能是 api、macos_native 或 auto",
+            "SAY_PILOT_STT_PROVIDER 只能是 api、macos_native、windows_native 或 auto",
         )
     return provider
 
@@ -96,7 +99,7 @@ def pcm16_to_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
 
 @dataclass
 class SttConfig:
-    provider: str = "api"
+    provider: str = "auto"
     base_url: str = DEFAULT_BASE_URL
     api_key: str = ""
     model: str = "whisper-1"
@@ -122,7 +125,7 @@ class SttConfig:
             return settings.get(env, default)
 
         return cls(
-            provider=normalize_provider(pick(provider, "SAY_PILOT_STT_PROVIDER", "api")),
+            provider=normalize_provider(pick(provider, "SAY_PILOT_STT_PROVIDER", "auto")),
             base_url=pick(base_url, "SAY_PILOT_STT_BASE_URL", DEFAULT_BASE_URL).strip()
             or DEFAULT_BASE_URL,
             api_key=pick(api_key, "SAY_PILOT_STT_API_KEY", ""),
@@ -171,21 +174,27 @@ class TranscriptionClient:
         self.last_provider: str | None = None
 
     def _effective_provider(self) -> str:
-        provider = (self.config.provider or "api").strip().lower()
+        provider = (self.config.provider or "auto").strip().lower()
         if provider not in STT_PROVIDERS:
             raise SttError(
                 f"不支持的 STT provider：{provider}",
-                "SAY_PILOT_STT_PROVIDER 只能是 api、macos_native 或 auto",
+                "SAY_PILOT_STT_PROVIDER 只能是 api、macos_native、windows_native 或 auto",
             )
         if provider == "auto":
-            from . import macos_speech
+            if sys.platform == "darwin":
+                from . import macos_speech
 
-            return "macos_native" if macos_speech.available() else "api"
+                return "macos_native" if macos_speech.available() else "api"
+            if sys.platform == "win32":
+                from . import windows_speech
+
+                return "windows_native" if windows_speech.available() else "api"
+            return "api"
         return provider
 
     def warm_up(self) -> None:
         """原生识别可提前触发系统授权；失败不阻止后续转写走 API 回退。"""
-        if self._effective_provider() != "macos_native":
+        if self._effective_provider() not in ("macos_native", "windows_native"):
             return
         try:
             self._native_client().warm_up()
@@ -197,10 +206,17 @@ class TranscriptionClient:
         return self._effective_provider()
 
     def _native_client(self):
-        if self._native is None:
-            from .macos_speech import MacOSSpeechClient
+        provider = self._effective_provider()
+        if self._native is None or getattr(self, "_native_provider", None) != provider:
+            if provider == "windows_native":
+                from .windows_speech import WindowsSpeechClient
 
-            self._native = MacOSSpeechClient(timeout_s=self.config.timeout_s)
+                self._native = WindowsSpeechClient(timeout_s=self.config.timeout_s)
+            else:
+                from .macos_speech import MacOSSpeechClient
+
+                self._native = MacOSSpeechClient(timeout_s=self.config.timeout_s)
+            self._native_provider = provider
         return self._native
 
     def transcribe(self, pcm: bytes, sample_rate: int = 16000,
@@ -225,8 +241,11 @@ class TranscriptionClient:
             text = self._transcribe_api(pcm, sample_rate, language)
             return clean_transcript(text)
         except SttError as api_error:
+            native_label = (
+                "Windows 系统语音识别" if provider == "windows_native" else "macOS Speech"
+            )
             raise SttError(
-                f"macOS Speech 转写失败：{native_error}；API 回退也失败：{api_error}",
+                f"{native_label} 转写失败：{native_error}；API 回退也失败：{api_error}",
                 getattr(native_error, "hint", None)
                 or getattr(api_error, "hint", None),
             ) from api_error

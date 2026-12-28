@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
+import sys
 import urllib.error
+import wave
 from pathlib import Path
 
 import pytest
@@ -485,4 +488,202 @@ def test_voice_speak_surfaces_api_error_detail(isolated_config, monkeypatch):
         SayPilot().voice_speak("你好")
     assert "HTTP 401" in exc_info.value.message
     assert "SAY_PILOT_TTS_API_KEY" in (exc_info.value.hint or "")
+
+
+def _install_windows_fake_powershell(monkeypatch, *, synth_code=0):
+    calls = []
+
+    class Proc:
+        def __init__(self, code):
+            self.code = code
+
+        def poll(self):
+            return self.code
+
+    def which(name):
+        if name in ("powershell", "pwsh"):
+            return "powershell.exe"
+        return None
+
+    def fake_popen(cmd, **kwargs):
+        env = dict(kwargs.get("env") or {})
+        calls.append(list(cmd))
+        state = {
+            "env": env,
+            "speaking": echo.is_speaking(),
+            "suppress": echo.should_suppress("alpha"),
+            "owner": echo.speaking_owner(),
+        }
+        wav = env.get("SAY_PILOT_SAY_WAV")
+        if wav:
+            Path(wav).write_bytes(b"RIFF" + b"\x00" * 40)
+        calls[-1] = {"cmd": list(cmd), **state}
+        return Proc(synth_code)
+
+    monkeypatch.setattr(tts.sys, "platform", "win32")
+    monkeypatch.setattr(tts.shutil, "which", which)
+    monkeypatch.setattr(tts.subprocess, "Popen", fake_popen)
+    return calls
+
+
+def test_windows_system_tts_synthesizes_wav_for_full_duplex_listener(monkeypatch):
+    calls = _install_windows_fake_powershell(monkeypatch)
+    seen = {}
+
+    def fake_request_speak(path, *, session_key, started, timeout=65.0):
+        seen["path"] = Path(path)
+        seen["exists"] = Path(path).is_file()
+        seen["bytes"] = Path(path).read_bytes()
+        seen["session_key"] = session_key
+        seen["owner"] = echo.speaking_owner()
+        seen["speaking"] = echo.is_speaking()
+        seen["suppress_beta"] = echo.should_suppress("beta")
+        seen["suppress_alpha"] = echo.should_suppress("alpha")
+        return {"ok": True, "interrupted": False}
+
+    monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: True)
+    monkeypatch.setattr(tts.full_duplex, "request_speak", fake_request_speak)
+
+    with tts.session_scope("alpha"):
+        assert tts.speak(
+            "你好",
+            config=tts.TtsConfig(provider="system", voice="Microsoft Huihui Desktop"),
+        ) is True
+
+    assert tts.last_error == "" and tts.last_error_hint == ""
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["cmd"][0] == "powershell.exe"
+    assert "System.Speech" in call["cmd"][-1]
+    assert "SpeechAudioFormatInfo" in call["cmd"][-1]
+    assert "SetOutputToWaveFile" in call["cmd"][-1]
+    assert call["env"]["SAY_PILOT_SAY_TEXT"] == "你好"
+    assert call["env"]["SAY_PILOT_SAY_VOICE"] == "Microsoft Huihui Desktop"
+    assert Path(call["env"]["SAY_PILOT_SAY_WAV"]).name == "speech.wav"
+    assert call["speaking"] is False and call["suppress"] is False
+    assert seen["exists"] is True and seen["bytes"][:4] == b"RIFF"
+    assert seen["session_key"] == "alpha" and seen["owner"] == "alpha"
+    assert seen["speaking"] is True
+    assert seen["suppress_alpha"] is False and seen["suppress_beta"] is True
+    assert not seen["path"].exists()
+
+
+def test_windows_system_tts_falls_back_to_direct_when_listener_disappears(monkeypatch):
+    calls = _install_windows_fake_powershell(monkeypatch)
+    monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: True)
+    monkeypatch.setattr(tts.full_duplex, "request_speak", lambda *a, **kw: None)
+
+    assert tts.speak(
+        "你好",
+        config=tts.TtsConfig(provider="system", voice="voice-a"),
+        session_key="alpha",
+    ) is True
+
+    assert tts.last_error == ""
+    assert len(calls) == 2
+    synth, direct = calls
+    assert "SetOutputToWaveFile" in synth["cmd"][-1]
+    assert synth["env"]["SAY_PILOT_SAY_WAV"].endswith("speech.wav")
+    assert "SetOutputToWaveFile" not in direct["cmd"][-1]
+    assert "SAY_PILOT_SAY_WAV" not in direct["env"]
+    assert direct["env"]["SAY_PILOT_SAY_TEXT"] == "你好"
+    assert direct["env"]["SAY_PILOT_SAY_VOICE"] == "voice-a"
+    assert synth["speaking"] is False and synth["suppress"] is False
+    assert direct["speaking"] is True and direct["suppress"] is True
+    assert not Path(synth["env"]["SAY_PILOT_SAY_WAV"]).exists()
+
+
+def test_windows_api_tts_plays_returned_wav_via_full_duplex_listener(monkeypatch):
+    wav = b"RIFF" + b"\x00" * 40
+    monkeypatch.setattr(tts.urllib.request, "urlopen", lambda *a, **kw: _FakeResponse(wav))
+    monkeypatch.setattr(tts.sys, "platform", "win32")
+    monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: True)
+    monkeypatch.setattr(
+        tts.subprocess, "Popen", lambda *a, **kw: pytest.fail("不应启动 PowerShell")
+    )
+    seen = {}
+
+    def fake_request_speak(path, *, session_key, started, timeout=65.0):
+        seen["path"] = Path(path)
+        seen["bytes"] = Path(path).read_bytes()
+        seen["session_key"] = session_key
+        seen["speaking"] = echo.is_speaking()
+        return {"ok": True, "interrupted": False}
+
+    monkeypatch.setattr(tts.full_duplex, "request_speak", fake_request_speak)
+
+    assert tts.speak(
+        "你好", config=tts.TtsConfig(provider="api"), session_key="alpha"
+    ) is True
+    assert seen["bytes"] == wav and seen["session_key"] == "alpha"
+    assert seen["speaking"] is True
+    assert not seen["path"].exists()
+    assert tts.last_error == ""
+
+
+def test_windows_api_tts_falls_back_to_soundplayer_when_listener_disappears(monkeypatch):
+    wav = b"RIFF" + b"\x00" * 40
+    monkeypatch.setattr(tts.urllib.request, "urlopen", lambda *a, **kw: _FakeResponse(wav))
+    monkeypatch.setattr(tts.sys, "platform", "win32")
+    monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: True)
+    monkeypatch.setattr(tts.full_duplex, "request_speak", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        tts.shutil,
+        "which",
+        lambda name: "powershell.exe" if name in ("powershell", "pwsh") else None,
+    )
+    played = {}
+
+    class Proc:
+        def poll(self):
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        env = dict(kwargs.get("env") or {})
+        played["cmd"] = list(cmd)
+        played["env"] = env
+        played["audio"] = Path(env["SAY_PILOT_TTS_FILE"]).read_bytes()
+        played["speaking"] = echo.is_speaking()
+        return Proc()
+
+    monkeypatch.setattr(tts.subprocess, "Popen", fake_popen)
+
+    assert tts.speak(
+        "你好", config=tts.TtsConfig(provider="api"), session_key="alpha"
+    ) is True
+    assert played["audio"] == wav
+    assert "SoundPlayer" in played["cmd"][-1]
+    assert "PlaySync" in played["cmd"][-1]
+    assert played["speaking"] is True
+    assert not Path(played["env"]["SAY_PILOT_TTS_FILE"]).exists()
+    assert tts.last_error == ""
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32"
+    or not (shutil.which("powershell") or shutil.which("pwsh")),
+    reason="需要 Windows PowerShell 与 System.Speech",
+)
+def test_windows_system_tts_produces_16khz_mono_pcm_wav_via_real_powershell():
+    seen = {}
+
+    def fake_request_speak(path, *, session_key, started, timeout=65.0):
+        data = Path(path).read_bytes()
+        with wave.open(io.BytesIO(data), "rb") as handle:
+            seen["params"] = handle.getparams()
+            seen["frames"] = handle.getnframes()
+        return {"ok": True, "interrupted": False}
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tts.full_duplex, "listener_available", lambda key: True)
+        patch.setattr(tts.full_duplex, "request_speak", fake_request_speak)
+        assert tts.speak(
+            "Windows 语音自检完成", config=tts.TtsConfig(provider="system")
+        ) is True
+
+    assert tts.last_error == ""
+    assert seen["params"].nchannels == 1
+    assert seen["params"].framerate == 16000
+    assert seen["params"].sampwidth == 2
+    assert seen["frames"] > 0
 

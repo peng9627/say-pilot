@@ -48,6 +48,7 @@ where = ["src"]
     "macos_speech_info.plist",
     "macos_audio_helper.m",
     "macos_audio_info.plist",
+    "windows_audio_helper.cs",
 ]
 "say_pilot.evaluation" = ["scenarios.json"]
 

@@ -36,6 +36,7 @@ def test_repeated_filler_with_and_without_a_command():
 def test_transcription_client_cleans_api_native_and_fallback_results(monkeypatch):
     from say_pilot.voice import macos_speech
 
+    monkeypatch.setattr(macos_speech.sys, "platform", "darwin")
     monkeypatch.setattr(macos_speech, "available", lambda: True)
     api_client = TranscriptionClient(SttConfig(provider="api"))
     monkeypatch.setattr(api_client, "_transcribe_api", lambda *a, **k: "<|speaker:0|> [noise]")

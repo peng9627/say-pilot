@@ -3707,7 +3707,7 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
 
         provider 来自用户级 say-pilot.conf 或同名环境变量：system（默认，
         macOS say / Windows System.Speech）、api（POST {SAY_PILOT_TTS_BASE_URL}/audio/speech，
-        WAV 优先交给 macOS 全双工监听器播放，否则用 afplay / SoundPlayer）或 auto（系统合成失败时可回退 API）。
+        WAV 优先交给 macOS / Windows 全双工监听器播放，否则用 afplay / SoundPlayer）或 auto（系统合成失败时可回退 API）。
         系统音色用 SAY_PILOT_TTS_VOICE；API 音色用 SAY_PILOT_TTS_API_VOICE，
         默认 alloy。该工具不调用 LLM（api 只调用 TTS 语音合成接口），也不操作其它应用。
         用户可在悬浮面板点「打断朗读」中途停止：此时返回 ok=true、spoken=false、

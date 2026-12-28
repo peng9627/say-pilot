@@ -92,7 +92,7 @@ def test_config_file_is_read_and_precedence_is_arg_env_file_default(monkeypatch,
 def test_missing_file_keeps_defaults(monkeypatch, tmp_path):
     monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "missing.conf"))
     cfg = SttConfig.from_env()
-    assert cfg.provider == "api"
+    assert cfg.provider == "auto"
     assert cfg.base_url == DEFAULT_BASE_URL
     assert TtsConfig.from_env().voice == ""
 
@@ -104,7 +104,7 @@ def test_invalid_stt_provider_is_rejected_without_leaking_value(monkeypatch, tmp
 
     with pytest.raises(ConfigError) as exc_info:
         SttConfig.from_env()
-    assert "api、macos_native 或 auto" in (exc_info.value.hint or "")
+    assert "windows_native" in (exc_info.value.hint or "")
 
 
 def test_invalid_toml_reports_path_without_leaking_file_contents(monkeypatch, tmp_path):

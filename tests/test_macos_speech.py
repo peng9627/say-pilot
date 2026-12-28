@@ -31,6 +31,7 @@ def test_native_unavailable_on_windows(monkeypatch):
 
 
 def test_auto_uses_native_on_macos_and_falls_back_to_api(monkeypatch):
+    monkeypatch.setattr(macos_speech.sys, "platform", "darwin")
     monkeypatch.setattr(macos_speech, "available", lambda: True)
     client = TranscriptionClient(SttConfig(provider="auto"))
     assert client._effective_provider() == "macos_native"
@@ -255,6 +256,7 @@ def test_warm_up_does_not_block_and_runs_in_background(monkeypatch):
 def test_native_build_command_compiles_and_reports_status(monkeypatch, capsys):
     from say_pilot.voice import __main__ as voice_cli
 
+    monkeypatch.setattr(voice_cli.sys, "platform", "darwin")
     compiled = Path("/tmp/helper/say-pilot-speech-helper.app")
     monkeypatch.setattr(macos_speech, "ensure_helper", lambda: compiled)
     monkeypatch.setattr(

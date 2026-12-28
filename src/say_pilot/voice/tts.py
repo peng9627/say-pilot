@@ -321,6 +321,88 @@ def _speak_system_via_listener(
         return True if ok else None
 
 
+def _windows_speak_direct(
+    ps: str, content: str, voice: str | None, started: float,
+) -> bool | None:
+    report = _REPORT.get()
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$n = [Environment]::GetEnvironmentVariable('SAY_PILOT_SAY_VOICE'); "
+        "if ($n) { $s.SelectVoice($n) }; "
+        "$t = [Environment]::GetEnvironmentVariable('SAY_PILOT_SAY_TEXT'); "
+        "if ($t) { $s.Speak($t) }"
+    )
+    env = dict(os.environ, SAY_PILOT_SAY_TEXT=content)
+    if voice:
+        env["SAY_PILOT_SAY_VOICE"] = voice
+    else:
+        env.pop("SAY_PILOT_SAY_VOICE", None)
+    ok = _run_until_done(
+        [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+        started=started,
+        env=env,
+    )
+    if not ok and not report.error and not _interrupted(started):
+        report.error = "系统 TTS（System.Speech）朗读失败"
+        report.hint = "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色名"
+    return True if ok else None
+
+
+def _speak_system_windows_via_listener(
+    ps: str, content: str, voice: str | None, started: float,
+    session_key: str | None,
+) -> bool | None:
+    """先把 System.Speech 合成到 WAV，再交给全双工监听器播放。"""
+    report = _REPORT.get()
+    with tempfile.TemporaryDirectory(prefix="say-pilot-winspeech-") as tmp:
+        audio_path = Path(tmp) / "speech.wav"
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            "try { "
+            "$n = [Environment]::GetEnvironmentVariable('SAY_PILOT_SAY_VOICE'); "
+            "if ($n) { $s.SelectVoice($n) }; "
+            "$t = [Environment]::GetEnvironmentVariable('SAY_PILOT_SAY_TEXT'); "
+            "$w = [Environment]::GetEnvironmentVariable('SAY_PILOT_SAY_WAV'); "
+            "$f = [System.Speech.AudioFormat.SpeechAudioFormatInfo]::new("
+            "16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, "
+            "[System.Speech.AudioFormat.AudioChannel]::Mono); "
+            "$s.SetOutputToWaveFile($w, $f); "
+            "if ($t) { $s.Speak($t) } "
+            "} finally { $s.Dispose() }"
+        )
+        env = dict(
+            os.environ,
+            SAY_PILOT_SAY_TEXT=content,
+            SAY_PILOT_SAY_WAV=str(audio_path),
+        )
+        if voice:
+            env["SAY_PILOT_SAY_VOICE"] = voice
+        else:
+            env.pop("SAY_PILOT_SAY_VOICE", None)
+        ok = _run_until_done(
+            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+            started=started,
+            env=env,
+            synthesize_only=True,
+        )
+        if not ok:
+            if _interrupted(started):
+                return False
+            if not report.error:
+                report.error = "系统 TTS（System.Speech）合成失败"
+                report.hint = "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色名"
+            return None
+        if _interrupted(started):
+            return False
+        result = _request_playback(audio_path, session_key, started)
+        if result is not None:
+            return result
+        return _windows_speak_direct(ps, content, voice, started)
+
+
 def _speak_system(
     content: str, config: TtsConfig, started: float,
     session_key: str | None = None,
@@ -360,29 +442,11 @@ def _speak_system(
                     "或把 SAY_PILOT_TTS_PROVIDER 设为 api"
                 )
                 return None
-            script = (
-                "Add-Type -AssemblyName System.Speech; "
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                "$n = [Environment]::GetEnvironmentVariable('SAY_PILOT_SAY_VOICE'); "
-                "if ($n) { $s.SelectVoice($n) }; "
-                "$t = [Environment]::GetEnvironmentVariable('SAY_PILOT_SAY_TEXT'); "
-                "if ($t) { $s.Speak($t) }"
-            )
-            # 文本走环境变量，避免把用户内容拼进 PowerShell 脚本被解释。
-            env = dict(os.environ, SAY_PILOT_SAY_TEXT=content)
-            if voice:
-                env["SAY_PILOT_SAY_VOICE"] = voice
-            else:
-                env.pop("SAY_PILOT_SAY_VOICE", None)
-            ok = _run_until_done(
-                [ps, "-NoProfile", "-NonInteractive", "-Command", script],
-                started=started,
-                env=env,
-            )
-            if not ok and not report.error and not _interrupted(started):
-                report.error = "系统 TTS（System.Speech）朗读失败"
-                report.hint = "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色名"
-            return True if ok else None
+            if full_duplex.listener_available(session_key):
+                return _speak_system_windows_via_listener(
+                    ps, content, voice, started, session_key,
+                )
+            return _windows_speak_direct(ps, content, voice, started)
         report.error = f"当前平台（{sys.platform}）不支持系统 TTS"
         report.hint = (
             "macOS 使用 say，Windows 使用 System.Speech；"
@@ -420,6 +484,10 @@ def _play_audio(
                 return False
             return _run_until_done([exe, path], started=started)
         if sys.platform == "win32":
+            if full_duplex.listener_available(session_key):
+                result = _request_playback(path, session_key, started)
+                if result is not None:
+                    return result
             ps = shutil.which("powershell") or shutil.which("pwsh")
             if not ps:
                 report.error = "找不到 PowerShell，无法播放 API TTS 音频"

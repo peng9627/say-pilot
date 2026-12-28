@@ -5,7 +5,7 @@
 * ``listen``（默认）—— 从麦克风或 ``--file x.wav`` 录一句 → 转写 →
   本地快命令；``--agent`` 时未命中交给 OpenAI 兼容模型继续做。
 * ``check``    —— 打印麦克风 / 转写 / 模型配置是否就绪（绝不显示密钥）。
-* ``native-build`` —— 编译 macOS Speech 辅助程序并报告授权状态。
+* ``native-build`` —— 编译系统语音辅助程序并报告当前平台的可用状态。
 * ``devices``  —— 列出输入设备。
 * ``widget``   —— 打开置顶悬浮按钮，手动开始 / 暂停连续语音输入。
 * ``auto``     —— 后台连续监听：每句话转写后经 ``codex queue`` 送进当前会话。
@@ -54,7 +54,10 @@ def command_check() -> dict[str, Any]:
     tts = TtsConfig.from_env()
     mic = sounddevice_available()
     try:
-        from .macos_speech import native_status
+        if sys.platform == "win32":
+            from .windows_speech import native_status
+        else:
+            from .macos_speech import native_status
 
         native = native_status(stt.language)
     except Exception:  # noqa: BLE001 - 原生状态探测失败不阻断 check
@@ -86,7 +89,17 @@ def command_check() -> dict[str, Any]:
 
 def command_devices() -> dict[str, Any]:
     if not sounddevice_available():
-        return {"sounddevice": False, "devices": [], "hint": _INSTALL_HINT}
+        result: dict[str, Any] = {
+            "sounddevice": False, "devices": [], "hint": _INSTALL_HINT,
+        }
+        if sys.platform == "win32":
+            from . import windows_audio
+
+            counts = windows_audio.device_counts()
+            result["native_audio"] = counts
+            if counts.get("wave_in", 0) <= 0:
+                result["hint"] = "Windows 未检测到输入设备；确认麦克风已连接并启用"
+        return result
     try:
         devices = list_input_devices()
     except MicError as e:
@@ -95,7 +108,26 @@ def command_devices() -> dict[str, Any]:
 
 
 def command_native_build(language: str | None = None) -> dict[str, Any]:
-    """编译 macOS Speech 辅助程序并返回路径与授权状态。"""
+    """编译当前平台的语音辅助程序并返回可用状态。"""
+    if sys.platform == "win32":
+        from . import windows_audio, windows_speech
+
+        info = dict(windows_speech.native_status(language or ""))
+        try:
+            helper = windows_audio.ensure_helper()
+            selftest = windows_audio.selftest_aec()
+        except windows_audio.AudioHelperError as exc:
+            info.update(
+                ok=False,
+                error="AUDIO_HELPER_ERROR",
+                message=str(exc),
+                hint=exc.hint,
+            )
+            return info
+        info["helper"] = str(helper)
+        info["aec_selftest"] = selftest
+        info["ok"] = bool(selftest.get("passed"))
+        return info
     from . import macos_speech
 
     app = macos_speech.ensure_helper()
@@ -261,7 +293,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("check", help="打印麦克风 / 转写 / 模型配置是否就绪")
     native_build = sub.add_parser(
-        "native-build", help="编译 macOS Speech 辅助程序并报告授权状态"
+        "native-build", help="编译当前平台的语音辅助程序并报告可用状态"
     )
     native_build.add_argument("--language", help="检查支持的语言，如 zh / en")
     sub.add_parser("devices", help="列出输入设备")

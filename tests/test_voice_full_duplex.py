@@ -11,6 +11,7 @@ import socket
 import stat
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -495,6 +496,8 @@ def test_full_duplex_enabled_respects_platform_and_config(monkeypatch):
     monkeypatch.setenv("SAY_PILOT_VOICE_FULL_DUPLEX", "on")
     assert full_duplex.enabled() is True
     monkeypatch.setattr(full_duplex.sys, "platform", "win32")
+    assert full_duplex.enabled() is True
+    monkeypatch.setattr(full_duplex.sys, "platform", "linux")
     assert full_duplex.enabled() is False
 
 
@@ -750,6 +753,138 @@ def test_voice_speak_runs_inside_session_scope(monkeypatch, tmp_path):
     assert out["spoken"] is True
     assert seen["session"] == "alpha"
     assert tts.current_session_key() is None
+
+
+def _tcp_command(path: Path, payload: dict) -> dict:
+    endpoint = json.loads(path.read_text(encoding="utf-8"))
+    with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=2.0) as conn:
+        conn.sendall(json.dumps(payload).encode("utf-8") + b"\n")
+        conn.settimeout(2.0)
+        data = b""
+        while b"\n" not in data and len(data) < 65536:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+
+
+def test_windows_tcp_endpoint_requires_token_and_cleans_up(isolated_config, monkeypatch):
+    monkeypatch.setattr(full_duplex.sys, "platform", "win32")
+    listener = FullDuplexListener("windows-token")
+    path = full_duplex.socket_path(listener.session_key)
+    listener._bind_socket(path)
+    worker = threading.Thread(target=listener._accept_loop, daemon=True)
+    worker.start()
+    try:
+        endpoint = json.loads(path.read_text(encoding="utf-8"))
+        assert path.suffix == ".port"
+        assert endpoint["port"] > 0 and len(endpoint["token"]) >= 32
+        assert full_duplex.listener_available(listener.session_key) is True
+
+        denied = _tcp_command(path, {"cmd": "status"})
+        assert denied == {"ok": False, "error": "UNAUTHORIZED"}
+        status = _tcp_command(path, {"cmd": "status", "token": endpoint["token"]})
+        assert status["ok"] is True and status["alive"] is False
+
+        assert full_duplex.request_interrupt(listener.session_key) is True
+        full_duplex.cleanup_stale_socket(listener.session_key)
+        assert path.exists()
+    finally:
+        listener.stop()
+        worker.join(timeout=2.0)
+    assert not path.exists()
+    assert full_duplex.listener_available(listener.session_key) is False
+
+
+def test_windows_tcp_duplicate_listener_is_rejected(isolated_config, monkeypatch):
+    monkeypatch.setattr(full_duplex.sys, "platform", "win32")
+    first = FullDuplexListener("windows-duplicate")
+    second = FullDuplexListener("windows-duplicate")
+    path = full_duplex.socket_path(first.session_key)
+    first._bind_socket(path)
+    try:
+        with pytest.raises(FullDuplexError, match="已有全双工监听"):
+            second._bind_socket(path)
+    finally:
+        first.stop()
+
+
+def test_windows_stale_port_file_cleanup_and_token_ownership(isolated_config, monkeypatch):
+    monkeypatch.setattr(full_duplex.sys, "platform", "win32")
+    path = full_duplex.socket_path("windows-stale")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        unused_port = int(probe.getsockname()[1])
+    path.write_text(json.dumps({
+        "version": 1, "port": unused_port, "token": "stale-token", "pid": 0,
+    }), encoding="utf-8")
+    full_duplex.cleanup_stale_socket("windows-stale")
+    assert not path.exists()
+
+    listener = FullDuplexListener("windows-stale")
+    listener._bind_socket(path)
+    endpoint = json.loads(path.read_text(encoding="utf-8"))
+    endpoint["token"] = "another-listener"
+    path.write_text(json.dumps(endpoint), encoding="utf-8")
+    listener.stop()
+    assert path.exists()
+    path.unlink()
+
+
+def test_windows_start_uses_native_helper_and_cleans_endpoint_on_failure(
+    isolated_config, monkeypatch, tmp_path,
+):
+    monkeypatch.setattr(full_duplex.sys, "platform", "win32")
+    monkeypatch.setattr(full_duplex.windows_audio, "ensure_helper", lambda: tmp_path / "helper.exe")
+
+    def fail_popen(*args, **kwargs):
+        raise OSError("cannot execute")
+
+    monkeypatch.setattr(full_duplex.subprocess, "Popen", fail_popen)
+    listener = FullDuplexListener("windows-start")
+    with pytest.raises(FullDuplexError, match="Windows 音频辅助程序"):
+        listener.start()
+    assert not full_duplex.socket_path("windows-start").exists()
+    listener.stop()
+
+
+def test_windows_listener_process_uses_tcp_transport(tmp_path, monkeypatch):
+    helper = _write_cross_platform_fake_helper(tmp_path)
+    monkeypatch.setenv("FAKE_HELPER_MODE", "instant")
+    monkeypatch.setattr(full_duplex.sys, "platform", "win32")
+    monkeypatch.setattr(full_duplex.windows_audio, "ensure_helper", lambda: helper)
+    listener = FullDuplexListener("windows-process")
+    listener.start()
+    try:
+        path = full_duplex.socket_path(listener.session_key)
+        assert path.suffix == ".port" and path.exists()
+        audio = tmp_path / "reply.wav"
+        audio.write_bytes(b"RIFF")
+        result = request_speak(
+            audio, session_key=listener.session_key, started=time.time(), timeout=3.0,
+        )
+        assert result == {"ok": True, "interrupted": False}
+    finally:
+        listener.stop()
+    assert not path.exists()
+
+
+def _write_cross_platform_fake_helper(tmp_path: Path) -> Path:
+    script = tmp_path / "fake_helper.py"
+    script.write_text(FAKE_HELPER, encoding="utf-8")
+    if os.name == "nt":
+        wrapper = tmp_path / "fake-audio-helper.cmd"
+        wrapper.write_text(
+            f'@"{sys.executable}" -u "{script}" %*\r\n', encoding="utf-8"
+        )
+        return wrapper
+    wrapper = tmp_path / "fake-audio-helper"
+    wrapper.write_text(
+        f"#!/bin/sh\nexec '{sys.executable}' '{script}' \"$@\"\n", encoding="utf-8"
+    )
+    wrapper.chmod(0o755)
+    return wrapper
 
 
 FAKE_HELPER = r'''
