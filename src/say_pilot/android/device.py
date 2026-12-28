@@ -148,7 +148,8 @@ class ADBBackend:
                 if item.startswith("model:"):
                     model = item.split(":", 1)[1]
             targets.append(AndroidTarget(
-                serial, state, model, "wireless" if ":" in serial else "usb",
+                serial, state, model,
+                "wireless" if ":" in serial or "_adb-tls-connect._tcp" in serial.lower() else "usb",
             ))
         return targets
 
@@ -172,13 +173,41 @@ class ADBBackend:
             raise AndroidError(ErrorCode.ANDROID_STATE_UNAVAILABLE, "无法解析设备分辨率")
         width, height = int(match.group(1)), int(match.group(2))
         displays = str(self._run("-s", serial, "shell", "dumpsys", "window", "displays"))
-        rotation_match = re.search(r"\brot=(\d+)", displays)
-        if rotation_match is None:
+        rotation = None
+        for pattern in (
+            r"\bmDisplayRotation=ROTATION_(\d+)\b",
+            r"\bmRotation=ROTATION_(\d+)\b",
+        ):
+            rotation_match = re.search(pattern, displays, re.IGNORECASE)
+            if rotation_match is not None:
+                value = int(rotation_match.group(1))
+                if value in (0, 90, 180, 270):
+                    rotation = value // 90
+                elif value in (0, 1, 2, 3):
+                    rotation = value
+                else:
+                    raise AndroidError(
+                        ErrorCode.ANDROID_STATE_UNAVAILABLE, "无法解析设备旋转方向",
+                    )
+                break
+        if rotation is None:
+            rotation_match = re.search(r"\brot=(\d+)", displays, re.IGNORECASE)
+            if rotation_match is not None:
+                rotation = int(rotation_match.group(1)) % 4
+        if rotation is None:
             inputs = str(self._run("-s", serial, "shell", "dumpsys", "input"))
-            rotation_match = re.search(r"SurfaceOrientation:\s*(\d+)", inputs)
-        if rotation_match is None:
+            rotation_match = re.search(r"SurfaceOrientation:\s*(\d+)", inputs, re.IGNORECASE)
+            if rotation_match is not None:
+                rotation = int(rotation_match.group(1)) % 4
+        if rotation is None:
+            rotation_match = re.search(
+                r"(?:InputDeviceOrientation|Orientation):\s*Rotation(\d)\b",
+                inputs, re.IGNORECASE,
+            )
+            if rotation_match is not None:
+                rotation = int(rotation_match.group(1)) % 4
+        if rotation is None:
             raise AndroidError(ErrorCode.ANDROID_STATE_UNAVAILABLE, "无法解析设备旋转方向")
-        rotation = int(rotation_match.group(1)) % 4
         power = str(self._run("-s", serial, "shell", "dumpsys", "power"))
         wakefulness = re.search(r"mWakefulness=(\w+)", power)
         if wakefulness is not None:

@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "device": "MacBookPro14,1",
+  "os": "macOS 14.8.9 (Build 23J631, x86_64)",
+  "model": "not-applicable",
+  "captured_at": "2026-12-28T02:34:31Z",
+  "metrics": {
+    "sample_count": 10,
+    "average_action_ms": 198.26,
+    "average_observation_ms": 17.68,
+    "average_model_round_trips": "unmeasured"
+  },
+  "samples": [
+    {
+      "scenario_id": "macos-macbookpro14-1-ax-observation-1",
+      "action_ms": null,
+      "observation_ms": 18.5,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "macos-macbookpro14-1-ax-observation-2",
+      "action_ms": null,
+      "observation_ms": 17.5,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "macos-macbookpro14-1-ax-observation-3",
+      "action_ms": null,
+      "observation_ms": 17.6,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "macos-macbookpro14-1-ax-observation-4",
+      "action_ms": null,
+      "observation_ms": 17.3,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "macos-macbookpro14-1-ax-observation-5",
+      "action_ms": null,
+      "observation_ms": 17.5,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "macos-macbookpro14-1-type-text-action-1",
+      "action_ms": 243.3,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "macos-macbookpro14-1-type-text-action-2",
+      "action_ms": 182.9,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "macos-macbookpro14-1-type-text-action-3",
+      "action_ms": 184.8,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "macos-macbookpro14-1-type-text-action-4",
+      "action_ms": 193.3,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "macos-macbookpro14-1-type-text-action-5",
+      "action_ms": 187.0,
+      "observation_ms": null,
+      "model_round_trips": null
+    }
+  ]
+}

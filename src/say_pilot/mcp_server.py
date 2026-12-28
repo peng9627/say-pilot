@@ -3244,7 +3244,7 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         新指令或动作之后都必须重新截图。
         """
         out = wrap(cu.phone.screenshot)(device_serial, session_id=session_id)
-        if isinstance(out, dict) and "error" in out:
+        if not isinstance(out, dict) or "error" in out:
             return out
         raw = out.pop("bytes")
         return [Image(data=raw, format="png"), out]

@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "device": "Samsung SM-S9280",
+  "os": "Android 16 (SDK 36)",
+  "model": "not-applicable",
+  "captured_at": "2026-12-28T02:02:33Z",
+  "metrics": {
+    "sample_count": 13,
+    "average_action_ms": 1236.0,
+    "average_observation_ms": 6565.14,
+    "average_model_round_trips": "unmeasured"
+  },
+  "samples": [
+    {
+      "scenario_id": "android-s9280-real-launch-settings-2",
+      "action_ms": 1180.2,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-real-tap-close-popup-2",
+      "action_ms": 1177.0,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-real-swipe-settings-1",
+      "action_ms": 1367.1,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-real-tap-open-search-1",
+      "action_ms": 943.1,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-real-input-search-1",
+      "action_ms": 1345.4,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-real-nav-back-1",
+      "action_ms": 1282.9,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-real-nav-back-2",
+      "action_ms": 1634.5,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-real-nav-back-3",
+      "action_ms": 957.8,
+      "observation_ms": null,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-screenshot-observation-1",
+      "action_ms": null,
+      "observation_ms": 6205.4,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-screenshot-observation-2",
+      "action_ms": null,
+      "observation_ms": 6457.6,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-screenshot-observation-3",
+      "action_ms": null,
+      "observation_ms": 7281.1,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-screenshot-observation-4",
+      "action_ms": null,
+      "observation_ms": 6855.5,
+      "model_round_trips": null
+    },
+    {
+      "scenario_id": "android-s9280-screenshot-observation-5",
+      "action_ms": null,
+      "observation_ms": 6026.1,
+      "model_round_trips": null
+    }
+  ]
+}

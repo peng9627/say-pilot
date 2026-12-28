@@ -805,6 +805,29 @@ def test_adb_describe_parses_size_rotation_lock_foreground_and_secure_flag():
     assert backend.describe(SERIAL).secure is False
 
 
+def test_adb_describe_parses_android_16_rotation_labels():
+    outputs = _describe_outputs(secure=False)
+    for label, expected in (
+        ("ROTATION_0", 0),
+        ("ROTATION_90", 1),
+        ("ROTATION_180", 2),
+        ("ROTATION_270", 3),
+        ("ROTATION_1", 1),
+        ("ROTATION_2", 2),
+        ("ROTATION_3", 3),
+    ):
+        outputs["dumpsys window displays"] = (
+            f"  mDisplayRotation={label}\n  mRotation={label}\n"
+        )
+        backend, _ = _adb_with(outputs)
+        assert backend.describe(SERIAL).rotation == expected
+
+    outputs["dumpsys window displays"] = ""
+    outputs["dumpsys input"] = "  InputDeviceOrientation: Rotation3\n"
+    backend, _ = _adb_with(outputs)
+    assert backend.describe(SERIAL).rotation == 3
+
+
 def test_adb_list_devices_parses_states_model_and_connection():
     backend, _ = _adb_with({
         "devices -l": (
@@ -824,6 +847,13 @@ def test_adb_list_devices_parses_states_model_and_connection():
     ]
     assert targets[0].model == "Pixel_7" and targets[0].connection == "usb"
     assert targets[2].connection == "wireless"
+    backend, _ = _adb_with({
+        "devices -l": (
+            "List of devices attached\n"
+            "adb-EXAMPLE1234-abcdef._adb-tls-connect._tcp device model:SM_S9280\n"
+        ),
+    })
+    assert backend.list_devices()[0].connection == "wireless"
 
 
 def test_adb_commands_are_serial_scoped_and_text_is_base64_wrapped():
@@ -905,6 +935,20 @@ def test_mcp_registers_phone_tools_with_expected_annotations():
     for name in ("phone_start_session", "phone_send_instruction", "phone_cancel_session"):
         assert tools[name].annotations.read_only_hint is False, name
     assert tools["phone_cancel_session"].annotations.idempotent_hint is True
+
+
+def test_phone_screenshot_preserves_wrapped_error(monkeypatch):
+    from say_pilot import mcp_server
+
+    def fail(self, device_serial, session_id=None):
+        raise AndroidError(ErrorCode.ANDROID_LOCKED, "设备已锁屏")
+
+    monkeypatch.setattr(PhoneService, "screenshot", fail)
+    result = asyncio.run(mcp_server.build_server().call_tool(
+        "phone_screenshot", {"device_serial": SERIAL},
+    ))
+    assert result.is_error is True
+    assert "ANDROID_LOCKED" in result.content[0].text
 
 
 def test_phone_tools_are_not_in_builtin_agent_schema():
