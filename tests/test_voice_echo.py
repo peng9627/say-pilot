@@ -248,6 +248,62 @@ def test_record_utterance_echo_wait_respects_stop_event(monkeypatch):
     assert pcm == b"" and reason == "cancelled" and created == []
 
 
+def test_record_utterance_falls_back_to_device_default_sample_rate(monkeypatch):
+    """WASAPI 设备拒绝 16 kHz 时退回设备默认采样率，再重采样回 16 kHz。
+
+    实测 Windows WASAPI 麦克风只接受默认 48 kHz，16 kHz 打开报
+    ``Invalid sample rate``（PaErrorCode -9997）；MME/DirectSound 会自动重采样。
+    """
+    opened_rates: list[int] = []
+    created = []
+
+    class FakeStream:
+        def __init__(self, samplerate, blocksize, **_kwargs):
+            opened_rates.append(int(samplerate))
+            if int(samplerate) != 48000:
+                raise RuntimeError(
+                    "Error opening RawInputStream: Invalid sample rate [PaErrorCode -9997]"
+                )
+            self.blocksize = blocksize
+            self.closed = False
+            created.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.closed = True
+            return False
+
+        def read(self, frames):
+            return b"\x00\x00" * frames, False
+
+    fake = types.SimpleNamespace(
+        RawInputStream=FakeStream,
+        query_devices=lambda device=None, kind=None: {"default_samplerate": 48000.0},
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+
+    pcm, reason = capture.record_utterance(EndpointDetector(max_ms=60), device=15)
+
+    assert opened_rates == [16000, 48000]
+    assert created and created[0].blocksize == 48000 * 20 // 1000
+    assert created[0].closed is True
+    assert pcm == b"" and reason == "no_speech"
+
+
+def test_record_utterance_reports_mic_error_when_open_fails_without_fallback(monkeypatch):
+    class BadStream:
+        def __init__(self, **_kwargs):
+            raise RuntimeError("boom")
+
+    fake = types.SimpleNamespace(RawInputStream=BadStream)
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+
+    with pytest.raises(capture.MicError, match="打开麦克风失败"):
+        capture.record_utterance(EndpointDetector(max_ms=60))
+
+
 def test_listen_once_reports_muted_without_transcribing(monkeypatch):
     session = type("Session", (), {
         "sample_rate": 16000,

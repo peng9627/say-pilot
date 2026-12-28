@@ -12,7 +12,7 @@ import time
 import wave
 from itertools import count
 from threading import Event, Thread
-from typing import Callable
+from typing import Any, Callable
 
 from .endpoint import CONTINUOUS_END_SILENCE_MS, EndpointDetector
 
@@ -52,6 +52,38 @@ def list_input_devices() -> list[dict[str, object]]:
     return out
 
 
+def _open_input_stream(sd: Any, sample_rate: int, block: int, device: Any, frame_ms: int):
+    """打开输入流，返回 ``(stream, 实际采样率)``。
+
+    WASAPI 共享模式下的设备往往只接受自己的默认采样率：实测 48 kHz 的麦克风
+    以 16 kHz 打开会报 ``Invalid sample rate``（PaErrorCode -9997），而
+    MME / DirectSound 会自动重采样。因此首选 16 kHz 失败时退回设备默认采样率，
+    由调用方把 PCM 重采样回 16 kHz，检测器与转写仍按 16 kHz 工作。
+    """
+    try:
+        return sd.RawInputStream(
+            samplerate=sample_rate, blocksize=block, channels=1,
+            dtype="int16", device=device,
+        ), sample_rate
+    except Exception:  # noqa: BLE001 - PortAudio 错误类型随平台不同
+        native = 0
+        try:
+            info = (
+                sd.query_devices(device, kind="input")
+                if device is not None
+                else sd.query_devices(kind="input")
+            )
+            native = int(round(float(info.get("default_samplerate") or 0)))
+        except Exception:  # noqa: BLE001 - 取不到设备信息就按原错误上报
+            native = 0
+        if not native or native == sample_rate:
+            raise
+        return sd.RawInputStream(
+            samplerate=native, blocksize=native * frame_ms // 1000, channels=1,
+            dtype="int16", device=device,
+        ), native
+
+
 def record_utterance(
     detector: EndpointDetector | None = None,
     *,
@@ -86,15 +118,16 @@ def record_utterance(
     det = detector or EndpointDetector(sample_rate)
     block = sample_rate * det.frame_ms // 1000
     try:
-        stream = sd.RawInputStream(
-            samplerate=sample_rate, blocksize=block, channels=1,
-            dtype="int16", device=device,
+        stream, stream_rate = _open_input_stream(
+            sd, sample_rate, block, device, det.frame_ms,
         )
     except Exception as e:  # noqa: BLE001 - PortAudio 错误类型随平台不同
         raise MicError(
             f"打开麦克风失败：{e}",
             "确认系统设置里已允许麦克风；可用 `python -m say_pilot.voice devices` 查看设备",
         ) from e
+    # 回退到设备默认采样率时，按实际采样率读同样时长的块，再重采样回 16 kHz。
+    block = stream_rate * det.frame_ms // 1000
 
     try:
         with stream:
@@ -110,7 +143,10 @@ def record_utterance(
                     return b"", "cancelled"
                 if should_pause is not None and should_pause():
                     return b"", "muted"
-                for event in det.feed(bytes(data)):
+                chunk = bytes(data)
+                if stream_rate != sample_rate:
+                    chunk = resample_pcm16(chunk, stream_rate, sample_rate)
+                for event in det.feed(chunk):
                     if event.kind == "pause" and on_pause is not None:
                         on_pause(event.pcm or det.utterance_pcm())
                     elif event.kind == "end":

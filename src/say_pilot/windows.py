@@ -232,18 +232,43 @@ def _ensure_input_desktop() -> bool:
         return True
     user32 = ctypes.windll.user32  # type: ignore[attr-defined]
     try:
+        user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        user32.OpenInputDesktop.restype = wintypes.HANDLE
         handle = user32.OpenInputDesktop(0, False, _DESKTOP_READOBJECTS)
     except (AttributeError, OSError):
         return False
     if not handle:
         return False
     try:
+        # 线程已经就在输入桌面时，绝不能调用 SetThreadDesktop。实测 Windows 11
+        # 26100 上，对同一个桌面再 SetThreadDesktop（哪怕用只读句柄）之后，
+        # SendInput 会从成功立刻变成 0/x + ERROR_ACCESS_DENIED(5)。只有确实被
+        # 放进隔离桌面（live 桌面名与输入桌面不同）才需要切换。
+        current = _thread_desktop_handle(user32)
+        if current and _desktop_name(current) == _desktop_name(int(handle)):
+            _desktop_attached = True
+            return True
         if not user32.SetThreadDesktop(wintypes.HANDLE(handle)):
             return False
     except (AttributeError, OSError):
         return False
     _desktop_attached = True
     return True
+
+
+def _thread_desktop_handle(user32: Any) -> int:
+    """当前线程绑定的桌面句柄；取不到返回 0。
+
+    句柄是指针宽度：必须显式声明 argtypes / restype，否则 64 位下会被截断。
+    """
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+        user32.GetThreadDesktop.restype = wintypes.HANDLE
+        return int(user32.GetThreadDesktop(kernel32.GetCurrentThreadId()) or 0)
+    except (AttributeError, OSError):
+        return 0
 
 
 def _open_input_desktop() -> int:
@@ -278,7 +303,16 @@ def _desktop_name(handle: int) -> str:
     buf = ctypes.create_unicode_buffer(256)
     need = wintypes.DWORD(0)
     try:
-        if not _user32_attach_input_desktop().GetUserObjectInformationW(
+        api = _user32_attach_input_desktop()
+        api.GetUserObjectInformationW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        api.GetUserObjectInformationW.restype = wintypes.BOOL
+        if not api.GetUserObjectInformationW(
             handle, _UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(need)
         ):
             return ""

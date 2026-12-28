@@ -135,27 +135,27 @@ function Get-PointText($source, $eventArgs) {
 }
 
 $script:MainWindow.Add_PreviewMouseDown({
-  param($sender, $args)
-  $p = Get-PointText $sender $args
+  param($sender, $e)
+  $p = Get-PointText $sender $e
   Write-FixtureEvent @{
-    kind = 'mouse'; phase = 'down'; button = $args.ChangedButton.ToString();
-    count = [int]$args.ClickCount; x = $p[0]; y = $p[1]
+    kind = 'mouse'; phase = 'down'; button = $e.ChangedButton.ToString();
+    count = [int]$e.ClickCount; x = $p[0]; y = $p[1]
   }
 })
 
 $script:MainWindow.Add_PreviewMouseUp({
-  param($sender, $args)
-  $p = Get-PointText $sender $args
+  param($sender, $e)
+  $p = Get-PointText $sender $e
   Write-FixtureEvent @{
-    kind = 'mouse'; phase = 'up'; button = $args.ChangedButton.ToString();
-    count = [int]$args.ClickCount; x = $p[0]; y = $p[1]
+    kind = 'mouse'; phase = 'up'; button = $e.ChangedButton.ToString();
+    count = [int]$e.ClickCount; x = $p[0]; y = $p[1]
   }
 })
 
 $script:MainWindow.Add_PreviewMouseMove({
-  param($sender, $args)
-  if ($args.LeftButton -eq [System.Windows.Input.MouseButtonState]::Pressed) {
-    $p = Get-PointText $sender $args
+  param($sender, $e)
+  if ($e.LeftButton -eq [System.Windows.Input.MouseButtonState]::Pressed) {
+    $p = Get-PointText $sender $e
     Write-FixtureEvent @{
       kind = 'mouse'; phase = 'move'; button = 'Left'; count = 0; x = $p[0]; y = $p[1]
     }
@@ -163,12 +163,12 @@ $script:MainWindow.Add_PreviewMouseMove({
 })
 
 $txtInput.Add_TextChanged({
-  param($sender, $args)
+  param($sender, $e)
   Write-FixtureEvent @{ kind = 'text'; text = $sender.Text }
 })
 
 $scrollHost.Add_ScrollChanged({
-  param($sender, $args)
+  param($sender, $e)
   Write-FixtureEvent @{
     kind = 'scroll'; offset = [double]$sender.VerticalOffset;
     horizontal = [double]$sender.HorizontalOffset;
@@ -177,7 +177,7 @@ $scrollHost.Add_ScrollChanged({
 })
 
 $btnBaseline.Add_Click({
-  param($sender, $args)
+  param($sender, $e)
   Write-FixtureEvent @{ kind = 'button' }
 })
 
@@ -632,7 +632,10 @@ def run_fixture_checks(fixture: _Fixture, info: dict, *, baseline_out: Path | No
                 timeout=3.0,
             )
             if not clicked:
-                raise AssertionError("降级后未收到真实鼠标按下")
+                raise AssertionError(
+                    "降级后未收到真实鼠标按下；"
+                    f"期望 ({cx}, {cy})，实际事件={fixture.read_events()[marker:]}"
+                )
             return f"UIA ACTION_UNSUPPORTED → click，degraded=true，{result.detail}"
 
         check("自绘控件 press 在 quiet=false 下真实降级", degrade_check, mutates="移动指针与点击")

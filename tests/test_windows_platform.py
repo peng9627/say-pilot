@@ -450,3 +450,72 @@ def test_permissions_ok_on_macos_is_unchanged(monkeypatch):
     state = perm_mod.inspect()
     assert state.ok is False
     assert state.note == ""
+
+
+# ---------------------------------------------------------------------------
+# 输入桌面：已经就在输入桌面时不得再调 SetThreadDesktop
+# ---------------------------------------------------------------------------
+
+
+def _fake_desktop_api(monkeypatch, *, thread_name: str, input_name: str):
+    """伪造 OpenInputDesktop / GetThreadDesktop 一族，返回（切换记录, 清理函数）。"""
+    import ctypes
+    import types
+
+    class _Fn:
+        """可调用且允许挂 ``argtypes`` / ``restype`` 的 win32 函数替身。"""
+
+        def __init__(self, fn):
+            self._fn = fn
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *a):
+            return self._fn(*a)
+
+    switched: list[int] = []
+    names = {100: input_name, 55: thread_name}
+
+    def get_uo_info(handle, index, buf, size, need):
+        buf.value = names.get(int(handle or 0), "")
+        return 1
+
+    def set_thread_desktop(handle):
+        switched.append(int(getattr(handle, "value", handle) or 0))
+        return 1
+
+    user32 = types.SimpleNamespace(
+        OpenInputDesktop=_Fn(lambda flags, inherit, access: 100),
+        GetThreadDesktop=_Fn(lambda tid: 55),
+        SetThreadDesktop=_Fn(set_thread_desktop),
+        GetUserObjectInformationW=_Fn(get_uo_info),
+    )
+    kernel32 = types.SimpleNamespace(GetCurrentThreadId=_Fn(lambda: 7))
+    monkeypatch.setattr(
+        ctypes, "windll", types.SimpleNamespace(user32=user32, kernel32=kernel32), raising=False
+    )
+    monkeypatch.setattr(win_mod, "_dpi_declared", True)
+    monkeypatch.setattr(win_mod, "_desktop_attached", False)
+    return switched
+
+
+def test_ensure_input_desktop_skips_switch_when_already_on_input_desktop(monkeypatch):
+    """线程已经在输入桌面时，不得再调用 ``SetThreadDesktop``。
+
+    实测 Windows 11 26100：对同一个桌面再 SetThreadDesktop（即使桌面同名、
+    句柄看着没问题）之后，SendInput 会从成功立刻变成 0/x +
+    ERROR_ACCESS_DENIED(5)。旧实现不管当前在哪都会切，于是合成输入在本机
+    被整片误判成「系统策略拒绝」。隔离桌面（如 exebox-*）才需要真正切换。
+    """
+    switched = _fake_desktop_api(monkeypatch, thread_name="Default", input_name="Default")
+    assert win_mod._ensure_input_desktop() is True
+    assert switched == []
+    assert win_mod._desktop_attached is True
+
+
+def test_ensure_input_desktop_switches_from_isolated_desktop(monkeypatch):
+    """线程在隔离桌面（名字与输入桌面不同）时仍要切到输入桌面。"""
+    switched = _fake_desktop_api(monkeypatch, thread_name="exebox-1234", input_name="Default")
+    assert win_mod._ensure_input_desktop() is True
+    assert switched == [100]
+    assert win_mod._desktop_attached is True

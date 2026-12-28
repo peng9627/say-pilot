@@ -20,7 +20,7 @@ def _run(prompt: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(HOOK)],
         input=json.dumps({"prompt": prompt}),
-        capture_output=True, text=True, check=False, timeout=10,
+        capture_output=True, text=True, encoding="utf-8", check=False, timeout=10,
     )
 
 

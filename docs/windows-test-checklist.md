@@ -21,9 +21,9 @@ python scripts\windows_input_selftest.py --baseline-out docs\windows-hardware-ba
 python scripts\windows_voice_selftest.py                         # System.Speech 朗读 / 原生识别 / WinMM AEC + 真实 Tk 悬浮窗
 ```
 
-本机结果：`windows_input_selftest.py` 为 **2/11 PASS**（带 `--baseline-out` 重采时为 3/12 PASS）。通过的是真实 WPF 夹具（101 个 UIA 节点、目标控件均可见、`paintedLabel` 无 `press`）与 `quiet=true` 拒绝后台降级（`NOT_QUIET_CAPABLE`、零注入）；其余 9 项（左键、右键、双击、三击、中键、滚轮、拖拽、`key_press`、`type_text`）全部卡在 `SendInput 0/x, Win32 5`，即本机系统策略拒绝合成输入。`quiet=false` 对自绘控件的 `press` 已真实走到「UIA press 失败，已降级为 click（元素 e4）」，只差最后一步点击落地。`windows_voice_selftest.py` 为 **9 PASS / 3 SKIP / 0 FAIL**：System.Speech 合成 WAV（123860 字节 PCM）、System.Speech.Recognition 原生识别（zh-CN，识别合成语音）、`tts.speak` 真实朗读（`Microsoft Huihui Desktop`）、WinMM + NLMS AEC 自检（ERLE 19.7 dB）、真实 Tk 悬浮窗创建与 topmost、开始按钮启动 VoiceLoop 并在缺 `sounddevice` 时自动暂停、双击 Esc 暂停、关闭清理均通过；真实全双工监听启动因本机 `waveIn=0` 跳过，WASAPI 真实麦克风采集因未安装可选依赖 `sounddevice` 跳过，剪贴板覆盖因当前剪贴板含非纯文本格式而保护性跳过。
+本机结果（Windows 11 26100，单屏 1920×1080 / 100%）：`windows_input_selftest.py` 为 **11/11 PASS**。真实 WPF 夹具（101 个 UIA 节点、目标控件均可见、`paintedLabel` 无 `press`）上，左键 / 右键 / 双击（ClickCount=2）/ 三击（ClickCount=3）/ 中键 / 滚轮（VerticalOffset 0 → 48）/ 拖拽（26 个中间点，down (355,262) → up (495,284)）/ 键盘 ctrl+a → `中文🚀abc` → backspace → `中文🚀ab` / `quiet=false` 下自绘控件 `press` 降级为真实点击 / `quiet=true` 零注入 全部通过。旧环境卡在 `SendInput 0/x, Win32 5` 的根因已找到并修复：`_ensure_input_desktop()` 原先无条件 `SetThreadDesktop`（线程已在输入桌面时再切一次会让 SendInput 被拒），现改为桌面同名就跳过切换；另修了夹具 PowerShell 事件处理器误用自动变量 `$args` 导致点击即崩的问题。`windows_voice_selftest.py` 为 **10 PASS / 2 SKIP / 0 FAIL**：System.Speech 合成 WAV（123860 字节 PCM）、System.Speech.Recognition 原生识别（zh-CN）、`tts.speak` 真实朗读（`Microsoft Huihui Desktop`）、WinMM + NLMS AEC 自检（ERLE 19.7 dB）、真实全双工监听启动（1 个输入设备 / 3 个输出设备）、真实 Tk 悬浮窗创建与 topmost、开始按钮启动 VoiceLoop 并保持监听、双击 Esc 暂停、关闭清理均通过；跳过的是剪贴板覆盖（剪贴板含 Chromium 私有格式，保护性跳过）与 WASAPI 采集（未安装可选依赖 `sounddevice`）。装上 `sounddevice 0.5.6` 后 WASAPI 项也 PASS（6 个输入设备，**11 PASS / 1 SKIP / 0 FAIL**），并用真实 WASAPI 设备（48 kHz）验证了 `record_utterance` 的采样率回退：设备拒绝 16 kHz 时退回其默认采样率并重采样回 16 kHz，1 秒实采 16000 帧成功。真人插话停声延迟、真实回声路径与连续监听仍需人工说话验收。
 
-Windows 全量自动化回归使用 `python -m pytest -q`；本机实测 **1517 passed, 15 skipped**（无失败）。跳过项都是 macOS / POSIX 专属能力：pyobjc、Quartz、AX、POSIX 文件锁、macOS SDK 与 POSIX 全双工套接字。Windows 平台适配、UIA（含 `wait_change`）、Hub、状态文件 ACL 等路径均已通过。
+Windows 全量自动化回归使用 `python -m pytest -q`；本机实测 **1519 passed, 15 skipped**（无失败）。跳过项都是 macOS / POSIX 专属能力：pyobjc、Quartz、AX、POSIX 文件锁、macOS SDK 与 POSIX 全双工套接字。Windows 平台适配、UIA（含 `wait_change`）、Hub、状态文件 ACL 等路径均已通过。
 
 为什么需要 `--hwnd`：`list_windows` 优先枚举输入桌面、只回退到当前线程桌面、两者不合并，所以目标窗口恰好开在代理自己的隔离桌面上时，按 pid 一条都找不到。句柄模式不按 pid 定位，也不会去杀进程（那个窗口不归脚本管理）。
 
@@ -105,7 +105,7 @@ Windows 全量自动化回归使用 `python -m pytest -q`；本机实测 **1517 
 
 造场景：副屏摆在主屏左侧（副屏 origin 为负），把窗口拖到副屏，`act(action='drag', value='<副屏内终点>')`。
 
-看什么：拖拽轨迹落在副屏内，不塌到主屏左上角；中间帧可见（拖慢一点观察）。沙箱里 `SendInput` 被整体拒绝，这条只能换机器验（详见 `README.md` 的「已知限制」）。
+看什么：拖拽轨迹落在副屏内，不塌到主屏左上角；中间帧可见（拖慢一点观察）。本机 `SendInput` 注入已可用（见上），但当前只有单屏 1920×1080 / 100%，副屏负 origin 与混合 DPI 仍需真实多屏机器验证。
 
 ### 7. `quiet=false` 的降级链
 
@@ -113,7 +113,7 @@ Windows 全量自动化回归使用 `python -m pytest -q`；本机实测 **1517 
 
 **行为契约已有单测锁定**：`test_quiet.py` 的 `test_ax_failure_does_not_silently_degrade_to_foreground_action` 断言 `press` 的 AX 失败后降级成 `click`（要前台）时被拦在降级处、报 `NOT_QUIET_CAPABLE` 且不留注入痕迹；成对的是 `test_ax_failure_degrades_normally_when_quiet_false`，断言 `quiet=false` 时同样失败会正常降级。另 `test_ax_uncertain.py` 的 `test_dispatcher_does_not_degrade_on_uncertain` 钉住「结果不确定绝不补一次点击」（与 quiet 取值无关）。
 
-本次的 `scripts\windows_input_selftest.py` 已在真实 WPF 自绘控件 `paintedLabel`（无 `press`）上验证：`quiet=true` 报 `NOT_QUIET_CAPABLE` 且零注入；`quiet=false` 已真实走到「UIA press 失败，已降级为 click」，只差最后的 `SendInput` 点击落地——本机策略返回 `0/2, Win32 5`。在允许注入的桌面上复跑该脚本即可补齐最后一步。
+本次的 `scripts\windows_input_selftest.py` 已在真实 WPF 自绘控件 `paintedLabel`（无 `press`）上验证：`quiet=true` 报 `NOT_QUIET_CAPABLE` 且零注入；`quiet=false` 已真实走到「UIA press 失败，已降级为 click」并由夹具收到真实鼠标 down/up（`degraded=true`，11/11 PASS）。
 
 造场景：对自绘按钮（无 `InvokePattern`）发 `press`。
 
@@ -131,10 +131,10 @@ Windows 的 `wait_change` 走 UIA 事件处理器，与 macOS 的 AXObserver 返
 
 - 混合 DPI 多屏（不同 scale）：`screens.py` 已逐屏枚举（保留负 origin 与间隙，主屏排前，每屏物理矩形，`scale` 固定 `1.0`）并有单测；本机只有一块 1920×1080 / 100% 显示器，跨屏真实行为未验
 - 高 DPI（150% / 200%）下的截图几何：`verify_scale` 的按像素判据依赖「位图宽 == `_window_rect` 宽」，两者在 Windows 上都出自 `DWMWA_EXTENDED_FRAME_BOUNDS`，单测已钉住同源，但真机未验。造场景：把系统缩放设成 150%，截记事本，看 `scale_check` 是否为 `ok=true` 且 note 为 `scale=1.500`；再点窗口左下角一个已知控件，确认落点不偏
-- 跨桌面的**读取与语义动作**已在本机实测（隔离桌面 `exebox-*` 上跑代理，目标在 `Default`）：把 WPF 夹具用 `CreateProcessW` + `lpDesktop="winsta0\\Default"` 放到交互桌面后，`snapshot` / `press` / `set_value` / `increment` / `scroll` / `focus_state` **6/6 通过**（`snapshot` 99 节点、`press` 命中 `InvokePattern` 且状态 `IDLE → INVOKED`、`set_value` 回读 `cross-desktop`、`increment` 50 → 50.1、`scroll` 0 → 1.42%、`focus_state` 报 `aid=txtInput has_focus=True`）。零配置直接 `snapshot` 枚举 `Default` 上 Chrome / ChatGPT 等 8 个真实窗口也是 8/8 成功。
-- 真正跨不过去的是**注入类动作**：同样跨桌面调 `type_text`，前置闸门全放行（`is_front_window=True`、`assert_typing_target` 报「焦点在输入控件 txtInput」），但 `SendInput` 只注入 `0/20` 个事件、`GetLastError=5 (ERROR_ACCESS_DENIED)`，回读 `txtInput` 仍是 `seed`。所以「`type_text` 真把字打进去」只能在交互桌面上手验
+- 跨桌面的**读取与语义动作**已在隔离桌面环境实测（旧机器 Windows 10 19045，隔离桌面 `exebox-*` 上跑代理，目标在 `Default`）：把 WPF 夹具用 `CreateProcessW` + `lpDesktop="winsta0\\Default"` 放到交互桌面后，`snapshot` / `press` / `set_value` / `increment` / `scroll` / `focus_state` **6/6 通过**（`snapshot` 99 节点、`press` 命中 `InvokePattern` 且状态 `IDLE → INVOKED`、`set_value` 回读 `cross-desktop`、`increment` 50 → 50.1、`scroll` 0 → 1.42%、`focus_state` 报 `aid=txtInput has_focus=True`）。零配置直接 `snapshot` 枚举 `Default` 上 Chrome / ChatGPT 等 8 个真实窗口也是 8/8 成功。
+- 跨桌面**注入类动作**仍受系统限制：旧环境（Windows 10 19045 的隔离桌面 `exebox-*`）跨桌面调 `type_text` 时前置闸门全放行，但 `SendInput` 只注入 `0/20`、`GetLastError=5`。当前 Windows 11 26100 的交互桌面（`Default`）上注入已随 `windows_input_selftest.py` 11/11 通过（含 `type_text`）；隔离桌面里的注入未复验
 - 真实自绘容器（Electron / Qt）的 `ScrollPattern`：控件自报可滚但 `VerticalScrollPercent=-1` 时应返回 `uncertain=true`、不降级成滚轮；WPF `ScrollViewer` 一律能报百分比，这类第三方控件本机未验（单测已锁定契约）
 - 真实格式化控件忽略合法 `set_value`：应报 `VALUE_NOT_APPLIED` 且不自动重试；WPF 夹具里只有只读控件（真机实测 `RISKY_BLOCKED`），输入掩码 / 日期格式化控件本机未验（单测已锁定契约）
-- Windows 语音剩余硬件验收：本机 `waveIn=0` 且未安装 `sounddevice`，`scripts\windows_voice_selftest.py` 的“真实全双工监听启动”与“WASAPI 真实麦克风采集”两项 SKIP（总计 9 PASS / 3 SKIP / 0 FAIL，含剪贴板保护性跳过）；System.Speech 合成 / 原生识别（zh-CN）、`tts.speak` 真实朗读、WinMM + NLMS AEC 自检（ERLE 19.7 dB）、Tk 悬浮窗开始 / 双击 Esc 暂停 / 关闭清理均已 PASS。真人插话的停声延迟、真实回声路径与连续监听仍需在带麦克风的 Windows 机器上验收；单测与 AEC 自检只证明算法与协议
+- Windows 语音（Windows 11 26100，1 个输入设备）：`scripts\windows_voice_selftest.py` 为 10 PASS / 2 SKIP / 0 FAIL（装 `sounddevice 0.5.6` 后 11 PASS / 1 SKIP）：System.Speech 合成 / 原生识别（zh-CN）、`tts.speak` 真实朗读、WinMM + NLMS AEC 自检（ERLE 19.7 dB）、真实全双工监听启动、Tk 悬浮窗开始监听 / 双击 Esc 暂停 / 关闭清理均 PASS；WASAPI 真机采集经 `sounddevice 0.5.6` 验证（默认设备 1 秒实采 16000 帧；WASAPI 设备只接受默认 48 kHz，`record_utterance` 已加回退到设备默认采样率并重采样回 16 kHz，实测 0.67s 走通）。剩余：真人插话的停声延迟、真实回声路径与连续监听（需真人说话）；剪贴板覆盖因剪贴板含 Chromium 私有格式保护性 SKIP
 - 真实第三方 LLM / STT / TTS：环境与配置文件里没有任何相关凭据或 base URL，只验证了协议与本地环回；需要配置真实服务后再做端到端验收
-- Windows 动作 / 观察延迟基线已生成到 `docs/windows-hardware-baseline.json`（Windows 10 19045，10 个样本：`average_action_ms=1444.117`、`average_observation_ms=1835.244`），模型往返仍为 `unmeasured`
+- Windows 动作 / 观察延迟基线已生成到 `docs/windows-hardware-baseline.json`（旧机器 Windows 10 19045，10 个样本；当前 Windows 11 26100 未重采：`average_action_ms=1444.117`、`average_observation_ms=1835.244`），模型往返仍为 `unmeasured`

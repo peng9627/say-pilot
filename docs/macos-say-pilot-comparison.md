@@ -283,9 +283,9 @@ stdin 读循环上的 pool 从不 drain，截图 bitmap 会一路累积。本仓
 # Windows 侧上一轮实测 673 passed / 6 skipped（6 项跳过全因缺 pyobjc 的 macOS 专属用例）；
 # 两个平台的数字不能互相反推。
 # `drag` 的 macOS 侧已拿到真机证据（文本编辑文本区内选区，回读 AXSelectedText）；
-# Windows 侧仍只有单测：沙箱里 SendInput 被整体禁止
-# （MOVE/LEFTDOWN/LEFTUP 全返回 0 + ERROR_ACCESS_DENIED(5)，SetCursorPos 正常，
-# BlockInput(FALSE) 也返回 5），属环境限制，不能记成功能判定。
+# Windows 侧也已真机走通（windows_input_selftest.py 11/11 PASS，含 drag 26 个中间点）：
+# 旧环境 SendInput 返回 0 + ERROR_ACCESS_DENIED(5) 的根因是无条件 SetThreadDesktop，
+# 已修为桌面同名时跳过切换。
 # 另：Windows drag 中间帧曾把像素直接塞进 MOUSEEVENTF_ABSOLUTE 的 dx/dy
 # （该字段空间是 0..65535），轨迹会塌到屏幕左上角；且 ABSOLUTE 单独使用时
 # 只映射主屏，必须同时带 VIRTUALDESK 并按虚拟桌面换算。已修为 _move_input()，

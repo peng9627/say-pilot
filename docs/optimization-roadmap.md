@@ -53,7 +53,7 @@ AirCue 的 Swift、Rust、WebRTC 产品架构不纳入迁移范围。`say-pilot`
 | O-07 | P2 | 快脑与慢脑分工 | 已实现（契约见 `DESIGN.md` §16.4；`Agent.run` 先试 `quick`，未命中交给模型循环） | `instant.py`、`agent/loop.py`、`voice/pipeline.py` |
 | O-08 | P2 | 观察证据缓存与采集预算 | 已实现（`ObservationCache` 只存元数据，带 TTL、容量上限、query 摘要、失效原因与快照；不缓存像素） | `observation.py`、`mcp_server.py`、`ax/observer.py`、`query.py` |
 | O-09 | P2 | 分层验证与延迟基线 | 已实现验证工具（离线执行器与基线读写已建立；Samsung SM-S9280 的 13 个真机样本写入 `docs/android-s9280-hardware-baseline.json`，MacBookPro14,1 的 10 个样本写入 `docs/macos-macbookpro14-1-hardware-baseline.json`，模型往返仍为 `unmeasured`） | `tests/`、`evaluation/`、`docs/android-s9280-hardware-baseline.json`、`docs/macos-macbookpro14-1-hardware-baseline.json`、`README.md`、`DESIGN.md` |
-| O-10 | P3 | 平台验收与运行诊断 | 本地诊断核心已实现（`task_status` 暴露 session、generation、epoch、动作通道、降级、uncertain、等待决定、证据生命周期和最终验证依据）；macOS 已完成 `type_text` 焦点校验、Vision OCR 与固定设备延迟基线，真实麦克风 / 回声验收仍待完成；Windows 已通过 UIA / 语音真机自检（含 System.Speech 原生识别与 WinMM AEC 自检），剩余合成输入（本机 `SendInput` 被策略拒绝）、真实麦克风采集与全双工监听启动（本机 `waveIn=0`、缺 `sounddevice`）与第三方服务验收 | `task_runtime.py`、`mcp_server.py`、`voice/`、`uia/`、`screens.py`、文档 |
+| O-10 | P3 | 平台验收与运行诊断 | 本地诊断核心已实现（`task_status` 暴露 session、generation、epoch、动作通道、降级、uncertain、等待决定、证据生命周期和最终验证依据）；macOS 已完成 `type_text` 焦点校验、Vision OCR 与固定设备延迟基线，真实麦克风 / 回声验收仍待完成；Windows 已通过 UIA / 合成输入（`windows_input_selftest.py` 11/11 PASS，修复无条件 `SetThreadDesktop` 导致 SendInput 被拒）/ 语音真机自检（含 System.Speech 原生识别、WinMM AEC 自检、真实全双工监听启动、WASAPI 采集与采样率回退），剩余真人插话停声延迟 / 真实回声路径与第三方服务验收 | `task_runtime.py`、`mcp_server.py`、`voice/`、`uia/`、`screens.py`、文档 |
 | O-11 | P1 | Android 手机控制与设备安全边界 | 已实现并完成 MuMu 与 Samsung SM-S9280（Android 16）真机验收（ADB 连接、截图、确认票据、点击、滑动、输入、导航、白名单、旋转、息屏 / 锁屏、输入法、未授权、断连重连与延迟基线） | `android/`、`mcp_server.py`、`task_runtime.py`、`audit.py` |
 | O-12 | P0 | 会话级句柄账本与 epoch 失效 | 已实现（`SessionLedger`；e*/v*/c*/capture 绑定 session 与 epoch） | `task_runtime.py`、`mcp_server.py` |
 | O-13 | P0 | 三态授权闸门与暂停仲裁 | 已实现（三态授权、面板信号及 `InteractionMonitor` 检查点采样已接入；用户输入或窗口离开前台会暂停并失效旧 epoch） | `policy.py`、`dispatcher.py`、`mcp_server.py`、`task_runtime.py`、`interaction.py` |
@@ -91,7 +91,7 @@ AirCue 的 Swift、Rust、WebRTC 产品架构不纳入迁移范围。`say-pilot`
 - 离线评测：`evaluation/` 提供严格 JSON schema、场景 ID 唯一性校验、统一指标、11 个安全 / 异常场景、驱动真实 `TaskRuntime` 的 `ScenarioExecutor`，以及固定设备硬件基线的读写与聚合。未知平台动作需要注入 `action_backend`，不会默认伪造成成功；没有真实样本时基线保持 `unmeasured`。
 - 新增错误码：`STALE_EVIDENCE`、`SESSION_RESET`、`IDEMPOTENCY_CONFLICT`、`NEEDS_USER`、`MODE_BLOCKED`；`SayPilotError` 支持 `details` 并原样并入 `to_dict()`。
 
-代码级路线项已经接入运行路径。剩余工作主要是需要外部环境或真机数据的验收：Android 已完成 MuMu 无线模拟器冒烟，并在 Samsung SM-S9280（Android 16）完成真机验收，覆盖连接、截图、确认票据、点击、滑动、输入、导航、白名单、旋转、息屏 / 锁屏、输入法、未授权与断连恢复，以及模型驱动会话（`phone_screenshot` → `phone_session_step` 启动设置 → 同 `action_id` 幂等重放 → 导航 home → 状态 → 取消）；Samsung 真机动作和观察延迟基线见 `docs/android-s9280-hardware-baseline.json`，macOS 固定设备基线见 `docs/macos-macbookpro14-1-hardware-baseline.json`（5 个 `get_ui_tree` AX 观察样本平均 17.68 ms、5 个 `type_text` 动作样本平均 198.26 ms），模型往返、Android 其他机型 / 系统版本仍待测量与验收；macOS `type_text` 键盘落点校验的放行与拒绝路径已真机验证，macOS Vision 真实 OCR 已验证区域识别、坐标映射与增量缓存（仓库仍不内置 OCR 后端）；独立 reviewer、partial planner 的真实模型配置；macOS 真实麦克风、回声和停声延迟；Windows 合成输入（本机 `SendInput` 被策略拒绝）与真实麦克风采集 / 全双工监听启动（本机 `waveIn=0`、缺 `sounddevice`）；Windows UIA 语义通道、多屏枚举、System.Speech 原生识别与 WinMM AEC 自检已有真机证据与单测覆盖（见 `README.md` 与 `docs/windows-test-checklist.md`）。Android 控制面没有并列注册 `skyphone`，因为直接并列会绕过 `say-pilot` 的确认票据、包名白名单、证据失效和审计边界；模型驱动的会话通过 `phone_start_session` 等工具复用同一安全边界。
+代码级路线项已经接入运行路径。剩余工作主要是需要外部环境或真机数据的验收：Android 已完成 MuMu 无线模拟器冒烟，并在 Samsung SM-S9280（Android 16）完成真机验收，覆盖连接、截图、确认票据、点击、滑动、输入、导航、白名单、旋转、息屏 / 锁屏、输入法、未授权与断连恢复，以及模型驱动会话（`phone_screenshot` → `phone_session_step` 启动设置 → 同 `action_id` 幂等重放 → 导航 home → 状态 → 取消）；Samsung 真机动作和观察延迟基线见 `docs/android-s9280-hardware-baseline.json`，macOS 固定设备基线见 `docs/macos-macbookpro14-1-hardware-baseline.json`（5 个 `get_ui_tree` AX 观察样本平均 17.68 ms、5 个 `type_text` 动作样本平均 198.26 ms），模型往返、Android 其他机型 / 系统版本仍待测量与验收；macOS `type_text` 键盘落点校验的放行与拒绝路径已真机验证，macOS Vision 真实 OCR 已验证区域识别、坐标映射与增量缓存（仓库仍不内置 OCR 后端）；独立 reviewer、partial planner 的真实模型配置；macOS 真实麦克风、回声和停声延迟；Windows 合成输入（`windows_input_selftest.py` 11/11 PASS）、真实全双工监听启动与 WASAPI 采集（含采样率回退）已在 Windows 11 26100 真机通过；真人插话停声延迟与真实回声路径仍待人工验收；Windows UIA 语义通道、多屏枚举、System.Speech 原生识别与 WinMM AEC 自检已有真机证据与单测覆盖（见 `README.md` 与 `docs/windows-test-checklist.md`）。Android 控制面没有并列注册 `skyphone`，因为直接并列会绕过 `say-pilot` 的确认票据、包名白名单、证据失效和审计边界；模型驱动的会话通过 `phone_start_session` 等工具复用同一安全边界。
 
 本轮新增任务协议、账本、授权、交互接管、Android 控制面与模型驱动会话、语音预览、视觉预算与增量 OCR、观察缓存、任务状态持久化、本地传输（含 WebSocket）和离线评测测试。完整测试结果：`1404 passed, 11 skipped`。跳过项包括需要 Windows + Windows PowerShell 5.1 的 UIA 真机用例，以及当前环境未提供的其他平台专属用例；没有失败项。测试客户端仍有 Starlette 对 `httpx` 的弃用提示。真实麦克风、回声抑制和真实桌面平台输入仍不在单测可证明的范围内；Android 真机的列明场景已另行验收并记录基线。
 
@@ -254,7 +254,7 @@ executing → uncertain
 
 ### O-10 平台验收与运行诊断
 
-语音和 UI 自动化仍需要目标平台验收。macOS 已完成 `type_text` 键盘落点校验（放行与拒绝路径）、Vision 真实 OCR（区域识别、坐标映射、增量缓存）与固定设备延迟基线；真实麦克风、全双工回声、播放中插话和语音面板仍待验收。Windows 已通过 UIA 语义通道、System.Speech 真实朗读 / 原生识别、WinMM AEC 自检与 Tk 悬浮窗真机自检，并已实现 WinMM + NLMS AEC 全双工 helper 与带令牌的 127.0.0.1 TCP 端点；剩余重点是真实合成输入（本机 `SendInput` 被策略拒绝）、有麦克风硬件时的真实采集 / 插话停声延迟验收与第三方服务。
+语音和 UI 自动化仍需要目标平台验收。macOS 已完成 `type_text` 键盘落点校验（放行与拒绝路径）、Vision 真实 OCR（区域识别、坐标映射、增量缓存）与固定设备延迟基线；真实麦克风、全双工回声、播放中插话和语音面板仍待验收。Windows 已通过 UIA 语义通道、合成输入（11/11 PASS）、System.Speech 真实朗读 / 原生识别、WinMM AEC 自检、真实全双工监听启动、WASAPI 采集与 Tk 悬浮窗真机自检；剩余重点是真人插话停声延迟 / 真实回声路径验收与第三方服务。
 
 本地运行诊断核心已经接入 `TaskRuntime.diagnostics()`，并由 `task_status` 的 `diagnostics.runtime` 暴露。它只返回结构化摘要，不返回目标正文、标签、模型理由或凭据，可以回答以下问题。
 
@@ -266,7 +266,7 @@ executing → uncertain
 
 诊断信息继续遵守现有脱敏规则，不记录密码、令牌、凭据或完整敏感文本。持久化状态中的 `goal`、`instruction`、`query`、`message`、`result`、`metadata` 和 `note` 字段会保留结构并脱敏字符串。
 
-macOS 已增加 `WindowServer` plist 回退，可在没有 Quartz 时读取显示器布局，但这只提供布局诊断，不绕过截图或输入权限。当前 Windows 合成输入仍受本机 `SendInput` 策略限制，需在允许合成输入的 Windows 真机上完成验收。
+macOS 已增加 `WindowServer` plist 回退，可在没有 Quartz 时读取显示器布局，但这只提供布局诊断，不绕过截图或输入权限。Windows 合成输入已在 Windows 11 26100 交互桌面真机走通（11/11 PASS）；隔离桌面（exebox-*）里的注入仍未复验。
 
 ### O-11 Android 手机控制与设备安全边界
 
@@ -444,7 +444,7 @@ Freefall 的安全 gate parity、Anil-matcha/open-skydive 的协议测试、Mini
 9. 已完成：协议、loopback 校验和只允许 loopback 的 Streamable HTTP 与 WebSocket transport 已接入
 10. 已完成实现：离线 runner、严格 schema、11 个场景、真实 `TaskRuntime` 执行器和基线工具已建立；Samsung Android、macOS 与 Windows 真机基线已生成，模型往返仍待测量
 11. 已完成核心：`quick` 与 Agent 模型循环已关联任务状态和动作 ID
-12. 已完成实现：`TaskRuntime.diagnostics()` 与 `task_status` 运行诊断已接入，第三方许可证归属记录见「参考边界」；macOS、Android 与 Windows 真机冒烟已完成（Windows 合成输入受本机 `SendInput` 策略拒绝，未落地）
+12. 已完成实现：`TaskRuntime.diagnostics()` 与 `task_status` 运行诊断已接入，第三方许可证归属记录见「参考边界」；macOS、Android 与 Windows 真机冒烟已完成（Windows 合成输入已在 Windows 11 26100 真机走通，11/11 PASS）
 13. 已完成实现：通过 ADB 适配器、`PhoneService` 和 13 个 `phone_*` 工具接入本地 Android 控制面（含 `AndroidSessionManager` 预算会话）；未并列注册 `skyphone`
 14. 已完成实现：手机动作已绑定 `device_serial`、手机证据、确认票据、专用错误码、风险边界和审计字段
 15. 已完成验收：MuMu 无线模拟器与 Samsung SM-S9280（Android 16）真机已覆盖连接、截图、确认票据、点击、滑动、输入、导航、白名单、动作后证据失效、断开重连、旋转、息屏 / 锁屏、输入法、未授权和动作 / 观察延迟基线；模型驱动的手机任务会话已在 Samsung 真机完成截图、启动应用、幂等重放、导航、状态与取消验收；验收范围不扩展到其他 Android 机型或系统版本

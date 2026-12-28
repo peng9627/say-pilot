@@ -25,6 +25,15 @@ _ADDITIONAL_CONTEXT = (
 
 
 def main() -> int:
+    # 宿主通过管道按 UTF-8 与本进程交换 JSON；Windows 中文环境下管道默认是
+    # GBK(cp936)，不强制就会把中文写成 GBK，宿主解析失败或乱码。
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (OSError, ValueError):
+                pass
     try:
         raw = sys.stdin.read()
         data = json.loads(raw) if raw.strip() else {}

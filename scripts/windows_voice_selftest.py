@@ -440,14 +440,24 @@ def _run_widget_checks() -> None:
         if instance.button_var.get() != "暂停监听":
             raise AssertionError(f"按钮文案未切换：{instance.button_var.get()!r}")
         deadline = time.monotonic() + 8.0
+        steady_mark = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             root.update()
-            if not instance._listening and instance.status_var.get().startswith("失败："):
+            if not instance._listening:
+                break
+            if time.monotonic() >= steady_mark:
+                # 连续 2 秒保持监听，视为启动成功（正常路径）。
                 break
             time.sleep(0.05)
-        else:
+        if instance._listening:
+            # 本机有可用麦克风：VoiceLoop 正常启动并保持监听，这是期望结果。
+            return (
+                "真实 Tk <Button-1> 触发 toggle 并启动 VoiceLoop；"
+                f"当前保持监听，状态 {instance.status_var.get()!r}"
+            )
+        if not instance.status_var.get().startswith("失败："):
             raise AssertionError(
-                f"未进入失败状态：listening={instance._listening}, "
+                f"既未保持监听也未报失败：listening={instance._listening}, "
                 f"status={instance.status_var.get()!r}"
             )
         instance.loop.wait(timeout=3.0)
@@ -464,7 +474,10 @@ def _run_widget_checks() -> None:
         root = instance.root
         root.focus_force()
         root.update()
-        instance.button.event_generate("<Button-1>", x=6, y=6)
+        if not instance._listening:
+            # 上一项若走的是「缺设备 → 失败」分支，这里重新点击开始。
+            instance.button.event_generate("<Button-1>", x=6, y=6)
+            root.update()
         if not instance._listening:
             raise AssertionError("双击 Esc 前未能开始监听")
         root.event_generate("<Escape>", when="now")
