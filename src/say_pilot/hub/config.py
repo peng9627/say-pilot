@@ -19,9 +19,13 @@ CLAUDE_PERMISSION_MODES = (
     "dontAsk",
     "plan",
 )
+PERMISSION_MODES = ("request", "auto-review", "full-access")
+DEFAULT_BRAIN_PERMISSION = "request"
+DEFAULT_TASK_PERMISSION = "request"
 DEFAULT_MAX_CONCURRENT = 4
 MAX_CONCURRENT_LIMIT = 16
 DEFAULT_BRAIN_TIMEOUT = 600.0
+DEFAULT_APPROVAL_TIMEOUT = 600.0
 
 
 def default_workspace() -> Path:
@@ -77,6 +81,21 @@ def normalize_claude_permission_mode(value: str) -> str:
     return mode
 
 
+def normalize_permission(value: str, *, default: str = "") -> str:
+    """归一化三档执行权限：request（请求批准）/ auto-review（帮我批准）/ full-access（完全访问）。"""
+    mode = (value or "").strip().lower()
+    if not mode:
+        return default
+    if mode not in PERMISSION_MODES:
+        raise ConfigError(
+            f"不支持的权限档位：{mode}",
+            "只能是 "
+            + "、".join(PERMISSION_MODES)
+            + "（request=请求批准，auto-review=帮我批准，full-access=完全访问）",
+        )
+    return mode
+
+
 def _parse_int(value: str, name: str, default: int, low: int, high: int) -> int:
     raw = (value or "").strip()
     if not raw:
@@ -118,8 +137,10 @@ class HubConfig:
     claude_bin: str = ""
     codex_sandbox: str = "workspace-write"
     claude_permission_mode: str = "auto"
+    brain_permission: str = DEFAULT_BRAIN_PERMISSION
     max_concurrent: int = DEFAULT_MAX_CONCURRENT
     brain_timeout: float = DEFAULT_BRAIN_TIMEOUT
+    approval_timeout: float = DEFAULT_APPROVAL_TIMEOUT
     cloud_url: str = ""
     cloud_token: str = ""
     web_host: str = "127.0.0.1"
@@ -137,6 +158,11 @@ class HubConfig:
             object.__setattr__(self, "host_id", normalize_host_id(""))
         if not self.host_name:
             object.__setattr__(self, "host_name", default_host_name()[:80])
+        object.__setattr__(
+            self,
+            "brain_permission",
+            normalize_permission(self.brain_permission, default=DEFAULT_BRAIN_PERMISSION),
+        )
 
     @classmethod
     def load(
@@ -189,6 +215,10 @@ class HubConfig:
             claude_permission_mode=normalize_claude_permission_mode(
                 settings.get("SAY_PILOT_HUB_CLAUDE_PERMISSION_MODE", "auto")
             ),
+            brain_permission=normalize_permission(
+                settings.get("SAY_PILOT_HUB_BRAIN_PERMISSION", ""),
+                default=DEFAULT_BRAIN_PERMISSION,
+            ),
             max_concurrent=_parse_int(
                 settings.get("SAY_PILOT_HUB_MAX_CONCURRENT", ""),
                 "SAY_PILOT_HUB_MAX_CONCURRENT",
@@ -202,6 +232,13 @@ class HubConfig:
                 DEFAULT_BRAIN_TIMEOUT,
                 5.0,
                 7200.0,
+            ),
+            approval_timeout=_parse_float(
+                settings.get("SAY_PILOT_HUB_APPROVAL_TIMEOUT", ""),
+                "SAY_PILOT_HUB_APPROVAL_TIMEOUT",
+                DEFAULT_APPROVAL_TIMEOUT,
+                5.0,
+                86400.0,
             ),
             cloud_url=settings.get("SAY_PILOT_HUB_CLOUD_URL", "").strip().rstrip("/"),
             cloud_token=settings.get("SAY_PILOT_HUB_CLOUD_TOKEN", "").strip(),
@@ -235,8 +272,10 @@ class HubConfig:
             "claude_bin": self.claude_bin or None,
             "codex_sandbox": self.codex_sandbox,
             "claude_permission_mode": self.claude_permission_mode,
+            "brain_permission": self.brain_permission,
             "max_concurrent": self.max_concurrent,
             "brain_timeout": self.brain_timeout,
+            "approval_timeout": self.approval_timeout,
             "cloud_configured": bool(self.cloud_url and self.cloud_token),
             "cloud_url": self.cloud_url or None,
             "web_host": self.web_host,
@@ -252,13 +291,18 @@ class HubConfig:
 __all__ = [
     "CLAUDE_PERMISSION_MODES",
     "CODEX_SANDBOXES",
+    "DEFAULT_APPROVAL_TIMEOUT",
+    "DEFAULT_BRAIN_PERMISSION",
     "DEFAULT_BRAIN_TIMEOUT",
     "DEFAULT_MAX_CONCURRENT",
+    "DEFAULT_TASK_PERMISSION",
     "HUB_AGENTS",
     "HubConfig",
     "MAX_CONCURRENT_LIMIT",
+    "PERMISSION_MODES",
     "default_workspace",
     "normalize_agent",
     "normalize_claude_permission_mode",
     "normalize_codex_sandbox",
+    "normalize_permission",
 ]

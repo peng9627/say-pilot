@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import conversations
+from .appserver import run_codex_appserver
+from .claude_appserver import run_claude_appserver
 from .backends import (
     build_claude_command,
     build_codex_command,
@@ -28,20 +30,23 @@ BRAIN_INSTRUCTIONS = """你是 say-pilot hub 的协调大脑，负责理解用�
 你可以调用 say_pilot_hub 提供的工具：
 - hub_list_agents：查看可用的 agent 与默认配置
 - hub_list_projects：列出工作区里的项目
-- hub_start_task：把任务交给指定 agent 在指定项目里执行（可并行启动多个）
+- hub_start_task：把任务交给指定 agent 在指定项目里执行（可并行启动多个），可用 permission 为这个任务指定权限档位
 - hub_task_status / hub_wait_task / hub_list_tasks：查询任务状态与结果
 - hub_send_task_message：向已有会话的任务续发指令
 - hub_cancel_task：取消正在运行的任务
 - hub_task_output：查看任务结果与日志尾部
 
-你还可以直接调用 say_pilot 提供的桌面与手机控制工具（list_windows、get_ui_tree、quick、act、act_sequence、screenshot、phone_* 等）操作本机电脑和手机；用户要求直接操作界面或设备时直接使用，不必再开任务。你派出的 worker 同样具备这些工具，可处理独立的项目或写代码任务。
+你还可以直接调用 say_pilot 提供的桌面与手机控制工具（list_windows、get_ui_tree、quick、act、act_sequence、screenshot、open_target、phone_* 等）操作本机电脑和手机；用户要求直接操作界面或设备时直接使用，不必再开任务。你派出的 worker 同样具备这些工具，可处理独立的项目或写代码任务。
 
 工作方式：
 1. 用户说“打开 codex 的 xx 项目继续完成 xx”时，先用 hub_list_projects 找到项目目录，再用 hub_start_task 把任务交给对应 agent。
 2. 多个独立任务可以连续调用 hub_start_task 并行启动；需要结果时用 hub_wait_task 等待（单次最多 120 秒，可以多次调用）或用 hub_task_status 查询。
-3. 用户要追加要求时用 hub_send_task_message；要停止时用 hub_cancel_task。
-4. 回复用户时使用简体中文，简洁说明分配了哪些任务、任务 id、当前状态和最终结果；不要复述工具调用细节。
-5. 不确定项目名时先查询，不要猜测路径；任务失败时说明原因并给出下一步建议。
+3. hub_start_task 的 permission 按任务指定 worker 权限档位：request（请求批准，默认；需要审批的提权操作会推送到本地悬浮窗、网页与 Telegram，由用户点击允许或拒绝，超时视为拒绝）、auto-review（帮我批准，由自动评审批准；仅 Codex 支持）、full-access（完全访问）。用户没有特别要求时按任务风险自行选择，默认用 request；不要给 Claude 任务指定 auto-review。
+4. 用户要追加要求时用 hub_send_task_message；要停止时用 hub_cancel_task。
+5. 回复用户时使用简体中文，简洁说明分配了哪些任务、任务 id、当前状态和最终结果；不要复述工具调用细节。
+6. 不确定项目名时先查询，不要猜测路径；任务失败时说明原因并给出下一步建议。
+7. 如果 say_pilot 工具返回 PERMISSION_DENIED，或 permissions 显示缺少辅助功能/屏幕录制权限，直接告诉用户缺哪项权限以及去「系统设置 → 隐私与安全性」哪里授权，等用户处理后再继续；不要改用 osascript、open 或直接启动应用二进制等方式绕过权限，也不要反复重试同一个失败调用。
+8. 需要打开应用、文件或网页时，调用 say_pilot 的 open_target 工具（可用 app 参数指定 Chrome 等应用）；不要用 shell 的 open、osascript 或直接运行应用二进制——大脑的 shell 受权限档位沙箱限制（默认 request 档只允许在工作区内操作），访问不了 LaunchServices，直接运行 GUI 二进制还可能让应用崩溃。
 """
 
 _SESSION_LOST_MARKERS = (
@@ -280,12 +285,21 @@ class HubBrain:
             "SAY_PILOT_HUB_CLAUDE_BIN": self.cfg.claude_bin,
             "SAY_PILOT_HUB_CODEX_SANDBOX": self.cfg.codex_sandbox,
             "SAY_PILOT_HUB_CLAUDE_PERMISSION_MODE": self.cfg.claude_permission_mode,
+            "SAY_PILOT_HUB_BRAIN_PERMISSION": self.cfg.brain_permission,
             "SAY_PILOT_HUB_BRAIN_TIMEOUT": str(self.cfg.brain_timeout),
+            "SAY_PILOT_HUB_APPROVAL_TIMEOUT": str(self.cfg.approval_timeout),
         })
         return env
 
     def _run(self, text: str, session_id: str) -> dict[str, Any]:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        if self.cfg.agent == "claude" and self.cfg.brain_permission == "auto-review":
+            return {
+                "ok": False,
+                "error": "BRAIN_PERMISSION_UNSUPPORTED",
+                "message": "Claude 大脑不支持「帮我批准」：Claude CLI 没有自动评审子代理。请把 SAY_PILOT_HUB_BRAIN_PERMISSION 改为 request 或 full-access，或把大脑切成 codex。",
+                "elapsed_ms": 0,
+            }
         mcp_env = self._mcp_env()
         prompt = text if session_id else f"{BRAIN_INSTRUCTIONS}\n\n用户消息：\n{text}"
         if self.cfg.agent == "codex":
@@ -297,53 +311,98 @@ class HubBrain:
                     "message": "找不到 codex 命令行",
                     "elapsed_ms": 0,
                 }
-            last_file = (
-                self.cfg.state_dir
-                / f"brain-last-{os.getpid()}-{secrets.token_hex(4)}.txt"
-            )
-            command = build_codex_command(
-                cli,
-                project=self.cfg.project,
-                session_id=session_id,
-                sandbox="read-only",
-                brain=True,
-                model=self.cfg.brain_model,
-                mcp_env=mcp_env,
-                last_message_file=last_file,
-            )
-            run = run_once(
-                command,
-                prompt=prompt,
-                cwd=self.cfg.project,
-                agent="codex",
-                timeout=self.cfg.brain_timeout,
-                codex_last_file=last_file,
-                env=child_env("codex"),
-            )
+            if self.cfg.brain_permission == "request":
+                run = run_codex_appserver(
+                    cli,
+                    prompt=prompt,
+                    cwd=self.cfg.project,
+                    session_id=session_id,
+                    model=self.cfg.brain_model,
+                    timeout=self.cfg.brain_timeout,
+                    approval_timeout=self.cfg.approval_timeout,
+                    state_dir=self.cfg.state_dir,
+                    context={
+                        "source": "brain",
+                        "agent": "codex",
+                        "project": self.cfg.project.name,
+                        "project_path": str(self.cfg.project),
+                    },
+                    env=child_env("codex"),
+                    own_session=True,
+                    brain=True,
+                    mcp_env=mcp_env,
+                )
+            else:
+                last_file = (
+                    self.cfg.state_dir
+                    / f"brain-last-{os.getpid()}-{secrets.token_hex(4)}.txt"
+                )
+                command = build_codex_command(
+                    cli,
+                    project=self.cfg.project,
+                    session_id=session_id,
+                    brain=True,
+                    permission=self.cfg.brain_permission,
+                    model=self.cfg.brain_model,
+                    mcp_env=mcp_env,
+                    last_message_file=last_file,
+                )
+                run = run_once(
+                    command,
+                    prompt=prompt,
+                    cwd=self.cfg.project,
+                    agent="codex",
+                    timeout=self.cfg.brain_timeout,
+                    codex_last_file=last_file,
+                    env=child_env("codex"),
+                )
         else:
             cli = find_claude_cli(self.cfg.claude_bin)
             if not cli:
                 return {
                     "ok": False,
                     "error": "CLAUDE_CLI_NOT_FOUND",
-                    "message": "找不到 claude 命令行",
+                    "message": "找不到 Claude 桌面应用内置 CLI",
                     "elapsed_ms": 0,
                 }
-            command = build_claude_command(
-                cli,
-                session_id=session_id,
-                brain=True,
-                model=self.cfg.brain_model,
-                mcp_env=mcp_env,
-            )
-            run = run_once(
-                command,
-                prompt=prompt,
-                cwd=self.cfg.project,
-                agent="claude",
-                timeout=self.cfg.brain_timeout,
-                env=child_env("claude"),
-            )
+            if self.cfg.brain_permission == "request":
+                run = run_claude_appserver(
+                    cli,
+                    prompt=prompt,
+                    cwd=self.cfg.project,
+                    session_id=session_id,
+                    model=self.cfg.brain_model,
+                    timeout=self.cfg.brain_timeout,
+                    approval_timeout=self.cfg.approval_timeout,
+                    state_dir=self.cfg.state_dir,
+                    context={
+                        "source": "brain",
+                        "agent": "claude",
+                        "project": self.cfg.project.name,
+                        "project_path": str(self.cfg.project),
+                    },
+                    env=child_env("claude"),
+                    own_session=True,
+                    brain=True,
+                    mcp_env=mcp_env,
+                )
+            else:
+                command = build_claude_command(
+                    cli,
+                    session_id=session_id,
+                    brain=True,
+                    permission=self.cfg.brain_permission,
+                    model=self.cfg.brain_model,
+                    mcp_env=mcp_env,
+                )
+                run = run_once(
+                    command,
+                    prompt=prompt,
+                    cwd=self.cfg.project,
+                    agent="claude",
+                    timeout=self.cfg.brain_timeout,
+                    env=child_env("claude"),
+                )
         if run.ok:
             return {
                 "ok": True,

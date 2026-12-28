@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..voice.endpoint import CONTINUOUS_MAX_SECONDS
-from . import conversations
+from . import approvals, conversations
 from .voice import HubVoiceLoop
 
 BG = "#111827"
@@ -142,6 +142,9 @@ class HubWidget:
         self._history_detail_signature = ""
         self._history_after_id: str | None = None
         self._history_deleting = False
+        self._pending_approvals: list[dict[str, Any]] = []
+        self._approval_signature = ""
+        self._approval_poll_counter = 0
         add_listener = getattr(hub, "add_listener", None)
         if callable(add_listener):
             add_listener(self._on_event)
@@ -231,8 +234,48 @@ class HubWidget:
         )
         self._answer.pack(fill="x", padx=14)
 
+        self._approval = tk.Frame(self._root, bg="#3B2F12")
+        self._approval_label = tk.Label(
+            self._approval,
+            text="",
+            bg="#3B2F12",
+            fg="#FDE68A",
+            font=(family, 10),
+            anchor="w",
+            justify="left",
+            wraplength=230,
+            padx=8,
+            pady=4,
+        )
+        self._approval_label.pack(side="left", fill="x", expand=True)
+        _FlatButton(
+            self._approval,
+            text="允许",
+            command=lambda: self._decide_approval("accept"),
+            bg="#047857",
+            fg=TEXT,
+            activebackground="#065F46",
+            activeforeground=TEXT,
+            padx=10,
+            pady=2,
+            font=(family, 10, "bold"),
+        ).pack(side="left", padx=(4, 0))
+        _FlatButton(
+            self._approval,
+            text="拒绝",
+            command=lambda: self._decide_approval("decline"),
+            bg=PANEL,
+            fg="#FCA5A5",
+            activebackground="#7F1D1D",
+            activeforeground=TEXT,
+            padx=10,
+            pady=2,
+            font=(family, 10),
+        ).pack(side="left", padx=(4, 0))
+
         footer = tk.Frame(self._root, bg=BG)
         footer.pack(fill="x", padx=14, pady=(10, 12))
+        self._footer = footer
         self._button = _FlatButton(
             footer,
             text="开始聆听",
@@ -332,12 +375,75 @@ class HubWidget:
                 break
             changed = True
             self._apply_event(event)
+        self._approval_poll_counter += 1
+        if self._approval_poll_counter >= 4:
+            self._approval_poll_counter = 0
+            self._refresh_approvals()
         if changed:
             self._root.update_idletasks()
         try:
             self._root.after(100, self._poll)
         except tk.TclError:
             pass
+
+    def _refresh_approvals(self) -> None:
+        cfg = getattr(self.hub, "cfg", None)
+        state_dir = getattr(cfg, "state_dir", "")
+        if not state_dir:
+            return
+        try:
+            pending = approvals.pending_payload(state_dir)
+        except OSError:
+            return
+        signature = "|".join(str(item.get("id") or "") for item in pending)
+        if signature == self._approval_signature:
+            return
+        self._approval_signature = signature
+        self._pending_approvals = pending
+        if pending:
+            item = pending[0]
+            title = str(item.get("title") or "需要审批")
+            summary = str(item.get("summary") or "")
+            text = f"待审批（{len(pending)}）：{title}"
+            if summary:
+                text += " · " + summary
+            if len(text) > 90:
+                text = text[:89] + "…"
+            try:
+                self._approval_label.configure(text=text)
+                self._status.configure(text=f"等待审批（{len(pending)}）")
+                if not self._approval.winfo_ismapped():
+                    self._approval.pack(fill="x", padx=14, pady=(8, 0), before=self._footer)
+                    self._root.geometry("420x270")
+            except tk.TclError:
+                return
+        else:
+            try:
+                self._approval.pack_forget()
+                self._root.geometry("420x210")
+                self._status.configure(text="正在聆听…" if self._listening else "已暂停 · 点击开始聆听")
+            except tk.TclError:
+                pass
+
+    def _decide_approval(self, decision: str) -> None:
+        item = self._pending_approvals[0] if self._pending_approvals else None
+        if not item:
+            return
+        cfg = getattr(self.hub, "cfg", None)
+        state_dir = getattr(cfg, "state_dir", "")
+        if not state_dir:
+            return
+        result = approvals.decide(state_dir, str(item.get("id") or ""), decision, by="desktop")
+        if result.get("ok"):
+            self._approval_signature = ""
+            self._refresh_approvals()
+        else:
+            try:
+                self._status.configure(
+                    text=f"审批失败：{result.get('message') or result.get('error') or '未知错误'}"
+                )
+            except tk.TclError:
+                pass
 
     def _apply_event(self, event: dict[str, Any]) -> None:
         kind = event.get("type")

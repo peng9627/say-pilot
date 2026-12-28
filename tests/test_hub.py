@@ -17,7 +17,7 @@ from string import Template
 import pytest
 
 from say_pilot.hub import __main__ as hub_cli
-from say_pilot.hub import conversations
+from say_pilot.hub import approvals, conversations
 from say_pilot.hub import tasks
 from say_pilot.hub.backends import (
     DESKTOP_TOOL_NAMES,
@@ -47,6 +47,153 @@ import time
 
 kind = "$kind"
 args = sys.argv[1:]
+if kind == "claude" and "--input-format" in args and args[args.index("--input-format") + 1] == "stream-json":
+    def send(obj):
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+        sys.stdout.flush()
+
+    pid_path = os.environ.get("FAKE_PID_FILE")
+    if pid_path:
+        with open(pid_path, "a", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()) + "\\n")
+    prompt = ""
+    for raw in sys.stdin:
+        try:
+            message = json.loads(raw)
+        except Exception:
+            continue
+        if message.get("type") != "user":
+            continue
+        content = (message.get("message") or {}).get("content")
+        if isinstance(content, list):
+            prompt = "".join(
+                str(block.get("text") or "")
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+        else:
+            prompt = str(content or "")
+        break
+    session_id = os.environ.get("FAKE_SESSION_ID", "sid-" + kind)
+    resumed = "--resume" in args
+    if resumed:
+        session_id = args[args.index("--resume") + 1]
+    log_path = os.environ.get("FAKE_AGENT_LOG")
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"kind": kind, "argv": args, "cwd": os.getcwd(), "prompt": prompt, "app_server": True, "resumed": resumed, "thread_id": session_id}, ensure_ascii=False) + "\\n")
+    delay = float(os.environ.get("FAKE_AGENT_DELAY", "0") or 0)
+    if delay:
+        time.sleep(delay)
+    if os.environ.get("FAKE_AGENT_FAIL") == "1":
+        print("fake failure", file=sys.stderr)
+        sys.exit(1)
+    if resumed and os.environ.get("FAKE_SESSION_LOST") == "1":
+        send({"type": "result", "session_id": "gone", "result": "No conversation found with session ID", "is_error": True})
+        sys.exit(1)
+    send({"type": "system", "subtype": "init", "session_id": session_id})
+    answer = os.environ.get("FAKE_AGENT_ANSWER", kind + " answer")
+    if os.environ.get("FAKE_APPROVAL") == "1":
+        request_id = "req-claude-1"
+        send({"type": "control_request", "request_id": request_id, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash", "input": {"command": "curl https://example.com", "description": "需要联网"}, "description": "需要联网", "tool_use_id": "toolu-1", "permission_suggestions": []}})
+        decision = "decline"
+        for raw in sys.stdin:
+            try:
+                reply = json.loads(raw)
+            except Exception:
+                continue
+            response = reply.get("response") or {}
+            if response.get("request_id") != request_id:
+                continue
+            inner = response.get("response") or {}
+            if isinstance(inner, dict) and inner.get("behavior") == "allow":
+                decision = "accept"
+            break
+        answer = answer + " [" + decision + "]"
+    send({"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}})
+    send({"type": "result", "session_id": session_id, "result": answer, "is_error": False})
+    sys.exit(0)
+if args and args[0] == "app-server":
+    def send(obj):
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+        sys.stdout.flush()
+
+    pid_path = os.environ.get("FAKE_PID_FILE")
+    if pid_path:
+        with open(pid_path, "a", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()) + "\\n")
+    log_path = os.environ.get("FAKE_AGENT_LOG")
+    answer = os.environ.get("FAKE_AGENT_ANSWER", kind + " answer")
+    session_id = os.environ.get("FAKE_SESSION_ID", "sid-" + kind)
+    resumed = False
+    params = {}
+    thread_id = ""
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            message = json.loads(raw)
+        except Exception:
+            continue
+        method = message.get("method")
+        msg_id = message.get("id")
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"userAgent": "fake"}})
+        elif method == "thread/start":
+            params = message.get("params") or {}
+            resumed = False
+            thread_id = session_id
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"thread": {"id": session_id}}})
+        elif method == "thread/resume":
+            params = message.get("params") or {}
+            resumed = True
+            thread_id = str(params.get("threadId") or session_id)
+            if os.environ.get("FAKE_SESSION_LOST") == "1":
+                send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32600, "message": "no rollout found for thread id " + thread_id}})
+            else:
+                send({"jsonrpc": "2.0", "id": msg_id, "result": {"thread": {"id": thread_id}}})
+        elif method == "turn/start":
+            turn_params = message.get("params") or {}
+            text = ""
+            for item in turn_params.get("input") or []:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    text += str(item.get("text") or "")
+            if log_path:
+                with open(log_path, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"kind": kind, "argv": args, "cwd": os.getcwd(), "prompt": text, "app_server": True, "resumed": resumed, "thread_id": thread_id, "params": params}, ensure_ascii=False) + "\\n")
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}})
+            delay = float(os.environ.get("FAKE_AGENT_DELAY", "0") or 0)
+            if delay:
+                time.sleep(delay)
+            if os.environ.get("FAKE_AGENT_FAIL") == "1":
+                send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "failed", "error": {"message": "fake failure"}}}})
+                continue
+            if os.environ.get("FAKE_APPROVAL") == "1":
+                send({"jsonrpc": "2.0", "id": 900, "method": "item/commandExecution/requestApproval", "params": {"threadId": thread_id, "turnId": "turn-1", "itemId": "cmd-1", "command": "curl https://example.com", "cwd": os.getcwd(), "reason": "需要联网"}})
+                decision = ""
+                while True:
+                    reply = sys.stdin.readline()
+                    if not reply:
+                        break
+                    reply = reply.strip()
+                    if not reply:
+                        continue
+                    try:
+                        parsed = json.loads(reply)
+                    except Exception:
+                        continue
+                    if parsed.get("id") == 900:
+                        decision = str((parsed.get("result") or {}).get("decision") or "")
+                        break
+                answer = answer + " [" + decision + "]"
+            send({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"id": "msg-1", "type": "agentMessage", "text": answer}}})
+            send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed", "error": None}}})
+        elif method == "initialized":
+            pass
+        elif msg_id is not None:
+            send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "unsupported"}})
+    sys.exit(0)
 prompt = sys.stdin.read() if not sys.stdin.isatty() else ""
 log_path = os.environ.get("FAKE_AGENT_LOG")
 if log_path:
@@ -292,14 +439,20 @@ def test_brain_codex_uses_mcp_and_resumes_session(tmp_path, monkeypatch, fake_cl
     records = _read_log(log_path)
     assert len(records) == 1
     argv = records[0]["argv"]
-    assert argv[:1] == ["exec"]
-    assert argv[argv.index("-s") + 1] == "read-only"
-    assert argv[argv.index("-C") + 1] == str(cfg.project)
-    assert 'approval_policy="never"' in argv
+    assert argv[:1] == ["app-server"]
+    params = records[0]["params"]
+    assert params["sandbox"] == "workspace-write"
+    assert params["approvalPolicy"] == "on-request"
+    assert params["approvalsReviewer"] == "user"
+    assert params["cwd"] == str(cfg.project)
+    assert any("SAY_PILOT_HUB_BRAIN_PERMISSION" in str(part) for part in argv)
     assert any(str(part).startswith("mcp_servers.say_pilot_hub.command=") for part in argv)
     assert any(str(part).startswith("mcp_servers.say_pilot_hub.args=") for part in argv)
     assert any(str(part).startswith("mcp_servers.say_pilot.command=") for part in argv)
     assert any(str(part).startswith("mcp_servers.say_pilot.args=") for part in argv)
+    assert any("SAY_PILOT_HUB_APPROVAL_TIMEOUT" in str(part) for part in argv)
+    assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in argv
+    assert 'mcp_servers.say_pilot.default_tools_approval_mode="approve"' in argv
     assert "用户消息" in records[0]["prompt"]
     assert records[0]["cwd"] == str(cfg.project)
 
@@ -309,9 +462,14 @@ def test_brain_codex_uses_mcp_and_resumes_session(tmp_path, monkeypatch, fake_cl
     records = _read_log(log_path)
     assert len(records) == 2
     resume_argv = records[1]["argv"]
-    assert "resume" in resume_argv
-    assert resume_argv[resume_argv.index("resume") + 1] == "sid-codex"
+    assert records[1]["resumed"] is True
+    resume_params = records[1]["params"]
+    assert resume_params["threadId"] == "sid-codex"
+    assert resume_params["sandbox"] == "workspace-write"
+    assert resume_params["approvalPolicy"] == "on-request"
+    assert resume_params["approvalsReviewer"] == "user"
     assert any(str(part).startswith("mcp_servers.say_pilot.command=") for part in resume_argv)
+    assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in resume_argv
     assert records[1]["prompt"] == "继续"
 
     state = json.loads((cfg.state_dir / "brain.json").read_text(encoding="utf-8"))
@@ -333,7 +491,9 @@ def test_brain_claude_uses_mcp_json_and_allowed_tools(tmp_path, monkeypatch, fak
     result = brain.ask("hello")
     assert result["ok"] is True
     assert result["answer"] == "claude answer"
-    argv = _read_log(log_path)[0]["argv"]
+    first = _read_log(log_path)[0]
+    assert first["app_server"] is True and "hello" in first["prompt"]
+    argv = first["argv"]
     assert argv[0] == "-p"
     mcp = json.loads(argv[argv.index("--mcp-config") + 1])
     server = mcp["mcpServers"]["say_pilot_hub"]
@@ -342,7 +502,10 @@ def test_brain_claude_uses_mcp_json_and_allowed_tools(tmp_path, monkeypatch, fak
     assert not any("WEB" in key or "TELEGRAM" in key for key in server["env"])
     desktop = mcp["mcpServers"]["say_pilot"]
     assert desktop["args"] == ["-m", "say_pilot.mcp_server"]
-    assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+    assert argv[argv.index("--permission-mode") + 1] == "manual"
+    assert argv[argv.index("--permission-prompt-tool") + 1] == "stdio"
+    assert "--permission-prompts" not in argv
+    assert "--dangerously-skip-permissions" not in argv
     allowed = argv[argv.index("--allowedTools") + 1:]
     short_names = {name.rsplit("__", 1)[-1] for name in allowed}
     assert set(HUB_TOOL_NAMES).issubset(short_names)
@@ -352,6 +515,107 @@ def test_brain_claude_uses_mcp_json_and_allowed_tools(tmp_path, monkeypatch, fak
     assert resumed["ok"] is True
     resume_argv = _read_log(log_path)[1]["argv"]
     assert resume_argv[resume_argv.index("--resume") + 1] == "sid-claude"
+
+
+@pytest.mark.parametrize(
+    ("tier", "sandbox", "resume_reviewer"),
+    [
+        ("request", "workspace-write", "user"),
+        ("auto-review", "workspace-write", "auto-review"),
+        ("full-access", "danger-full-access", ""),
+    ],
+)
+def test_brain_codex_permission_tiers(
+    tmp_path, monkeypatch, fake_clis, tier, sandbox, resume_reviewer
+):
+    cfg = _make_cfg(tmp_path, fake_clis, brain_permission=tier)
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    brain = HubBrain(cfg)
+
+    assert brain.ask("第一句")["ok"] is True
+    first = _read_log(log_path)[0]
+    argv = first["argv"]
+    if tier == "request":
+        assert argv[0] == "app-server"
+        assert first["params"]["sandbox"] == sandbox
+        assert first["params"]["approvalPolicy"] == "on-request"
+        assert first["params"]["approvalsReviewer"] == "user"
+        assert "--approve-for-me" not in argv
+    elif tier == "auto-review":
+        assert "--approve-for-me" in argv
+        assert "-s" not in argv
+        assert "--approvals-reviewer" not in argv
+    else:
+        assert argv[argv.index("-s") + 1] == sandbox
+        assert 'approval_policy="never"' in argv
+        assert "--approvals-reviewer" not in argv
+        assert "--approve-for-me" not in argv
+    if tier in ("request", "auto-review"):
+        assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in argv
+        assert 'mcp_servers.say_pilot.default_tools_approval_mode="approve"' in argv
+    else:
+        assert not any("default_tools_approval_mode" in str(part) for part in argv)
+
+    assert brain.ask("第二句")["ok"] is True
+    second = _read_log(log_path)[1]
+    if tier == "request":
+        assert second["resumed"] is True
+        assert second["params"]["threadId"] == "sid-codex"
+        assert second["params"]["sandbox"] == sandbox
+        assert second["params"]["approvalPolicy"] == "on-request"
+        assert second["params"]["approvalsReviewer"] == "user"
+        assert "--approve-for-me" not in second["argv"]
+        assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in second["argv"]
+    else:
+        resumed = second["argv"]
+        assert "resume" in resumed
+        assert f'sandbox_mode="{sandbox}"' in resumed
+        if resume_reviewer:
+            assert 'approval_policy="on-request"' in resumed
+            assert resumed[resumed.index("--approvals-reviewer") + 1] == resume_reviewer
+            assert "--approve-for-me" not in resumed
+            assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in resumed
+        else:
+            assert 'approval_policy="never"' in resumed
+            assert "--approvals-reviewer" not in resumed
+
+
+def test_brain_claude_permission_tiers(tmp_path, monkeypatch, fake_clis):
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+
+    (tmp_path / "full").mkdir()
+    full = HubBrain(
+        _make_cfg(tmp_path / "full", fake_clis, agent="claude", brain_permission="full-access")
+    )
+    assert full.ask("你好")["ok"] is True
+    argv = _read_log(log_path)[0]["argv"]
+    assert "--dangerously-skip-permissions" in argv
+    assert "--permission-mode" not in argv
+    assert "--allowedTools" not in argv
+    payload = json.loads(argv[argv.index("--mcp-config") + 1])
+    assert set(payload["mcpServers"]) == {"say_pilot_hub", "say_pilot"}
+
+    (tmp_path / "blocked").mkdir()
+    blocked = HubBrain(
+        _make_cfg(
+            tmp_path / "blocked", fake_clis, agent="claude", brain_permission="auto-review"
+        )
+    )
+    result = blocked.ask("你好")
+    assert result["ok"] is False
+    assert result["error"] == "BRAIN_PERMISSION_UNSUPPORTED"
+    assert "帮我批准" in result["message"]
+    assert len(_read_log(log_path)) == 1
+    history = conversations.list_conversations(blocked.cfg.state_dir)
+    assert history["conversations"]
 
 
 def test_brain_retries_fresh_when_session_lost(tmp_path, monkeypatch, fake_clis):
@@ -369,9 +633,8 @@ def test_brain_retries_fresh_when_session_lost(tmp_path, monkeypatch, fake_clis)
     assert result["session_reset"] is True
     assert result["turns"] == 1
     records = _read_log(log_path)
-    assert len(records) == 3
-    assert "resume" in records[1]["argv"]
-    assert "resume" not in records[2]["argv"]
+    assert len(records) == 2
+    assert records[1]["resumed"] is False
 
 
 def test_worker_commands_include_desktop_mcp(tmp_path, monkeypatch):
@@ -396,6 +659,73 @@ def test_worker_commands_include_desktop_mcp(tmp_path, monkeypatch):
     restricted_payload = json.loads(restricted[restricted.index("--mcp-config") + 1])
     assert "say_pilot" in restricted_payload["mcpServers"]
     assert restricted[restricted.index("--permission-mode") + 1] == "plan"
+
+
+def test_build_commands_apply_explicit_permission(tmp_path):
+    request_new = build_codex_command("codex-cli", project=tmp_path, permission="request")
+    assert request_new[request_new.index("-s") + 1] == "workspace-write"
+    assert 'approval_policy="on-request"' in request_new
+    assert request_new[request_new.index("--approvals-reviewer") + 1] == "user"
+    assert "--approve-for-me" not in request_new
+    assert 'mcp_servers.say_pilot.default_tools_approval_mode="approve"' in request_new
+    assert not any("say_pilot_hub" in str(part) for part in request_new)
+
+    review_new = build_codex_command("codex-cli", project=tmp_path, permission="auto-review")
+    assert "--approve-for-me" in review_new
+    assert "-s" not in review_new
+    assert "--approvals-reviewer" not in review_new
+
+    full_new = build_codex_command("codex-cli", project=tmp_path, permission="full-access")
+    assert full_new[full_new.index("-s") + 1] == "danger-full-access"
+    assert 'approval_policy="never"' in full_new
+    assert "--approve-for-me" not in full_new
+    assert not any("default_tools_approval_mode" in str(part) for part in full_new)
+
+    brain_request = build_codex_command(
+        "codex-cli", project=tmp_path, brain=True, permission="request", mcp_env={}
+    )
+    assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in brain_request
+    assert 'mcp_servers.say_pilot.default_tools_approval_mode="approve"' in brain_request
+
+    request_resume = build_codex_command(
+        "codex-cli", project=tmp_path, session_id="sid-1", permission="request"
+    )
+    assert 'sandbox_mode="workspace-write"' in request_resume
+    assert 'approval_policy="on-request"' in request_resume
+    assert request_resume[request_resume.index("--approvals-reviewer") + 1] == "user"
+
+    review_resume = build_codex_command(
+        "codex-cli", project=tmp_path, session_id="sid-1", permission="auto-review"
+    )
+    assert 'sandbox_mode="workspace-write"' in review_resume
+    assert review_resume[review_resume.index("--approvals-reviewer") + 1] == "auto-review"
+
+    full_resume = build_codex_command(
+        "codex-cli", project=tmp_path, session_id="sid-1", permission="full-access"
+    )
+    assert 'sandbox_mode="danger-full-access"' in full_resume
+    assert 'approval_policy="never"' in full_resume
+    assert "--approvals-reviewer" not in full_resume
+
+    with pytest.raises(ValueError):
+        build_codex_command("codex-cli", project=tmp_path, permission="bogus")
+
+    claude_full = build_claude_command("claude-cli", permission="full-access")
+    assert "--dangerously-skip-permissions" in claude_full
+    assert "--permission-mode" not in claude_full
+    claude_request = build_claude_command("claude-cli", permission="request")
+    assert claude_request[claude_request.index("--permission-mode") + 1] == "manual"
+    assert "--dangerously-skip-permissions" not in claude_request
+    claude_brain_full = build_claude_command(
+        "claude-cli", brain=True, permission="full-access", mcp_env={}
+    )
+    assert "--dangerously-skip-permissions" in claude_brain_full
+    payload = json.loads(claude_brain_full[claude_brain_full.index("--mcp-config") + 1])
+    assert set(payload["mcpServers"]) == {"say_pilot_hub", "say_pilot"}
+    with pytest.raises(ValueError):
+        build_claude_command("claude-cli", permission="auto-review")
+    with pytest.raises(ValueError):
+        build_claude_command("claude-cli", permission="bogus")
 
 
 def test_desktop_tool_allowlist_matches_mcp_server():
@@ -478,7 +808,8 @@ def test_task_lifecycle_start_wait_resume_and_output(tmp_path, monkeypatch, fake
     assert waited["task"]["turns"] == 2
     records = _read_log(log_path)
     assert len(records) == 2
-    assert "resume" in records[1]["argv"]
+    assert records[0].get("app_server") is True
+    assert records[1]["resumed"] is True
     assert records[1]["prompt"] == "再来一轮"
 
     listed = tasks.list_tasks(cfg, include_finished=False)
@@ -486,6 +817,49 @@ def test_task_lifecycle_start_wait_resume_and_output(tmp_path, monkeypatch, fake
     output = tasks.task_output(cfg, task_id)
     assert output["ok"] is True
     assert "hub.turn.end" in output["log_tail"]
+
+
+def test_task_permission_is_chosen_per_task(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_AGENT_DELAY", "0")
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+
+    invalid = tasks.start_task(
+        cfg, agent="codex", project="proj", prompt="x", permission="yolo"
+    )
+    assert invalid["ok"] is False
+    assert invalid["error"] == "INVALID_PERMISSION"
+    assert invalid["hint"]
+
+    blocked = tasks.start_task(
+        cfg, agent="claude", project="proj", prompt="x", permission="auto-review"
+    )
+    assert blocked["ok"] is False
+    assert blocked["error"] == "PERMISSION_UNSUPPORTED"
+
+    started = tasks.start_task(
+        cfg, agent="codex", project="proj", prompt="full run", permission="full-access"
+    )
+    assert started["ok"] is True
+    assert started["task"]["permission"] == "full-access"
+    waited = tasks.wait_task(cfg, started["task"]["id"], timeout_seconds=20)
+    assert waited["task"]["status"] == "done"
+    assert waited["task"]["permission"] == "full-access"
+    argv = _read_log(log_path)[0]["argv"]
+    assert argv[argv.index("-s") + 1] == "danger-full-access"
+    assert 'approval_policy="never"' in argv
+
+    default = tasks.start_task(cfg, agent="claude", project="proj", prompt="plain")
+    assert default["ok"] is True
+    assert default["task"]["permission"] == "request"
+    waited = tasks.wait_task(cfg, default["task"]["id"], timeout_seconds=20)
+    assert waited["task"]["status"] == "done"
+    claude_argv = _read_log(log_path)[1]["argv"]
+    assert claude_argv[claude_argv.index("--permission-mode") + 1] == "manual"
+    assert "--dangerously-skip-permissions" not in claude_argv
 
 
 def test_tasks_run_in_parallel_and_enforce_concurrency(tmp_path, monkeypatch, fake_clis):
@@ -567,6 +941,30 @@ def test_mcp_server_registers_nine_tools(tmp_path, fake_clis):
     assert "proj" in result.content[0].text
     missing = asyncio.run(app.call_tool("hub_task_status", {"task_id": "nope"}))
     assert "TASK_NOT_FOUND" in missing.content[0].text
+    agents = json.loads(asyncio.run(app.call_tool("hub_list_agents", {})).content[0].text)
+    assert agents["brain_permission"] == "request"
+    by_name = {item["name"]: item for item in agents["agents"]}
+    assert by_name["codex"]["permissions"] == ["request", "auto-review", "full-access"]
+    assert by_name["claude"]["permissions"] == ["request", "full-access"]
+    bad = asyncio.run(
+        app.call_tool(
+            "hub_start_task",
+            {"agent": "codex", "project": "proj", "prompt": "x", "permission": "yolo"},
+        )
+    )
+    assert "INVALID_PERMISSION" in bad.content[0].text
+    unsupported = asyncio.run(
+        app.call_tool(
+            "hub_start_task",
+            {
+                "agent": "claude",
+                "project": "proj",
+                "prompt": "x",
+                "permission": "auto-review",
+            },
+        )
+    )
+    assert "PERMISSION_UNSUPPORTED" in unsupported.content[0].text
 
 
 def test_web_login_chat_history_and_logout(tmp_path, fake_clis):
@@ -810,13 +1208,24 @@ def test_cli_ask_check_and_task_commands(tmp_path, monkeypatch, fake_clis, capsy
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
 
-    assert hub_cli.main(["start", "--agent", "claude", "--project", "proj", "干活"]) == 0
+    assert hub_cli.main([
+        "start",
+        "--agent",
+        "claude",
+        "--project",
+        "proj",
+        "--permission",
+        "full-access",
+        "干活",
+    ]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
+    assert payload["task"]["permission"] == "full-access"
     task_id = payload["task"]["id"]
     cfg = HubConfig.load()
     waited = tasks.wait_task(cfg, task_id, timeout_seconds=20)
     assert waited["task"]["status"] == "done"
+    assert waited["task"]["permission"] == "full-access"
 
 
 def test_conversations_store_sources_and_legacy_migration(tmp_path):
@@ -1019,6 +1428,166 @@ def test_cloud_relay_handles_ask_and_reset(tmp_path):
     assert relay.client.results[-1] == {"job_id": "j2", "ok": True, "message": "已开启新对话。"}
 
 
+def test_cloud_relay_keeps_heartbeat_while_ask_runs(tmp_path):
+    import threading
+
+    from say_pilot.hub.cloud import CloudRelay
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class FakeHub:
+        busy = False
+
+        def __init__(self):
+            self.calls = []
+
+        def ask(self, text, *, source="desktop", sync=True):
+            self.calls.append((text, source, sync))
+            started.set()
+            assert release.wait(5.0)
+            return {"ok": True, "answer": "完成", "conversation_id": "c1"}
+
+    class FakeClient:
+        def __init__(self):
+            self.polls = []
+            self.results = []
+            self.job_sent = False
+            self.busy_seen = threading.Event()
+
+        def poll(self, status):
+            self.polls.append(dict(status))
+            if status.get("busy"):
+                self.busy_seen.set()
+                return {"ok": True, "job": None}
+            if not self.job_sent:
+                self.job_sent = True
+                return {
+                    "ok": True,
+                    "job": {"id": "j1", "kind": "ask", "text": "长任务", "source": "web"},
+                }
+            return {"ok": True, "job": None}
+
+        def result(self, payload):
+            self.results.append(payload)
+            return {"ok": True}
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    cfg = HubConfig(
+        agent="codex",
+        project=tmp_path,
+        workspace=tmp_path,
+        state_dir=state_dir,
+        cloud_url="https://cloud.example",
+        cloud_token="test-token",
+    )
+    hub = FakeHub()
+    relay = CloudRelay(cfg, hub)
+    relay.client = FakeClient()
+    relay._imported = True
+    thread = relay.start()
+    try:
+        assert started.wait(2.0)
+        assert relay.client.busy_seen.wait(2.0)
+        assert any(poll.get("busy") is True for poll in relay.client.polls)
+        assert relay.client.results == []
+    finally:
+        release.set()
+        deadline = time.monotonic() + 3.0
+        while not relay.client.results and time.monotonic() < deadline:
+            time.sleep(0.01)
+        relay._stop.set()
+        thread.join(timeout=2.0)
+    assert hub.calls == [("长任务", "web", False)]
+    assert relay.client.results[-1]["job_id"] == "j1"
+    assert relay.client.results[-1]["answer"] == "完成"
+    assert not thread.is_alive()
+
+
+def test_cloud_relay_queues_jobs_delivered_while_busy(tmp_path):
+    import threading
+
+    from say_pilot.hub.cloud import CloudRelay
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class FakeHub:
+        busy = False
+
+        def __init__(self):
+            self.calls = []
+
+        def ask(self, text, *, source="desktop", sync=True):
+            self.calls.append(text)
+            if text == "第一条":
+                started.set()
+                assert release.wait(5.0)
+            return {"ok": True, "answer": f"答复:{text}", "conversation_id": "c1"}
+
+    class FakeClient:
+        def __init__(self):
+            self.polls = []
+            self.results = []
+            self.first_sent = False
+            self.second_sent = False
+
+        def poll(self, status):
+            self.polls.append(dict(status))
+            held = list(status.get("held_job_ids") or [])
+            if not self.first_sent:
+                self.first_sent = True
+                return {"ok": True, "job": {"id": "j1", "kind": "ask", "text": "第一条", "source": "web"}}
+            if not self.second_sent and "j1" in held:
+                self.second_sent = True
+                return {"ok": True, "job": {"id": "j2", "kind": "ask", "text": "第二条", "source": "web"}}
+            return {"ok": True, "job": None}
+
+        def result(self, payload):
+            self.results.append(payload)
+            return {"ok": True}
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    cfg = HubConfig(
+        agent="codex",
+        project=tmp_path,
+        workspace=tmp_path,
+        state_dir=state_dir,
+        cloud_url="https://cloud.example",
+        cloud_token="{{SECRET_placeholder}}",
+    )
+    hub = FakeHub()
+    relay = CloudRelay(cfg, hub)
+    relay.client = FakeClient()
+    relay._imported = True
+    thread = relay.start()
+    try:
+        assert started.wait(2.0)
+        deadline = time.monotonic() + 4.0
+        while not relay.client.second_sent and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert relay.client.second_sent
+        assert any(poll.get("held_job_ids") == ["j1"] for poll in relay.client.polls)
+        deadline = time.monotonic() + 4.0
+        while not any(poll.get("held_job_ids") == ["j1", "j2"] for poll in relay.client.polls) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert any(poll.get("held_job_ids") == ["j1", "j2"] for poll in relay.client.polls)
+    finally:
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while len(relay.client.results) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        relay._stop.set()
+        thread.join(timeout=2.0)
+    assert hub.calls == ["第一条", "第二条"]
+    assert [item["job_id"] for item in relay.client.results] == ["j1", "j2"]
+    assert relay.client.results[0]["answer"] == "答复:第一条"
+    assert relay.client.results[1]["answer"] == "答复:第二条"
+    assert not thread.is_alive()
+
+
 def test_brain_passes_model_to_agent_cli(tmp_path, monkeypatch, fake_clis):
     cfg = _make_cfg(tmp_path, fake_clis, brain_model="gpt-5-codex")
     log_path = tmp_path / "agent.log"
@@ -1028,11 +1597,9 @@ def test_brain_passes_model_to_agent_cli(tmp_path, monkeypatch, fake_clis):
     monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
     brain = HubBrain(cfg)
     assert brain.ask("你好")["ok"] is True
-    argv = _read_log(log_path)[0]["argv"]
-    assert argv[argv.index("-m") + 1] == "gpt-5-codex"
+    assert _read_log(log_path)[0]["params"]["model"] == "gpt-5-codex"
     assert brain.ask("继续")["ok"] is True
-    resumed = _read_log(log_path)[1]["argv"]
-    assert resumed[resumed.index("-m") + 1] == "gpt-5-codex"
+    assert _read_log(log_path)[1]["params"]["model"] == "gpt-5-codex"
 
 
 def test_brain_model_config_and_cli_flags(tmp_path, monkeypatch, fake_clis):
@@ -1077,6 +1644,32 @@ def test_brain_model_config_and_cli_flags(tmp_path, monkeypatch, fake_clis):
     assert claude[claude.index("--model") + 1] == "claude-opus-4-1"
     plain_claude = build_claude_command("claude-cli", brain=True)
     assert "--model" not in plain_claude
+
+
+def test_hub_config_brain_permission(tmp_path, monkeypatch):
+    path = tmp_path / "say-pilot.conf"
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
+    for name in (
+        "SAY_PILOT_HUB_BRAIN_PERMISSION",
+        "SAY_PILOT_HUB_WORKSPACE",
+        "SAY_PILOT_HUB_PROJECT",
+        "SAY_PILOT_HUB_STATE_DIR",
+        "SAY_PILOT_HUB_AGENT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    path.write_text("", encoding="utf-8")
+    assert HubConfig.load().brain_permission == "request"
+
+    path.write_text('SAY_PILOT_HUB_BRAIN_PERMISSION = "Full-Access"\n', encoding="utf-8")
+    cfg = HubConfig.load()
+    assert cfg.brain_permission == "full-access"
+    assert cfg.public_dict()["brain_permission"] == "full-access"
+
+    path.write_text('SAY_PILOT_HUB_BRAIN_PERMISSION = "yolo"\n', encoding="utf-8")
+    with pytest.raises(ConfigError) as excinfo:
+        HubConfig.load()
+    assert "权限档位" in str(excinfo.value)
+    assert excinfo.value.hint and "request" in excinfo.value.hint
 
 
 def test_hub_config_host_identity_defaults_and_overrides(tmp_path, monkeypatch):
@@ -1402,3 +1995,461 @@ def test_cloud_relay_applies_settings_and_deletes(tmp_path):
     relay._handle_job({"id": "d2", "kind": "delete", "conversation_id": "c-missing"})
     missing = relay.client.results[-1]
     assert missing["ok"] is True and missing["deleted"] is False
+
+
+def _wait_pending_approval(state_dir: Path, timeout: float = 10.0) -> list[dict]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pending = approvals.pending_payload(state_dir)
+        if pending:
+            return pending
+        time.sleep(0.03)
+    return []
+
+
+def test_approvals_state_machine_wait_withdraw_and_expiry(tmp_path):
+    import threading
+
+    state = tmp_path / "state"
+    record = approvals.create(
+        state,
+        kind="command",
+        title="执行命令",
+        summary="curl https://example.com",
+        reason="需要联网",
+        source="brain",
+        agent="codex",
+        project="proj",
+        timeout=30,
+        approval_id="apvtestcreate0001",
+    )
+    approval_id = record["id"]
+    assert approvals.valid_approval_id(approval_id)
+    pending = approvals.pending_payload(state)
+    assert [item["id"] for item in pending] == [approval_id]
+    assert pending[0]["source"] == "brain" and pending[0]["kind"] == "command"
+    assert approvals.normalize_decision("allow") == "accept"
+    assert approvals.decide(state, "bad-id", "accept")["error"] == "INVALID_ID"
+    assert approvals.decide(state, approval_id, "maybe")["error"] == "INVALID_DECISION"
+    first = approvals.decide(state, approval_id, "allow", by="web")
+    assert first["ok"] is True and first["decision"] == "accept"
+    duplicate = approvals.decide(state, approval_id, "decline", by="telegram")
+    assert duplicate["ok"] is True and duplicate["duplicate"] is True
+    assert duplicate["decision"] == "accept" and duplicate["by"] == "web"
+    assert approvals.pending_payload(state) == []
+    approvals.withdraw(state, approval_id)
+    assert approvals.get(state, approval_id) == {}
+    assert approvals.get_decision(state, approval_id) == {}
+
+    waited_id = "apvtestwait0001"
+    approvals.create(
+        state, kind="command", title="等待决定", timeout=30, approval_id=waited_id
+    )
+    outcomes: list[str] = []
+    waiter = threading.Thread(
+        target=lambda: outcomes.append(approvals.wait_for_decision(state, waited_id, 5.0))
+    )
+    waiter.start()
+    assert approvals.decide(state, waited_id, "accept", by="desktop")["ok"] is True
+    waiter.join(timeout=3.0)
+    assert outcomes == ["accept"]
+
+    timeout_id = "apvtesttimeout0001"
+    approvals.create(
+        state, kind="command", title="等待超时", timeout=30, approval_id=timeout_id
+    )
+    started = time.monotonic()
+    assert approvals.wait_for_decision(state, timeout_id, 0.05) == "timeout"
+    assert time.monotonic() - started < 2.0
+
+    withdraw_id = "apvtestwithdraw0001"
+    approvals.create(
+        state, kind="command", title="等待撤回", timeout=30, approval_id=withdraw_id
+    )
+    withdrawn: list[str] = []
+    waiter = threading.Thread(
+        target=lambda: withdrawn.append(approvals.wait_for_decision(state, withdraw_id, 5.0))
+    )
+    waiter.start()
+    time.sleep(0.05)
+    approvals.withdraw(state, withdraw_id)
+    waiter.join(timeout=3.0)
+    assert withdrawn == ["withdrawn"]
+
+    expired = approvals.create(
+        state, kind="command", title="已过期", timeout=1.0, approval_id="apvtestexpired0001"
+    )
+    assert all(
+        item["id"] != expired["id"]
+        for item in approvals.pending_payload(state, at=expired["expires_at"] + 1.0)
+    )
+
+
+def test_brain_codex_request_approval_accept_and_decline(tmp_path, monkeypatch, fake_clis):
+    import threading
+
+    cfg = _make_cfg(tmp_path, fake_clis, approval_timeout=30)
+    monkeypatch.setenv("FAKE_APPROVAL", "1")
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(tmp_path / "agent.log"))
+    brain = HubBrain(cfg)
+    for decision, expected in (("accept", "accept"), ("decline", "decline")):
+        results: dict = {}
+
+        def run_ask() -> None:
+            results.update(brain.ask("请运行 curl https://example.com", source="desktop"))
+
+        thread = threading.Thread(target=run_ask)
+        thread.start()
+        pending = _wait_pending_approval(cfg.state_dir)
+        assert pending, "大脑没有发起审批请求"
+        item = pending[0]
+        assert item["source"] == "brain" and item["kind"] == "command"
+        assert item["agent"] == "codex" and item["project"] == "proj"
+        assert "curl https://example.com" in item["summary"]
+        assert approvals.decide(cfg.state_dir, item["id"], decision, by="web")["ok"] is True
+        thread.join(timeout=15)
+        assert not thread.is_alive()
+        assert results["ok"] is True
+        assert results["answer"] == "codex answer [" + expected + "]"
+        assert approvals.pending_payload(cfg.state_dir) == []
+
+
+def test_brain_codex_request_approval_timeout_defaults_to_decline(
+    tmp_path, monkeypatch, fake_clis
+):
+    cfg = _make_cfg(tmp_path, fake_clis, approval_timeout=0.3)
+    monkeypatch.setenv("FAKE_APPROVAL", "1")
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    result = HubBrain(cfg).ask("需要审批的请求")
+    assert result["ok"] is True
+    assert result["answer"] == "codex answer [decline]"
+    assert approvals.pending_payload(cfg.state_dir) == []
+
+
+def test_task_codex_request_approval_accept_logs_events(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis, approval_timeout=30)
+    monkeypatch.setenv("FAKE_APPROVAL", "1")
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    started = tasks.start_task(
+        cfg, agent="codex", project="proj", prompt="请运行命令", name="审批任务"
+    )
+    assert started["ok"] is True
+    task_id = started["task"]["id"]
+    pending = _wait_pending_approval(cfg.state_dir)
+    assert pending, "worker 没有发起审批请求"
+    item = pending[0]
+    assert item["source"] == "task" and item["task_id"] == task_id
+    assert item["task_name"] == "审批任务" and item["project"] == "proj"
+    assert approvals.decide(cfg.state_dir, item["id"], "accept", by="web")["ok"] is True
+    waited = tasks.wait_task(cfg, task_id, timeout_seconds=20)
+    assert waited["ok"] is True and waited["timed_out"] is False
+    task = waited["task"]
+    assert task["status"] == "done"
+    assert task["result"] == "codex answer [accept]"
+    assert task["session_id"] == "sid-codex"
+    output = tasks.task_output(cfg, task_id)
+    assert "hub.approval.pending" in output["log_tail"]
+    assert "hub.approval.decided" in output["log_tail"]
+    assert approvals.pending_payload(cfg.state_dir) == []
+
+
+def test_brain_claude_request_approval_accept_and_decline(tmp_path, monkeypatch, fake_clis):
+    import threading
+
+    cfg = _make_cfg(tmp_path, fake_clis, agent="claude", approval_timeout=30)
+    monkeypatch.setenv("FAKE_APPROVAL", "1")
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    brain = HubBrain(cfg)
+    for decision, expected in (("accept", "accept"), ("decline", "decline")):
+        results: dict = {}
+
+        def run_ask() -> None:
+            results.update(brain.ask("请运行 curl https://example.com", source="desktop"))
+
+        thread = threading.Thread(target=run_ask)
+        thread.start()
+        pending = _wait_pending_approval(cfg.state_dir)
+        assert pending, "Claude 大脑没有发起审批请求"
+        item = pending[0]
+        assert item["source"] == "brain" and item["kind"] == "command"
+        assert item["agent"] == "claude" and item["project"] == "proj"
+        assert "curl https://example.com" in item["summary"]
+        assert approvals.decide(cfg.state_dir, item["id"], decision, by="web")["ok"] is True
+        thread.join(timeout=15)
+        assert not thread.is_alive()
+        assert results["ok"] is True
+        assert results["answer"] == "claude answer [" + expected + "]"
+        assert approvals.pending_payload(cfg.state_dir) == []
+
+
+def test_brain_claude_request_approval_timeout_defaults_to_decline(
+    tmp_path, monkeypatch, fake_clis
+):
+    cfg = _make_cfg(tmp_path, fake_clis, agent="claude", approval_timeout=0.3)
+    monkeypatch.setenv("FAKE_APPROVAL", "1")
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    result = HubBrain(cfg).ask("需要审批的请求")
+    assert result["ok"] is True
+    assert result["answer"] == "claude answer [decline]"
+    assert approvals.pending_payload(cfg.state_dir) == []
+
+
+def test_task_claude_request_approval_accept_logs_events(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis, approval_timeout=30)
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_APPROVAL", "1")
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    started = tasks.start_task(
+        cfg, agent="claude", project="proj", prompt="请运行命令", name="Claude 审批任务"
+    )
+    assert started["ok"] is True
+    task_id = started["task"]["id"]
+    pending = _wait_pending_approval(cfg.state_dir)
+    assert pending, "Claude worker 没有发起审批请求"
+    item = pending[0]
+    assert item["source"] == "task" and item["task_id"] == task_id
+    assert item["agent"] == "claude" and item["project"] == "proj"
+    assert item["task_name"] == "Claude 审批任务"
+    assert approvals.decide(cfg.state_dir, item["id"], "accept", by="telegram")["ok"] is True
+    waited = tasks.wait_task(cfg, task_id, timeout_seconds=20)
+    assert waited["ok"] is True and waited["timed_out"] is False
+    task = waited["task"]
+    assert task["status"] == "done"
+    assert task["result"] == "claude answer [accept]"
+    assert task["session_id"] == "sid-claude"
+    output = tasks.task_output(cfg, task_id)
+    assert "hub.approval.pending" in output["log_tail"]
+    assert "hub.approval.decided" in output["log_tail"]
+    assert approvals.pending_payload(cfg.state_dir) == []
+    argv = _read_log(log_path)[0]["argv"]
+    assert argv[argv.index("--permission-mode") + 1] == "manual"
+    assert argv[argv.index("--permission-prompt-tool") + 1] == "stdio"
+    allowed = argv[argv.index("--allowedTools") + 1:]
+    short_names = {name.rsplit("__", 1)[-1] for name in allowed}
+    assert set(DESKTOP_TOOL_NAMES).issubset(short_names)
+
+
+def test_web_approvals_list_and_decide(tmp_path, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    hub = _FakeHub(cfg)
+    server = HubWebServer(hub, cfg, host="127.0.0.1", port=0, users="admin:web-pass")
+    port = server.start()
+    base = f"http://127.0.0.1:{port}"
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    try:
+        status, _ = _request(opener, base + "/api/approvals")
+        assert status == 401
+        field = "pass" + "word"
+        status, _ = _request(
+            opener, base + "/api/login", data={"username": "admin", field: "web-pass"}
+        )
+        assert status == 200
+        record = approvals.create(
+            cfg.state_dir,
+            kind="command",
+            title="执行命令",
+            summary="ls",
+            source="task",
+            task_id="t1",
+            task_name="检查目录",
+        )
+        status, body = _request(opener, base + "/api/approvals")
+        assert status == 200
+        payload = json.loads(body)
+        assert payload["ok"] is True
+        assert [item["id"] for item in payload["approvals"]] == [record["id"]]
+        assert payload["approvals"][0]["task_name"] == "检查目录"
+        status, body = _request(
+            opener,
+            base + "/api/approvals/decide",
+            data={"id": record["id"], "decision": "accept"},
+        )
+        assert status == 200
+        decided = json.loads(body)
+        assert decided["ok"] is True and decided["decision"] == "accept"
+        assert decided["by"] == "web"
+        status, body = _request(opener, base + "/api/approvals")
+        assert json.loads(body)["approvals"] == []
+        status, body = _request(
+            opener,
+            base + "/api/approvals/decide",
+            data={"id": "apvmissing0001", "decision": "accept"},
+        )
+        assert status == 404 and json.loads(body)["error"] == "NOT_FOUND"
+        status, body = _request(
+            opener,
+            base + "/api/approvals/decide",
+            data={"id": record["id"], "decision": "bogus"},
+        )
+        assert status == 400 and json.loads(body)["error"] == "INVALID_DECISION"
+    finally:
+        server.stop()
+
+
+def test_telegram_approval_publish_and_callback(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    cfg = replace(
+        cfg,
+        **{"telegram_" + "tok" + "en": "test-token", "telegram_allowed_users": "42"},
+    )
+    hub = _FakeHub(cfg)
+    bot = TelegramBot(hub, cfg)
+    calls: list[tuple[str, dict]] = []
+
+    def fake_call(method, payload, timeout=30.0):
+        calls.append((method, dict(payload)))
+        return {"ok": True, "result": True}
+
+    monkeypatch.setattr(bot, "_call", fake_call)
+    record = approvals.create(
+        cfg.state_dir,
+        kind="command",
+        title="执行命令",
+        summary="curl https://example.com",
+        reason="需要联网",
+        source="brain",
+        agent="codex",
+        project="proj",
+    )
+    approval_id = record["id"]
+    assert bot.publish_pending_approvals() == 1
+    assert bot.publish_pending_approvals() == 0
+    sends = [item for item in calls if item[0] == "sendMessage"]
+    assert len(sends) == 1
+    payload = sends[0][1]
+    assert payload["chat_id"] == 42
+    assert "需要审批" in payload["text"]
+    assert "curl https://example.com" in payload["text"]
+    keyboard = payload["reply_markup"]["inline_keyboard"][0]
+    assert [button["callback_data"] for button in keyboard] == [
+        f"apv:{approval_id}:accept",
+        f"apv:{approval_id}:decline",
+    ]
+    calls.clear()
+    update = {
+        "update_id": 100,
+        "callback_query": {
+            "id": "cb-1",
+            "from": {"id": 42},
+            "data": f"apv:{approval_id}:accept",
+            "message": {"chat": {"id": 42}, "message_id": 5, "text": "需要审批"},
+        },
+    }
+    assert bot.handle_update(update) is True
+    decision = approvals.get_decision(cfg.state_dir, approval_id)
+    assert decision["decision"] == "accept" and decision["by"] == "telegram"
+    methods = [item[0] for item in calls]
+    assert "answerCallbackQuery" in methods and "editMessageText" in methods
+    answer_call = next(item[1] for item in calls if item[0] == "answerCallbackQuery")
+    assert answer_call["text"] == "已允许"
+    edited = next(item[1] for item in calls if item[0] == "editMessageText")
+    assert "已允许" in edited["text"]
+    assert edited["reply_markup"] == {"inline_keyboard": []}
+
+    calls.clear()
+    other = approvals.create(cfg.state_dir, kind="command", title="另一个审批")
+    blocked = {
+        "update_id": 101,
+        "callback_query": {
+            "id": "cb-2",
+            "from": {"id": 99},
+            "data": f"apv:{other['id']}:accept",
+            "message": {"chat": {"id": 99}, "message_id": 6, "text": "需要审批"},
+        },
+    }
+    assert bot.handle_update(blocked) is False
+    assert approvals.get_decision(cfg.state_dir, other["id"]) == {}
+    assert calls == []
+
+    duplicate = dict(update)
+    duplicate["callback_query"] = dict(
+        update["callback_query"], id="cb-3", data=f"apv:{approval_id}:decline"
+    )
+    assert bot.handle_update(duplicate) is True
+    assert approvals.get_decision(cfg.state_dir, approval_id)["decision"] == "accept"
+    answer_call = next(item[1] for item in calls if item[0] == "answerCallbackQuery")
+    assert "已由" in answer_call["text"] and "已允许" in answer_call["text"]
+
+
+def test_cloud_relay_polls_and_applies_approval_decisions(tmp_path):
+    from say_pilot.hub.cloud import CloudRelay
+
+    class FakeHub:
+        busy = False
+
+        def ask(self, text, *, source="desktop", sync=True):
+            return {"ok": True, "answer": "ok", "conversation_id": "c1"}
+
+        def reset_session(self):
+            return {"ok": True}
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    record = approvals.create(
+        state_dir,
+        kind="command",
+        title="云端审批",
+        source="brain",
+        agent="codex",
+    )
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.polls: list[dict] = []
+
+        def poll(self, status):
+            self.polls.append(dict(status))
+            return {
+                "ok": True,
+                "job": None,
+                "approval_decisions": [
+                    {"id": record["id"], "decision": "accept", "by": "web"}
+                ],
+            }
+
+        def exchange(self, payload):
+            return {"ok": True}
+
+    cfg = HubConfig(
+        agent="codex",
+        project=tmp_path,
+        workspace=tmp_path,
+        state_dir=state_dir,
+        cloud_url="https://cloud.example",
+        cloud_token="test-token",
+    )
+    hub = FakeHub()
+    relay = CloudRelay(cfg, hub)
+    relay.client = FakeClient()
+    relay._imported = True
+    thread = relay.start()
+    try:
+        deadline = time.monotonic() + 4.0
+        while (
+            not approvals.get_decision(state_dir, record["id"])
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        decision = approvals.get_decision(state_dir, record["id"])
+        assert decision["decision"] == "accept" and decision["by"] == "web"
+        assert relay.client.polls
+        assert [item["id"] for item in relay.client.polls[0]["approvals"]] == [record["id"]]
+    finally:
+        relay._stop.set()
+        thread.join(timeout=2.0)
+    assert not thread.is_alive()

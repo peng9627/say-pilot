@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .config import PERMISSION_MODES
+
 MCP_SERVER_NAME = "say_pilot_hub"
 HUB_TOOL_NAMES = (
     "hub_list_agents",
@@ -30,6 +32,7 @@ DESKTOP_MCP_SERVER_NAME = "say_pilot"
 DESKTOP_TOOL_NAMES = (
     "permissions",
     "list_windows",
+    "open_target",
     "begin_task",
     "task_status",
     "finish_task",
@@ -77,8 +80,10 @@ _HUB_ENV_KEYS = (
     "SAY_PILOT_HUB_CLAUDE_BIN",
     "SAY_PILOT_HUB_CODEX_SANDBOX",
     "SAY_PILOT_HUB_CLAUDE_PERMISSION_MODE",
+    "SAY_PILOT_HUB_BRAIN_PERMISSION",
     "SAY_PILOT_HUB_MAX_CONCURRENT",
     "SAY_PILOT_HUB_BRAIN_TIMEOUT",
+    "SAY_PILOT_HUB_APPROVAL_TIMEOUT",
 )
 _CHILD_ENV_STRIP = (
     "CODEX_THREAD_ID",
@@ -133,6 +138,7 @@ def _version_key(name: str) -> tuple[int, ...]:
 
 
 def find_claude_cli(override: str = "") -> str | None:
+    """优先复用 Claude 桌面应用内置 CLI，找不到时再回退到 PATH。"""
     selected = _override_cli(override)
     if selected:
         return selected
@@ -309,6 +315,38 @@ def cli_argv(cli: str, args: list[str]) -> list[str]:
     return [cli, *args]
 
 
+CODEX_PERMISSION_SANDBOX = {
+    "request": "workspace-write",
+    "auto-review": "workspace-write",
+    "full-access": "danger-full-access",
+}
+
+
+def _codex_permission_args(mode: str, *, resume: bool) -> list[str]:
+    if resume:
+        args = ["-c", f'sandbox_mode="{CODEX_PERMISSION_SANDBOX[mode]}"']
+        if mode == "full-access":
+            return args + ["-c", 'approval_policy="never"']
+        reviewer = "user" if mode == "request" else "auto-review"
+        return args + ["-c", 'approval_policy="on-request"', "--approvals-reviewer", reviewer]
+    if mode == "full-access":
+        return ["-c", 'approval_policy="never"']
+    if mode == "auto-review":
+        return ["--approve-for-me"]
+    return ["-c", 'approval_policy="on-request"', "--approvals-reviewer", "user"]
+
+
+def _codex_mcp_approval_args(include_hub: bool) -> list[str]:
+    # codex exec 没有交互审批界面，MCP 工具调用默认会被直接拒绝；这里放行 say-pilot 自己的 MCP 服务。
+    servers = [DESKTOP_MCP_SERVER_NAME]
+    if include_hub:
+        servers.insert(0, MCP_SERVER_NAME)
+    args: list[str] = []
+    for name in servers:
+        args += ["-c", f'mcp_servers.{name}.default_tools_approval_mode="approve"']
+    return args
+
+
 def build_codex_command(
     cli: str,
     *,
@@ -316,19 +354,25 @@ def build_codex_command(
     session_id: str = "",
     sandbox: str = "workspace-write",
     brain: bool = False,
+    permission: str = "",
     model: str = "",
     mcp_env: dict[str, str] | None = None,
     last_message_file: str | Path | None = None,
 ) -> list[str]:
+    mode = (permission or "").strip().lower()
+    if mode and mode not in PERMISSION_MODES:
+        raise ValueError(f"不支持的权限档位：{mode}")
+    if mode:
+        sandbox = CODEX_PERMISSION_SANDBOX[mode]
     args: list[str] = ["exec"]
     if session_id:
         args += ["resume", session_id, "--json", "--skip-git-repo-check"]
         if model:
             args += ["-m", model]
-        if brain:
+        if mode:
+            args += _codex_permission_args(mode, resume=True)
+        elif brain:
             args += ["-c", 'approval_policy="never"']
-            if mcp_env is not None:
-                args += codex_mcp_args(mcp_env)
         else:
             args += ["--approvals-reviewer", "auto-review"]
     else:
@@ -337,17 +381,21 @@ def build_codex_command(
             "--skip-git-repo-check",
             "-C",
             str(project),
-            "-s",
-            sandbox,
         ]
+        if mode != "auto-review":
+            args += ["-s", sandbox]
         if model:
             args += ["-m", model]
-        if brain:
+        if mode:
+            args += _codex_permission_args(mode, resume=False)
+        elif brain:
             args += ["-c", 'approval_policy="never"']
-            if mcp_env is not None:
-                args += codex_mcp_args(mcp_env)
         else:
             args += ["--approve-for-me"]
+    if mode in ("request", "auto-review"):
+        args += _codex_mcp_approval_args(include_hub=brain and mcp_env is not None)
+    if brain and mcp_env is not None:
+        args += codex_mcp_args(mcp_env)
     args += desktop_codex_mcp_args()
     if last_message_file is not None:
         args += ["-o", str(last_message_file)]
@@ -360,9 +408,15 @@ def build_claude_command(
     session_id: str = "",
     brain: bool = False,
     permission_mode: str = "auto",
+    permission: str = "",
     model: str = "",
     mcp_env: dict[str, str] | None = None,
 ) -> list[str]:
+    mode = (permission or "").strip().lower()
+    if mode and mode not in PERMISSION_MODES:
+        raise ValueError(f"不支持的权限档位：{mode}")
+    if mode == "auto-review":
+        raise ValueError("Claude 不支持「帮我批准」：Claude CLI 没有自动评审子代理")
     args = ["-p", "--input-format", "text", "--output-format", "stream-json", "--verbose"]
     if session_id:
         args += ["--resume", session_id]
@@ -373,14 +427,19 @@ def build_claude_command(
             args += ["--mcp-config", claude_mcp_json(mcp_env)]
         else:
             args += ["--mcp-config", claude_desktop_mcp_json()]
-        args += ["--permission-mode", "dontAsk", "--permission-prompts", "none"]
-        args += ["--allowedTools", *CLAUDE_HUB_TOOLS, *CLAUDE_DESKTOP_TOOLS]
-    elif permission_mode == "auto":
-        args += ["--mcp-config", claude_desktop_mcp_json()]
-        args += ["--dangerously-skip-permissions"]
+        if mode == "full-access":
+            args += ["--dangerously-skip-permissions"]
+        else:
+            args += ["--permission-mode", "dontAsk", "--permission-prompts", "none"]
+            args += ["--allowedTools", *CLAUDE_HUB_TOOLS, *CLAUDE_DESKTOP_TOOLS]
     else:
         args += ["--mcp-config", claude_desktop_mcp_json()]
-        args += ["--permission-mode", permission_mode, "--permission-prompts", "none"]
+        if mode == "full-access" or (not mode and permission_mode == "auto"):
+            args += ["--dangerously-skip-permissions"]
+        elif mode == "request":
+            args += ["--permission-mode", "manual", "--permission-prompts", "none"]
+        else:
+            args += ["--permission-mode", permission_mode, "--permission-prompts", "none"]
     return cli_argv(cli, args)
 
 
@@ -629,6 +688,7 @@ __all__ = [
     "AgentRunResult",
     "CLAUDE_HUB_TOOLS",
     "CLAUDE_DESKTOP_TOOLS",
+    "CODEX_PERMISSION_SANDBOX",
     "DESKTOP_MCP_SERVER_NAME",
     "DESKTOP_TOOL_NAMES",
     "HUB_TOOL_NAMES",

@@ -364,6 +364,7 @@ def command_start(args: argparse.Namespace) -> dict[str, Any]:
         project=args.project or str(cfg.project),
         prompt=prompt,
         name=args.name or "",
+        permission=args.permission or "",
     )
 
 
@@ -435,6 +436,10 @@ def _build_parser() -> argparse.ArgumentParser:
     start.add_argument("--agent", choices=("codex", "claude"), help="执行任务的 agent（默认用大脑 agent）")
     start.add_argument("--project", help="目标项目名或目录（默认用配置里的项目）")
     start.add_argument("--name", help="任务名称")
+    start.add_argument(
+        "--permission",
+        help="任务权限档位：request（请求批准，默认）/ auto-review（帮我批准，仅 codex）/ full-access（完全访问）",
+    )
     start.add_argument("prompt", nargs="+", help="任务内容")
 
     list_cmd = sub.add_parser("tasks", help="列出任务")

@@ -14,13 +14,15 @@ from pathlib import Path
 from typing import Any
 
 from ..plugin_config import ConfigError
+from .appserver import run_codex_appserver
 from .backends import (
     build_claude_command,
     build_codex_command,
     child_env,
     parse_agent_output,
 )
-from .config import HubConfig
+from .claude_appserver import run_claude_appserver
+from .config import DEFAULT_APPROVAL_TIMEOUT, HubConfig
 from .state import (
     now,
     read_json,
@@ -90,6 +92,8 @@ def run_task(task_id: str) -> int:
     session_id = str(task.get("session_id") or "")
     options = task.get("options") if isinstance(task.get("options"), dict) else {}
     cli = str(options.get("cli") or "")
+    permission = str(options.get("permission") or "")
+    use_appserver = agent in ("codex", "claude") and permission == "request"
     timestamp = now()
     task.update({
         "status": "running",
@@ -103,12 +107,15 @@ def run_task(task_id: str) -> int:
     log_path = task_log_path(state_dir, task_id)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     last_file = task_last_path(state_dir, task_id)
-    if agent == "claude":
+    if use_appserver:
+        command = []
+    elif agent == "claude":
         command = build_claude_command(
             cli,
             session_id=session_id,
             brain=False,
             permission_mode=str(options.get("permission_mode") or "auto"),
+            permission=permission,
         )
     else:
         command = build_codex_command(
@@ -117,6 +124,7 @@ def run_task(task_id: str) -> int:
             session_id=session_id,
             sandbox=str(options.get("sandbox") or "workspace-write"),
             brain=False,
+            permission=permission,
             last_message_file=last_file,
         )
 
@@ -133,90 +141,133 @@ def run_task(task_id: str) -> int:
             "agent": agent,
             "project": project,
             "resume": bool(session_id),
+            "permission": permission,
         })
-        kwargs: dict[str, Any] = {
-            "cwd": project,
-            "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "env": child_env(agent, include_src=True),
-            "bufsize": 1,
-        }
-        # 与 runner 留在同一进程组：取消任务时 killpg 能同时终止 runner 与 CLI 子进程。
-        if os.name != "posix":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            proc = subprocess.Popen(command, **kwargs)
-        except OSError as exc:
-            spawn_error = f"无法启动 {agent} CLI：{exc}"
-            proc = None
-        if proc is not None:
+        if use_appserver:
+            def _on_event(event: dict[str, Any]) -> None:
+                _log_line(log_stream, {**event, "at": now(), "task_id": task_id})
+
+            def _on_session(thread_id: str) -> None:
+                nonlocal session_id
+                if thread_id and thread_id != session_id:
+                    session_id = thread_id
+                    task["session_id"] = session_id
+                    task["updated_at"] = now()
+                    write_json(path, task)
+
+            runner = run_claude_appserver if agent == "claude" else run_codex_appserver
+            run = runner(
+                cli,
+                prompt=prompt,
+                cwd=project,
+                session_id=session_id,
+                model=str(options.get("model") or ""),
+                timeout=float(options.get("timeout") or 86400.0),
+                approval_timeout=float(
+                    options.get("approval_timeout") or DEFAULT_APPROVAL_TIMEOUT
+                ),
+                state_dir=state_dir,
+                context={
+                    "source": "task",
+                    "agent": agent,
+                    "project": Path(project).name,
+                    "task_id": task_id,
+                    "task_name": str(task.get("name") or ""),
+                },
+                env=child_env(agent, include_src=True),
+                own_session=False,
+                on_event=_on_event,
+                on_session=_on_session,
+            )
+            answer = (run.answer or "").strip()
+            return_code = run.exit_code
+            session_id = run.session_id or session_id
+            ok = run.ok
+            error = "" if ok else (run.error or f"{agent} 交互执行失败")
+        else:
+            kwargs: dict[str, Any] = {
+                "cwd": project,
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "env": child_env(agent, include_src=True),
+                "bufsize": 1,
+            }
+            # 与 runner 留在同一进程组：取消任务时 killpg 能同时终止 runner 与 CLI 子进程。
+            if os.name != "posix":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             try:
-                assert proc.stdin is not None and proc.stdout is not None
+                proc = subprocess.Popen(command, **kwargs)
+            except OSError as exc:
+                spawn_error = f"无法启动 {agent} CLI：{exc}"
+                proc = None
+            if proc is not None:
                 try:
-                    proc.stdin.write(prompt)
-                    proc.stdin.close()
-                except (BrokenPipeError, OSError):
-                    pass
-                for line in proc.stdout:
-                    log_stream.write(line if line.endswith("\n") else line + "\n")
-                    log_stream.flush()
-                    if captured < _MAX_CAPTURE_CHARS:
-                        capture.append(line)
-                        captured += len(line)
-                    discovered = _event_session_id(agent, line)
-                    if discovered and discovered != session_id:
-                        session_id = discovered
-                        task["session_id"] = session_id
-                        task["updated_at"] = now()
-                        write_json(path, task)
-                return_code = proc.wait()
-            except Exception as exc:  # noqa: BLE001 - 子进程异常统一转任务失败
-                spawn_error = f"执行 {agent} CLI 失败：{exc}"
+                    assert proc.stdin is not None and proc.stdout is not None
+                    try:
+                        proc.stdin.write(prompt)
+                        proc.stdin.close()
+                    except (BrokenPipeError, OSError):
+                        pass
+                    for line in proc.stdout:
+                        log_stream.write(line if line.endswith("\n") else line + "\n")
+                        log_stream.flush()
+                        if captured < _MAX_CAPTURE_CHARS:
+                            capture.append(line)
+                            captured += len(line)
+                        discovered = _event_session_id(agent, line)
+                        if discovered and discovered != session_id:
+                            session_id = discovered
+                            task["session_id"] = session_id
+                            task["updated_at"] = now()
+                            write_json(path, task)
+                    return_code = proc.wait()
+                except Exception as exc:  # noqa: BLE001 - 子进程异常统一转任务失败
+                    spawn_error = f"执行 {agent} CLI 失败：{exc}"
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        return_code = proc.wait(timeout=5)
+                    except Exception:  # noqa: BLE001
+                        return_code = None
+
+            output_text = "".join(capture)
+            parsed = parse_agent_output(agent, output_text)
+            if agent == "codex":
                 try:
-                    proc.kill()
+                    if last_file.is_file():
+                        content = last_file.read_text(encoding="utf-8", errors="replace").strip()
+                        if content:
+                            parsed.answer = content
+                        last_file.unlink(missing_ok=True)
                 except OSError:
                     pass
-                try:
-                    return_code = proc.wait(timeout=5)
-                except Exception:  # noqa: BLE001
-                    return_code = None
-
-    output_text = "".join(capture)
-    parsed = parse_agent_output(agent, output_text)
-    if agent == "codex":
-        try:
-            if last_file.is_file():
-                content = last_file.read_text(encoding="utf-8", errors="replace").strip()
-                if content:
-                    parsed.answer = content
-                last_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-    if parsed.session_id:
-        session_id = parsed.session_id
-    answer = (parsed.answer or "").strip()
-    ok = (
-        not spawn_error
-        and return_code == 0
-        and not parsed.is_error
-        and bool(answer)
-    )
-    error = ""
-    if not ok:
-        if spawn_error:
-            error = spawn_error
-        elif parsed.error:
-            error = parsed.error
-        elif parsed.soft_error:
-            error = parsed.soft_error
-        elif return_code not in (0, None):
-            error = f"{agent} CLI 退出码 {return_code}"
-        else:
-            error = f"{agent} CLI 没有返回内容"
+            if parsed.session_id:
+                session_id = parsed.session_id
+            answer = (parsed.answer or "").strip()
+            ok = (
+                not spawn_error
+                and return_code == 0
+                and not parsed.is_error
+                and bool(answer)
+            )
+            error = ""
+            if not ok:
+                if spawn_error:
+                    error = spawn_error
+                elif parsed.error:
+                    error = parsed.error
+                elif parsed.soft_error:
+                    error = parsed.soft_error
+                elif return_code not in (0, None):
+                    error = f"{agent} CLI 退出码 {return_code}"
+                else:
+                    error = f"{agent} CLI 没有返回内容"
     timestamp = now()
     task.update({
         "status": "done" if ok else "failed",

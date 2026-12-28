@@ -59,6 +59,14 @@ def test_register_points_is_writable_but_not_destructive():
     assert a.destructive_hint is False
 
 
+def test_open_target_is_world_changing_but_not_destructive():
+    a = _tools()["open_target"].annotations
+    assert a.read_only_hint is False
+    assert a.destructive_hint is False
+    assert a.idempotent_hint is False
+    assert a.open_world_hint is True
+
+
 def test_voice_speak_is_non_destructive():
     a = _tools()["voice_speak"].annotations
     assert a.read_only_hint is False

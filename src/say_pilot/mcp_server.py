@@ -1,6 +1,6 @@
 """MCP 工具面。
 
-工具集刻意保持精简：list_windows / get_ui_tree / act / screenshot / permissions / register_points。
+工具集刻意保持精简：list_windows / get_ui_tree / act / screenshot / permissions / register_points / open_target。
 复杂能力通过参数暴露，而不是堆工具数量。
 
 视觉兜底的定位：宿主 agent 的模型本身就是多模态的，所以本服务不内建 OCR——
@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import math
 import re
+import subprocess
 import argparse
 import inspect
 import json
@@ -563,6 +564,40 @@ class SayPilot:
 
     def list_windows(self, include_offscreen: bool = False) -> list[dict[str, Any]]:
         return [w.to_dict() for w in win_mod.list_windows(include_offscreen)]
+
+    def open_target(self, target: str, app: str | None = None) -> dict[str, Any]:
+        value = str(target or "").strip()
+        if not value:
+            raise SayPilotError(
+                ErrorCode.INTERNAL, "target 不能为空", hint="传应用名、应用路径或 URL",
+            )
+        chosen = str(app or "").strip()
+        if plat.MACOS:
+            if chosen:
+                command = ["/usr/bin/open", "-a", chosen, value]
+            elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value) or Path(value).expanduser().exists():
+                command = ["/usr/bin/open", value]
+            else:
+                command = ["/usr/bin/open", "-a", value]
+        elif plat.WINDOWS:
+            command = ["cmd", "/c", "start", ""]
+            if chosen:
+                command.append(chosen)
+            command.append(value)
+        else:
+            raise SayPilotError(ErrorCode.PLATFORM_UNSUPPORTED, "当前平台不支持打开应用或 URL")
+        try:
+            proc = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SayPilotError(ErrorCode.INTERNAL, f"打开失败：{exc}")
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise SayPilotError(
+                ErrorCode.INTERNAL,
+                f"打开失败：{detail or '系统命令返回错误'}",
+                hint="检查应用名或路径是否正确",
+            )
+        return {"ok": True, "target": value, "app": chosen or None}
 
     def _record_observed_result(
         self,
@@ -3034,6 +3069,7 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
     platform_instructions = VOICE_MENTION_INSTRUCTIONS + (
         "以 Accessibility 树为主路径操作 macOS 界面。"
         "窗口未知时用 list_windows，按需 get_ui_tree 取节点后用 act 操作，编号有效期 30 秒。"
+        "需要打开应用或 URL 时调用 open_target（可用 app 指定 Chrome 等应用），不要依赖 shell 的 open 命令。"
         if plat.MACOS
         else (
             "Windows 上的主路径是 UI Automation 语义通道：list_windows 找窗口 → "
@@ -3148,6 +3184,16 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
     def list_windows(include_offscreen: bool = False) -> list:
         """列出可操作的窗口（窗口 ID、进程、应用名、标题、逻辑坐标边界）。"""
         return cu.list_windows(include_offscreen)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ))
+    def open_target(target: str, app: str | None = None) -> dict:
+        """打开应用、文件或 URL；app 可指定用于打开的应用（如 Google Chrome）。"""
+        return wrap(cu.open_target)(target, app)
 
     @app.tool(annotations=ToolAnnotations(read_only_hint=False, idempotent_hint=False))
     def begin_task(goal: str) -> dict:

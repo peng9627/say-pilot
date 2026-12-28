@@ -37,7 +37,7 @@ AirCue 的 Swift、Rust、WebRTC 产品架构不纳入迁移范围。`say-pilot`
 | 危险动作 | 桌面侧使用确认票据、危险动作账本和不确定结果防重；Android 侧由 `PhoneService` 要求确认票据，绑定设备、截图证据和具体参数，并写入审计与任务回执 | 已覆盖 Samsung 真机上的写动作与无线断连恢复；其他设备矩阵仍按发布范围验收 |
 | 编排 | `instant.py` 支持本地快命令，`agent/loop.py` 自动创建任务并携带 `task_id` / `action_id`；有 step checks 时自动调用 `verify_task`，没有 checks 时只调用 `finish_task`，不伪造 `verified` | 无 |
 | 验证 | 独立离线 runner、严格 schema、11 个安全 / 异常场景和驱动真实 `TaskRuntime` 的 `ScenarioExecutor` 已建立；硬件基线支持读写与聚合，缺失样本保持 `unmeasured` | 未知平台动作需要注入执行后端；Samsung Android 与 macOS 真机的动作 / 观察基线已生成，Windows 等其他平台与模型往返仍待测量 |
-| 本地传输 | `--transport streamable-http` 与 `--transport websocket` 已接入，只允许绑定 `127.0.0.1` / `::1`，由 loopback 安全中间件校验 Host、Origin、DNS、转发头与 WebSocket Origin | 已用真实服务进程与外部客户端完成 Streamable HTTP / WebSocket 初始化、34 个工具枚举与 `begin_task`；其他宿主部署仍需按环境验收 |
+| 本地传输 | `--transport streamable-http` 与 `--transport websocket` 已接入，只允许绑定 `127.0.0.1` / `::1`，由 loopback 安全中间件校验 Host、Origin、DNS、转发头与 WebSocket Origin | 已用真实服务进程与外部客户端完成 Streamable HTTP / WebSocket 初始化、工具枚举与 `begin_task`（新增 `open_target` 后共 35 个工具）；其他宿主部署仍需按环境验收 |
 | 手机控制 | ADB 适配器、`AndroidDeviceManager`、`PhoneService` 和 13 个 `phone_*` MCP 工具已实现，含模型驱动会话的预算、TTL、新鲜截图、幂等步骤与重启恢复；默认包名白名单为空，写动作要求确认票据，动作后证据失效，`uncertain` 不自动重试 | 已完成 MuMu 与 Samsung SM-S9280（Android 16）真机验收，覆盖点击、滑动、输入及系统边界；模型驱动会话在 Samsung 真机完成 `phone_screenshot` → `phone_session_step(phone_launch_app)` → 同 `action_id` 幂等重放 → 新截图 → `phone_session_step(phone_nav home)` → `phone_session_status` → `phone_cancel_session`；其他 Android 机型与系统版本仍需按发布范围验收 |
 
 ## 优先级总览

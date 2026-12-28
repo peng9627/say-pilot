@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ..plugin_config import ConfigError
-from . import conversations
+from . import approvals, conversations
 from .config import HubConfig
 from .web_ui import CHAT_HTML, LOGIN_HTML
 
@@ -274,6 +274,15 @@ class HubWebServer:
                         return
                     self._send_json(200, {"ok": True, "messages": owner.history()})
                     return
+                if path == "/api/approvals":
+                    if not self._current_user():
+                        self._send_json(401, {"ok": False, "error": "UNAUTHORIZED", "message": "请先登录"})
+                        return
+                    self._send_json(200, {
+                        "ok": True,
+                        "approvals": approvals.pending_payload(owner.cfg.state_dir),
+                    })
+                    return
                 if path == "/api/conversations":
                     if not self._current_user():
                         self._send_json(401, {"ok": False, "error": "UNAUTHORIZED", "message": "请先登录"})
@@ -317,6 +326,9 @@ class HubWebServer:
                     payload.setdefault("ok", True)
                     payload["active_id"] = ""
                     self._send_json(200, payload)
+                    return
+                if path == "/api/approvals/decide":
+                    self._handle_approval_decision()
                     return
                 self._send_json(404, {"ok": False, "error": "NOT_FOUND", "message": "未找到该路径"})
 
@@ -368,6 +380,27 @@ class HubWebServer:
                     self._send_json(400, {"ok": False, "error": "TEXT_TOO_LONG", "message": f"消息超过 {MAX_ASK_CHARS} 字符"})
                     return
                 result = owner.hub.ask(text, source="web")
+                self._send_json(200, result)
+
+            def _handle_approval_decision(self) -> None:
+                if not self._current_user():
+                    self._send_json(401, {"ok": False, "error": "UNAUTHORIZED", "message": "请先登录"})
+                    return
+                payload = self._read_json()
+                if payload is None:
+                    self._send_json(413, {"ok": False, "error": "BODY_TOO_LARGE", "message": "请求体过大"})
+                    return
+                result = approvals.decide(
+                    owner.cfg.state_dir,
+                    str(payload.get("id") or ""),
+                    str(payload.get("decision") or ""),
+                    by="web",
+                )
+                if not result.get("ok"):
+                    code = str(result.get("error") or "")
+                    status = 404 if code == "NOT_FOUND" else 400
+                    self._send_json(status, result)
+                    return
                 self._send_json(200, result)
 
         return Handler

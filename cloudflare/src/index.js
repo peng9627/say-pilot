@@ -225,6 +225,19 @@ async function handleWebApi(request, env, url) {
   if (url.pathname === "/api/conversations" && request.method === "GET") {
     return callCenter(env, "/internal/conversations", { host_id: host });
   }
+  if (url.pathname === "/api/approvals" && request.method === "GET") {
+    return callCenter(env, "/internal/approvals", { host_id: host });
+  }
+  if (url.pathname === "/api/approvals/decide" && request.method === "POST") {
+    const payload = await readJson(request);
+    if (!payload) return json({ ok: false, error: "BAD_JSON", message: "请求格式错误" }, 400);
+    return callCenter(env, "/internal/approval-decide", {
+      id: String(payload.id || "").trim(),
+      decision: String(payload.decision || "").trim(),
+      host_id: String(payload.host || host || "").trim(),
+      by: "web",
+    });
+  }
   if (url.pathname === "/api/conversations/delete" && request.method === "POST") {
     const payload = await readJson(request);
     if (!payload) return json({ ok: false, error: "BAD_JSON", message: "请求格式错误" }, 400);
@@ -396,6 +409,54 @@ async function handleTelegramWebhook(request, env) {
   }
   const update = await readJson(request);
   if (!update) return json({ ok: false, error: "BAD_JSON" }, 400);
+  const callback = update.callback_query;
+  if (callback && typeof callback === "object") {
+    const callbackFrom = callback.from;
+    if (!callbackFrom || !parseIds(env.ALLOWED_TELEGRAM_USER_IDS).has(Number(callbackFrom.id))) {
+      return json({ ok: true });
+    }
+    const data = String(callback.data || "").trim();
+    const match = data.match(/^apv:([A-Za-z0-9_-]{1,48}):(accept|decline)$/);
+    const callbackId = String(callback.id || "");
+    if (!match) {
+      if (callbackId) {
+        await telegramApi(env, "answerCallbackQuery", { callback_query_id: callbackId, text: "无效的审批操作" });
+      }
+      return json({ ok: true });
+    }
+    const approvalId = match[1];
+    const decision = match[2];
+    const { data: result } = await callCenterJson(env, "/internal/approval-decide", {
+      id: approvalId,
+      decision,
+      telegram_user_id: Number(callbackFrom.id),
+      by: "telegram",
+    });
+    const ok = !!result.ok;
+    const label = decision === "accept" ? "已允许" : "已拒绝";
+    let toast = ok ? label : String(result.message || "审批不存在或已结束");
+    if (ok && result.duplicate) {
+      toast = "已由 " + (result.by || "其他入口") + " 处理：" + (result.decision === "accept" ? "已允许" : "已拒绝");
+    }
+    if (callbackId) {
+      await telegramApi(env, "answerCallbackQuery", {
+        callback_query_id: callbackId,
+        text: toast.slice(0, 200),
+      });
+    }
+    const callbackMessage = callback.message;
+    if (callbackMessage && callbackMessage.chat && callbackMessage.message_id) {
+      const original = String(callbackMessage.text || "").trim();
+      const suffix = ok ? label : toast;
+      await telegramApi(env, "editMessageText", {
+        chat_id: callbackMessage.chat.id,
+        message_id: callbackMessage.message_id,
+        text: (original + "\n\n" + suffix).trim().slice(0, 3900),
+        reply_markup: { inline_keyboard: [] },
+      });
+    }
+    return json({ ok: true });
+  }
   const message = update.message;
   if (!message || !message.chat || !message.from || message.chat.type !== "private") {
     return json({ ok: true });
@@ -592,7 +653,7 @@ async function handleTelegramAdmin(request, env, url, method) {
     const result = await telegramApi(env, "setWebhook", {
       url: `${url.origin}/telegram/webhook`,
       secret_token: env.TELEGRAM_WEBHOOK_SECRET,
-      allowed_updates: ["message"],
+      allowed_updates: ["message", "callback_query"],
     });
     return json(result, result.ok ? 200 : 502);
   }

@@ -42,6 +42,37 @@ function clampText(value, limit = MAX_MESSAGE_CHARS) {
   return String(value || "").trim().slice(0, limit);
 }
 
+function parseApprovals(source) {
+  const list = Array.isArray(source) ? source : [];
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const id = String(item.id || "");
+    if (!/^apv[A-Za-z0-9_-]{4,44}$/.test(id)) continue;
+    out.push({
+      id,
+      kind: String(item.kind || "unknown").slice(0, 40),
+      title: String(item.title || "需要审批").slice(0, 120),
+      summary: String(item.summary || "").slice(0, 600),
+      reason: String(item.reason || "").slice(0, 600),
+      source: String(item.source || "brain").slice(0, 20),
+      agent: String(item.agent || "codex").slice(0, 20),
+      project: String(item.project || "").slice(0, 200),
+      task_id: String(item.task_id || "").slice(0, 48),
+      task_name: String(item.task_name || "").slice(0, 120),
+      created_at: Number(item.created_at || 0),
+      expires_at: Number(item.expires_at || 0),
+      decision: "",
+      decided_by: "",
+      decided_at: 0,
+      delivered: false,
+      notified: false,
+    });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
 function hostFromStatus(agent) {
   const source = agent && typeof agent === "object" ? agent : {};
   const rawId = String(source.host_id || "").trim().replace(/[^A-Za-z0-9_-]/g, "-").replace(/^-+|-+$/g, "");
@@ -61,6 +92,10 @@ function hostFromStatus(agent) {
     projects,
     busy: !!source.busy,
     conversation_id: String(source.conversation_id || "").slice(0, 48),
+    held_job_ids: Array.isArray(source.held_job_ids)
+      ? source.held_job_ids.slice(0, 100).map((value) => String(value || "")).filter((value) => validId(value))
+      : [],
+    approvals: parseApprovals(source.approvals),
     last_seen: nowSeconds(),
   };
 }
@@ -144,6 +179,8 @@ export class HubCenterDurableObject {
     if (path === "/internal/history") return json(await this.history(body));
     if (path === "/internal/telegram/state") return json(await this.telegramState(body));
     if (path === "/internal/telegram/select-host") return json(await this.selectTelegramHost(body));
+    if (path === "/internal/approvals") return json(await this.approvals(body));
+    if (path === "/internal/approval-decide") return json(await this.approvalDecide(body));
     return json({ ok: false, error: "NOT_FOUND" }, 404);
   }
 
@@ -211,7 +248,27 @@ export class HubCenterDurableObject {
       projects: Array.isArray(host.projects) ? [...host.projects] : [],
       busy: !!host.busy,
       conversation_id: host.conversation_id || "",
+      approvals: Array.isArray(host.approvals)
+        ? host.approvals.filter((item) => item && !item.decision).map((item) => this._approvalView(item))
+        : [],
       last_seen: Number(host.last_seen || 0),
+    };
+  }
+
+  _approvalView(item) {
+    return {
+      id: item.id,
+      kind: item.kind,
+      title: item.title,
+      summary: item.summary,
+      reason: item.reason,
+      source: item.source,
+      agent: item.agent,
+      project: item.project,
+      task_id: item.task_id,
+      task_name: item.task_name,
+      created_at: Number(item.created_at || 0),
+      expires_at: Number(item.expires_at || 0),
     };
   }
 
@@ -602,11 +659,15 @@ export class HubCenterDurableObject {
   }
 
   async poll(body) {
-    return this._mutate(async (meta) => {
+    const sends = [];
+    const out = await this._mutate(async (meta) => {
       const incoming = hostFromStatus(body.agent);
       const hadLegacy = !!meta.legacy;
+      const previousHost = this._findHost(meta, incoming.id);
+      const previousApprovals = previousHost && Array.isArray(previousHost.approvals) ? previousHost.approvals : [];
       this._upsertHost(meta, incoming);
       const host = this._findHost(meta, incoming.id) || incoming;
+      const approvalDecisions = this._syncApprovals(host, previousApprovals, sends);
       if (hadLegacy) {
         if (meta.active_id) meta.active_by_host[host.id] = String(meta.active_id);
         delete meta.agent;
@@ -616,9 +677,11 @@ export class HubCenterDurableObject {
       if ((meta.hosts || []).length === 1) {
         await this._assignHostToUnowned(meta, host.id);
       }
+      const held = new Set(Array.isArray(incoming.held_job_ids) ? incoming.held_job_ids : []);
       let selected = null;
       for (const id of meta.jobs) {
         if (!validId(id)) continue;
+        if (held.has(id)) continue;
         const job = await this.storage.get(jobKey(id));
         if (!job || typeof job !== "object") continue;
         if (job.host_id && job.host_id !== host.id) continue;
@@ -632,7 +695,136 @@ export class HubCenterDurableObject {
           break;
         }
       }
-      return { ok: true, host_id: host.id, job: selected };
+      return { ok: true, host_id: host.id, job: selected, approval_decisions: approvalDecisions };
+    });
+    await this._deliverTelegram(sends);
+    return out;
+  }
+
+  _syncApprovals(host, previous, sends) {
+    const oldById = new Map((previous || []).filter((item) => item && item.id).map((item) => [item.id, item]));
+    const now = nowSeconds();
+    const merged = [];
+    const decisions = [];
+    for (const item of Array.isArray(host.approvals) ? host.approvals : []) {
+      if (!item || !item.id) continue;
+      if (Number(item.expires_at || 0) && Number(item.expires_at) <= now) continue;
+      const old = oldById.get(item.id);
+      const entry = {
+        ...item,
+        decision: old && old.decision ? old.decision : "",
+        decided_by: old && old.decided_by ? old.decided_by : "",
+        decided_at: old ? Number(old.decided_at || 0) : 0,
+        delivered: old ? !!old.delivered : false,
+        notified: old ? !!old.notified : false,
+      };
+      merged.push(entry);
+      if (!entry.decision && !entry.notified) {
+        for (const chatId of this._telegramRecipients()) {
+          sends.push({
+            chatId,
+            text: this._approvalText(host, entry),
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: "允许", callback_data: "apv:" + entry.id + ":accept" },
+                { text: "拒绝", callback_data: "apv:" + entry.id + ":decline" },
+              ]],
+            },
+          });
+        }
+        entry.notified = true;
+      }
+    }
+    for (const entry of merged) {
+      if (entry.decision && !entry.delivered) {
+        decisions.push({ id: entry.id, decision: entry.decision, by: entry.decided_by || "cloud" });
+        entry.delivered = true;
+      }
+    }
+    host.approvals = merged;
+    return decisions;
+  }
+
+  _approvalText(host, item) {
+    const hostName = (host && (host.name || host.id)) || "本机";
+    let source = "大脑";
+    if (item.source === "task" || item.task_id) {
+      source = "任务" + (item.task_name ? "：" + item.task_name : (item.task_id ? "：" + item.task_id : ""));
+    }
+    const lines = [
+      "【需要审批】" + (item.title || item.kind || "操作"),
+      "电脑：" + hostName + " · " + source + (item.agent ? "（" + item.agent + "）" : ""),
+    ];
+    if (item.project) lines.push("项目：" + item.project);
+    if (item.summary) lines.push(String(item.summary).slice(0, 800));
+    if (item.reason) lines.push("原因：" + String(item.reason).slice(0, 300));
+    return lines.join("\n");
+  }
+
+  async approvals(body = {}) {
+    const meta = await this._readMeta();
+    const hostId = this._resolveHostId(meta, body);
+    const hosts = hostId ? [this._findHost(meta, hostId)].filter(Boolean) : this._hosts(meta);
+    const now = nowSeconds();
+    const approvals = [];
+    for (const host of hosts) {
+      for (const item of Array.isArray(host.approvals) ? host.approvals : []) {
+        if (!item || !item.id || item.decision) continue;
+        if (Number(item.expires_at || 0) && Number(item.expires_at) <= now) continue;
+        approvals.push({
+          ...this._approvalView(item),
+          host_id: host.id,
+          host_name: host.name || host.id,
+        });
+      }
+    }
+    return { ok: true, host_id: hostId, approvals };
+  }
+
+  async approvalDecide(body = {}) {
+    const approvalId = String(body.id || body.approval_id || "").trim();
+    if (!/^apv[A-Za-z0-9_-]{4,44}$/.test(approvalId)) {
+      return { ok: false, error: "INVALID_ID", message: "审批编号无效" };
+    }
+    const raw = String(body.decision || "").trim().toLowerCase();
+    let decision = "";
+    if (["accept", "allow", "approve", "approved", "yes", "allow_once"].includes(raw)) decision = "accept";
+    else if (["decline", "deny", "reject", "rejected", "no"].includes(raw)) decision = "decline";
+    if (!decision) return { ok: false, error: "INVALID_DECISION", message: "审批决定只能是允许或拒绝" };
+    return this._mutate(async (meta) => {
+      let host = this._findHost(meta, this._resolveHostId(meta, body));
+      let entry = host ? (host.approvals || []).find((item) => item && item.id === approvalId) : null;
+      if (!entry) {
+        for (const candidate of meta.hosts || []) {
+          const found = (candidate.approvals || []).find((item) => item && item.id === approvalId);
+          if (found) {
+            host = candidate;
+            entry = found;
+            break;
+          }
+        }
+      }
+      if (!host || !entry) {
+        return { ok: false, error: "NOT_FOUND", message: "审批不存在或已结束" };
+      }
+      if (Number(entry.expires_at || 0) && Number(entry.expires_at) <= nowSeconds()) {
+        return { ok: false, error: "EXPIRED", message: "审批已超时" };
+      }
+      if (entry.decision) {
+        return {
+          ok: true,
+          duplicate: true,
+          id: approvalId,
+          decision: entry.decision,
+          by: entry.decided_by || "",
+          host_id: host.id,
+        };
+      }
+      entry.decision = decision;
+      entry.decided_by = String(body.by || "cloud").slice(0, 40);
+      entry.decided_at = nowSeconds();
+      entry.delivered = false;
+      return { ok: true, id: approvalId, decision, by: entry.decided_by, host_id: host.id };
     });
   }
 
@@ -980,7 +1172,7 @@ export class HubCenterDurableObject {
     const task = (async () => {
       for (const item of sends) {
         if (!item || !item.chatId || !item.text) continue;
-        await this._sendTelegram(item.chatId, item.text);
+        await this._sendTelegram(item.chatId, item.text, item.replyMarkup);
       }
     })();
     if (this.state && typeof this.state.waitUntil === "function") {
@@ -993,17 +1185,19 @@ export class HubCenterDurableObject {
   }
 
 
-  async _sendTelegram(chatId, text) {
+  async _sendTelegram(chatId, text, replyMarkup) {
     const token = this.env.TELEGRAM_BOT_TOKEN || "";
     if (!token || !chatId || !text) return;
     const value = String(text);
     for (let offset = 0; offset < value.length; offset += 3900) {
       const chunk = value.slice(offset, offset + 3900);
+      const payload = { chat_id: chatId, text: chunk, disable_web_page_preview: true };
+      if (replyMarkup && offset === 0) payload.reply_markup = replyMarkup;
       try {
         await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id: chatId, text: chunk, disable_web_page_preview: true }),
+          body: JSON.stringify(payload),
         });
       } catch {
         return;

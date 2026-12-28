@@ -137,6 +137,18 @@ export const APP_HTML = `<!doctype html>
   .badge.cli::before { background: var(--src-cli); }
   .history-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 20px; background: #1e1b4b; border-bottom: 1px solid #3730a3; color: #e0e7ff; font-size: 12px; }
   .history-banner[hidden] { display: none; }
+  .approvals { padding: 12px 20px; background: #1f2937; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .approvals[hidden] { display: none; }
+  .approval-card { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; background: var(--panel); border: 1px solid #4b5563; border-radius: 12px; padding: 12px 14px; }
+  .approval-body { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 4px; }
+  .approval-title { font-size: 13px; font-weight: 600; color: #fde68a; }
+  .approval-meta { font-size: 11px; color: var(--muted); }
+  .approval-summary { font-size: 13px; color: var(--text); white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .approval-reason { font-size: 12px; color: #e5e7eb; }
+  .approval-actions { display: flex; gap: 8px; align-items: center; }
+  button.approval-accept { min-height: 40px; background: #047857; border: 0; color: #ecfdf5; border-radius: 8px; padding: 7px 14px; cursor: pointer; font-size: 12px; font-weight: 600; }
+  button.approval-decline { min-height: 40px; background: transparent; border: 1px solid #7f1d1d; color: #fca5a5; border-radius: 8px; padding: 7px 14px; cursor: pointer; font-size: 12px; }
+  button.approval-accept:disabled, button.approval-decline:disabled { opacity: .55; cursor: default; }
   main { flex: 1; overflow-y: auto; padding: 20px; }
   .wrap { width: min(860px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
   .bubble { max-width: 82%; padding: 10px 14px; border-radius: 14px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; font-size: 14px; }
@@ -211,6 +223,7 @@ export const APP_HTML = `<!doctype html>
     <button class="ghost" id="logout" type="button">退出</button>
   </div>
 </header>
+<div class="approvals" id="approvals" hidden></div>
 <div class="shell">
   <aside class="sidebar" aria-label="聊天记录">
     <div class="sidebar-head">
@@ -294,6 +307,7 @@ export const APP_HTML = `<!doctype html>
   const projectOptions = document.getElementById('projectOptions');
   const settingsStatus = document.getElementById('settingsStatus');
   const settingsError = document.getElementById('settingsError');
+  const approvalsBox = document.getElementById('approvals');
 
   const SOURCE_LABELS = { desktop: '本地语音', web: '网页', telegram: 'Telegram', cli: '命令行' };
   let hosts = [];
@@ -312,6 +326,7 @@ export const APP_HTML = `<!doctype html>
   let lastMessageSignature = '';
   let settingsProjectInitial = '';
   let settingsAgentInitial = 'codex';
+  let approvalsSignature = '';
 
   function setStatus(text, state) {
     statusText.textContent = text;
@@ -449,6 +464,92 @@ export const APP_HTML = `<!doctype html>
   }
   function autoGrow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px'; }
   function hostQuery() { return hostId ? '?host=' + encodeURIComponent(hostId) : ''; }
+  function approvalSourceLabel(item) {
+    if (item.source === 'task' || item.task_id) return '任务：' + (item.task_name || item.task_id || '未命名');
+    return '大脑';
+  }
+  function renderApprovals(items) {
+    const list = items || [];
+    const signature = JSON.stringify(list.map((item) => [item.id, item.title, item.summary, item.reason, item.expires_at]));
+    if (signature === approvalsSignature) return;
+    approvalsSignature = signature;
+    approvalsBox.textContent = '';
+    approvalsBox.hidden = !list.length;
+    for (const item of list) {
+      const card = document.createElement('div');
+      card.className = 'approval-card';
+      const body = document.createElement('div');
+      body.className = 'approval-body';
+      const title = document.createElement('div');
+      title.className = 'approval-title';
+      title.textContent = '需要审批 · ' + (item.title || item.kind || '操作');
+      body.appendChild(title);
+      const metaRow = document.createElement('div');
+      metaRow.className = 'approval-meta';
+      const parts = [approvalSourceLabel(item)];
+      if (item.agent) parts.push(item.agent);
+      if (item.project) parts.push('项目：' + item.project);
+      if (item.host_name) parts.push('电脑：' + item.host_name);
+      metaRow.textContent = parts.join(' · ');
+      body.appendChild(metaRow);
+      if (item.summary) {
+        const summary = document.createElement('div');
+        summary.className = 'approval-summary';
+        summary.textContent = item.summary;
+        body.appendChild(summary);
+      }
+      if (item.reason) {
+        const reason = document.createElement('div');
+        reason.className = 'approval-reason';
+        reason.textContent = '原因：' + item.reason;
+        body.appendChild(reason);
+      }
+      card.appendChild(body);
+      const actions = document.createElement('div');
+      actions.className = 'approval-actions';
+      const accept = document.createElement('button');
+      accept.type = 'button';
+      accept.className = 'approval-accept';
+      accept.textContent = '允许';
+      const decline = document.createElement('button');
+      decline.type = 'button';
+      decline.className = 'approval-decline';
+      decline.textContent = '拒绝';
+      accept.addEventListener('click', () => decideApproval(item.id, 'accept', accept, decline));
+      decline.addEventListener('click', () => decideApproval(item.id, 'decline', accept, decline));
+      actions.appendChild(accept);
+      actions.appendChild(decline);
+      card.appendChild(actions);
+      approvalsBox.appendChild(card);
+    }
+  }
+  async function decideApproval(id, decision, acceptButton, declineButton) {
+    acceptButton.disabled = true;
+    declineButton.disabled = true;
+    try {
+      const data = await api('/api/approvals/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: id, decision: decision, host: hostId }),
+      });
+      if (!data.ok) throw new Error(data.message || data.error || '审批失败');
+      approvalsSignature = '';
+      await loadApprovals();
+    } catch (err) {
+      approvalsSignature = '';
+      await loadApprovals();
+      if (err.message !== 'unauthorized') setStatus('审批失败', 'offline');
+    }
+  }
+  async function loadApprovals() {
+    if (!hostId) { renderApprovals([]); return; }
+    const requestedHost = hostId;
+    try {
+      const data = await api('/api/approvals' + hostQuery());
+      if (requestedHost !== hostId) return;
+      renderApprovals(data.approvals || []);
+    } catch (err) { /* 未登录时 api 已跳转 */ }
+  }
   async function api(path, options) {
     const response = await fetch(path, Object.assign({ credentials: 'same-origin' }, options || {}));
     if (response.status === 401) { location.href = '/'; throw new Error('unauthorized'); }
@@ -492,6 +593,7 @@ export const APP_HTML = `<!doctype html>
       activeId = '';
       lastConversationSignature = '';
       lastMessageSignature = '';
+      approvalsSignature = '';
       renderMessages([]);
     }
     return previous !== hostId;
@@ -569,6 +671,7 @@ export const APP_HTML = `<!doctype html>
     try {
       const hostChanged = await loadHosts();
       await loadStatus();
+      await loadApprovals();
       await loadConversations({ force: force || hostChanged });
       if (!busy && !viewingId) await loadActiveMessages({ force: force || hostChanged });
     } catch (err) {
@@ -751,6 +854,7 @@ export const APP_HTML = `<!doctype html>
     preferredHost = hostId;
     localStorage.setItem('saypilot.host', hostId);
     viewingId = ''; activeId = ''; lastConversationSignature = ''; lastMessageSignature = '';
+    approvalsSignature = '';
     renderMessages([]);
     await refresh({ force: true });
   });

@@ -13,7 +13,13 @@ from typing import Any
 from ..plugin_config import ConfigError
 from ..voice.auto import pid_alive
 from .backends import child_env, find_claude_cli, find_codex_cli
-from .config import HUB_AGENTS, HubConfig, normalize_agent
+from .config import (
+    DEFAULT_TASK_PERMISSION,
+    HUB_AGENTS,
+    HubConfig,
+    normalize_agent,
+    normalize_permission,
+)
 from .state import (
     new_task_id,
     now,
@@ -209,6 +215,7 @@ def public_task(
         "project": task.get("project"),
         "project_name": task.get("project_name"),
         "name": task.get("name") or "",
+        "permission": (task.get("options") or {}).get("permission") or "",
         "status": status,
         "pid": task.get("pid") or 0,
         "session_id": task.get("session_id") or "",
@@ -251,8 +258,8 @@ def _resolve_cli(cfg: HubConfig, agent: str) -> tuple[str | None, dict[str, Any]
     return None, {
         "ok": False,
         "error": "CLAUDE_CLI_NOT_FOUND",
-        "message": "找不到 claude 命令行",
-        "hint": "确认 Claude Code 已安装，或在 say-pilot.conf 里设置 SAY_PILOT_HUB_CLAUDE_BIN",
+        "message": "找不到 Claude 桌面应用内置 CLI",
+        "hint": "确认 Claude 桌面应用已安装并登录，或在 say-pilot.conf 里设置 SAY_PILOT_HUB_CLAUDE_BIN 指定现有 CLI 路径",
     }
 
 
@@ -263,6 +270,7 @@ def start_task(
     project: str | Path | None,
     prompt: str,
     name: str = "",
+    permission: str = "",
 ) -> dict[str, Any]:
     try:
         selected_agent = normalize_agent(agent)
@@ -272,6 +280,22 @@ def start_task(
             "error": "INVALID_AGENT",
             "message": str(exc),
             "hint": exc.hint or f"agent 只能是 {' 或 '.join(HUB_AGENTS)}",
+        }
+    try:
+        selected_permission = normalize_permission(permission, default=DEFAULT_TASK_PERMISSION)
+    except ConfigError as exc:
+        return {
+            "ok": False,
+            "error": "INVALID_PERMISSION",
+            "message": str(exc),
+            "hint": exc.hint or "permission 只能是 request、auto-review、full-access",
+        }
+    if selected_agent == "claude" and selected_permission == "auto-review":
+        return {
+            "ok": False,
+            "error": "PERMISSION_UNSUPPORTED",
+            "message": "Claude 不支持「帮我批准」：Claude CLI 没有自动评审子代理",
+            "hint": "请改用 request 或 full-access，或把 agent 换成 codex",
         }
     content = str(prompt or "").strip()
     if not content:
@@ -323,6 +347,8 @@ def start_task(
             "cli": cli,
             "sandbox": cfg.codex_sandbox,
             "permission_mode": cfg.claude_permission_mode,
+            "permission": selected_permission,
+            "approval_timeout": cfg.approval_timeout,
         },
     }
     write_json(task_path(cfg.state_dir, task_id), task)

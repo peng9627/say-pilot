@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import re
 import threading
 import urllib.error
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..plugin_config import ConfigError
-from . import tasks
+from . import approvals, tasks
 from .config import HubConfig
 
 MAX_MESSAGE_CHARS = 3900
@@ -110,6 +111,9 @@ class TelegramBot:
         self._offset = 0
         self.last_error = ""
         self.on_error = on_error
+        self._dispatch_queue: queue.Queue[tuple[int, str] | None] = queue.Queue()
+        self._worker: threading.Thread | None = None
+        self._published_approvals: set[str] = set()
 
     def _call(self, method: str, payload: dict[str, Any], timeout: float = 30.0) -> Any:
         data = json.dumps(payload).encode("utf-8")
@@ -155,7 +159,7 @@ class TelegramBot:
             {
                 "offset": self._offset,
                 "timeout": int(timeout),
-                "allowed_updates": ["message"],
+                "allowed_updates": ["message", "callback_query"],
             },
             timeout=float(timeout) + 15.0,
         )
@@ -228,7 +232,126 @@ class TelegramBot:
         message = str(result.get("message") or result.get("error") or "处理失败")
         self.send_message(chat_id, f"处理失败：{message}")
 
-    def handle_update(self, update: dict[str, Any]) -> bool:
+    def _approval_text(self, item: dict[str, Any]) -> str:
+        title = str(item.get("title") or item.get("kind") or "需要审批")
+        if str(item.get("source") or "") == "task" or item.get("task_id"):
+            task_name = str(item.get("task_name") or item.get("task_id") or "")
+            source = "任务" + ("：" + task_name if task_name else "")
+        else:
+            source = "大脑"
+        lines = ["需要审批 · " + title]
+        agent = str(item.get("agent") or "")
+        lines.append("来源：" + source + ("（" + agent + "）" if agent else ""))
+        if item.get("project"):
+            lines.append("项目：" + str(item.get("project")))
+        if item.get("summary"):
+            lines.append(str(item.get("summary"))[:800])
+        if item.get("reason"):
+            lines.append("原因：" + str(item.get("reason"))[:300])
+        return "\n".join(lines)
+
+    def publish_pending_approvals(self) -> int:
+        state_dir = getattr(self.cfg, "state_dir", "")
+        if not state_dir:
+            return 0
+        pending = approvals.pending_payload(state_dir)
+        pending_ids = {str(item.get("id") or "") for item in pending}
+        self._published_approvals &= pending_ids
+        sent = 0
+        for item in pending:
+            approval_id = str(item.get("id") or "")
+            if not approval_id or approval_id in self._published_approvals:
+                continue
+            markup = {
+                "inline_keyboard": [[
+                    {"text": "允许", "callback_data": f"apv:{approval_id}:accept"},
+                    {"text": "拒绝", "callback_data": f"apv:{approval_id}:decline"},
+                ]]
+            }
+            for user_id in sorted(self.allowed):
+                self._call(
+                    "sendMessage",
+                    {
+                        "chat_id": user_id,
+                        "text": self._approval_text(item),
+                        "disable_web_page_preview": True,
+                        "reply_markup": markup,
+                    },
+                    timeout=20.0,
+                )
+            self._published_approvals.add(approval_id)
+            sent += 1
+        return sent
+
+    def _answer_callback(self, callback_id: str, text: str) -> None:
+        if not callback_id:
+            return
+        try:
+            self._call(
+                "answerCallbackQuery",
+                {"callback_query_id": callback_id, "text": text[:200]},
+                timeout=10.0,
+            )
+        except TelegramError:
+            pass
+
+    def _handle_callback(self, query: dict[str, Any]) -> bool:
+        sender = query.get("from")
+        if not isinstance(sender, dict):
+            return False
+        try:
+            user_id = int(sender.get("id") or 0)
+        except (TypeError, ValueError):
+            return False
+        if user_id not in self.allowed:
+            return False
+        data = str(query.get("data") or "").strip()
+        match = re.match(r"^apv:([A-Za-z0-9_-]{1,48}):(accept|decline)$", data)
+        callback_id = str(query.get("id") or "")
+        if not match:
+            self._answer_callback(callback_id, "无效的审批操作")
+            return False
+        approval_id = match.group(1)
+        decision = match.group(2)
+        result = approvals.decide(self.cfg.state_dir, approval_id, decision, by="telegram")
+        ok = bool(result.get("ok"))
+        label = "已允许" if decision == "accept" else "已拒绝"
+        if ok and result.get("duplicate"):
+            actual = str(result.get("decision") or "")
+            label = "已允许" if actual == "accept" else "已拒绝"
+            text = f"已由 {result.get('by') or '其他入口'} 处理：{label}"
+        elif ok:
+            text = label
+        else:
+            text = str(result.get("message") or "审批不存在或已结束")
+        self._answer_callback(callback_id, text)
+        message = query.get("message")
+        if isinstance(message, dict):
+            chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+            try:
+                chat_id = int(chat.get("id") or 0)
+                message_id = int(message.get("message_id") or 0)
+            except (TypeError, ValueError):
+                chat_id = message_id = 0
+            original = str(message.get("text") or "").strip()
+            if chat_id and message_id:
+                suffix = label if ok else text
+                try:
+                    self._call(
+                        "editMessageText",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "text": (original + "\n\n" + suffix).strip()[:3900],
+                            "reply_markup": {"inline_keyboard": []},
+                        },
+                        timeout=10.0,
+                    )
+                except TelegramError:
+                    pass
+        return True
+
+    def handle_update(self, update: dict[str, Any], *, background: bool = False) -> bool:
         if not isinstance(update, dict):
             return False
         try:
@@ -237,6 +360,9 @@ class TelegramBot:
             update_id = 0
         if update_id >= self._offset:
             self._offset = update_id + 1
+        query = update.get("callback_query")
+        if isinstance(query, dict):
+            return self._handle_callback(query)
         message = update.get("message")
         if not isinstance(message, dict):
             return False
@@ -256,15 +382,30 @@ class TelegramBot:
         text = str(message.get("text") or "").strip()
         if not text:
             return False
-        self._dispatch(chat_id, text)
+        if background and self._worker is not None and self._worker.is_alive():
+            self._dispatch_queue.put((chat_id, text))
+        else:
+            self._dispatch(chat_id, text)
         return True
 
     def poll_once(self, timeout: int = POLL_TIMEOUT_SECONDS) -> int:
         handled = 0
         for update in self.get_updates(timeout=timeout):
-            if self.handle_update(update):
+            if self.handle_update(update, background=True):
                 handled += 1
+        self.publish_pending_approvals()
         return handled
+
+    def _work_loop(self) -> None:
+        while True:
+            item = self._dispatch_queue.get()
+            if item is None:
+                return
+            chat_id, text = item
+            try:
+                self._dispatch(chat_id, text)
+            except Exception as exc:  # noqa: BLE001 - 工作线程不能退出
+                self._emit_error(f"{type(exc).__name__}: {exc}")
 
     def _emit_error(self, message: str) -> None:
         self.last_error = message
@@ -298,6 +439,11 @@ class TelegramBot:
         if self._thread is not None and self._thread.is_alive():
             return False
         self._stop.clear()
+        worker = threading.Thread(
+            target=self._work_loop, daemon=True, name="say-pilot-hub-telegram-worker"
+        )
+        self._worker = worker
+        worker.start()
         thread = threading.Thread(
             target=self._run, daemon=True, name="say-pilot-hub-telegram"
         )
@@ -307,6 +453,11 @@ class TelegramBot:
 
     def stop(self) -> None:
         self._stop.set()
+        self._dispatch_queue.put(None)
+        worker = self._worker
+        self._worker = None
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=1.0)
 
     def wait(self, timeout: float | None = None) -> None:
         thread = self._thread

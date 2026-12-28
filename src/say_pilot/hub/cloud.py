@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import conversations
+from . import approvals, conversations
 from .config import HubConfig
 from .state import brain_state_path, read_json, write_json
 
@@ -270,6 +270,9 @@ class CloudRelay:
         self.client = CloudClient(cfg.cloud_url, cfg.cloud_token)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._worker: threading.Thread | None = None
+        self._current_job_id = ""
+        self._deferred_jobs: list[dict[str, Any]] = []
         self._imported = False
         self._last_import_attempt = 0.0
         self._last_outbox_attempt = 0.0
@@ -324,9 +327,44 @@ class CloudRelay:
             "project_path": str(cfg.project),
             "workspace": str(cfg.workspace),
             "projects": self._list_projects(Path(cfg.workspace)),
-            "busy": bool(getattr(self.hub, "busy", False)),
+            "busy": bool(getattr(self.hub, "busy", False)) or self._worker_alive(),
+            "held_job_ids": self._held_job_ids(),
+            "approvals": approvals.pending_payload(cfg.state_dir),
             "conversation_id": str(state.get("conversation_id") or "") if matches_session else "",
         }
+
+    def _worker_alive(self) -> bool:
+        return bool(self._worker is not None and self._worker.is_alive())
+
+    def _held_job_ids(self) -> list[str]:
+        ids: list[str] = []
+        if self._worker_alive() and self._current_job_id:
+            ids.append(self._current_job_id)
+        ids.extend(
+            str(job.get("id") or "")
+            for job in self._deferred_jobs
+            if str(job.get("id") or "")
+        )
+        return ids
+
+    def _reap_worker(self) -> None:
+        worker = self._worker
+        if worker is None or worker.is_alive():
+            return
+        worker.join(timeout=0)
+        self._worker = None
+        self._current_job_id = ""
+
+    def _start_job(self, job: dict[str, Any]) -> None:
+        worker = threading.Thread(
+            target=self._handle_job,
+            args=(job,),
+            name="say-pilot-cloud-job",
+            daemon=True,
+        )
+        self._worker = worker
+        self._current_job_id = str(job.get("id") or "")
+        worker.start()
 
     def _import_once(self) -> None:
         if self._imported or time.monotonic() - self._last_import_attempt < 30.0:
@@ -470,6 +508,7 @@ class CloudRelay:
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
+                self._reap_worker()
                 self._drain_outbox()
                 self._drain_deletes()
                 self._import_once()
@@ -477,11 +516,26 @@ class CloudRelay:
                 if not response.get("ok"):
                     self._stop.wait(2.0)
                     continue
+                decisions = response.get("approval_decisions")
+                if isinstance(decisions, list):
+                    state_dir = self._hub_cfg().state_dir
+                    for item in decisions:
+                        if not isinstance(item, dict):
+                            continue
+                        approvals.decide(
+                            state_dir,
+                            str(item.get("id") or ""),
+                            str(item.get("decision") or ""),
+                            by=str(item.get("by") or "cloud"),
+                        )
                 job = response.get("job")
                 if job:
-                    self._handle_job(job)
-                else:
-                    self._stop.wait(0.8)
+                    self._deferred_jobs.append(job)
+                self._reap_worker()
+                if self._worker is None and self._deferred_jobs:
+                    self._start_job(self._deferred_jobs.pop(0))
+                    continue
+                self._stop.wait(1.0 if self._worker_alive() else 0.8)
             except Exception:  # noqa: BLE001
                 self._stop.wait(2.0)
 

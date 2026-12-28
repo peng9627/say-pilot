@@ -50,6 +50,7 @@ def build_hub_server(cfg: HubConfig | None = None):
                 "ok": True,
                 "default": settings.agent,
                 "brain_model": settings.brain_model or None,
+                "brain_permission": settings.brain_permission,
                 "project": str(settings.project),
                 "workspace": str(settings.workspace),
                 "max_concurrent": settings.max_concurrent,
@@ -59,12 +60,14 @@ def build_hub_server(cfg: HubConfig | None = None):
                         "available": bool(codex),
                         "cli": codex,
                         "sandbox": settings.codex_sandbox,
+                        "permissions": ["request", "auto-review", "full-access"],
                     },
                     {
                         "name": "claude",
                         "available": bool(claude),
                         "cli": claude,
                         "permission_mode": settings.claude_permission_mode,
+                        "permissions": ["request", "full-access"],
                     },
                 ],
             }
@@ -80,13 +83,18 @@ def build_hub_server(cfg: HubConfig | None = None):
 
     @app.tool(
         name="hub_start_task",
-        description="把任务交给指定 agent 在指定项目里执行。agent 只能是 codex 或 claude；project 可以是工作区下的项目名或绝对路径。多个任务可并行启动。",
+        description=(
+            "把任务交给指定 agent 在指定项目里执行。agent 只能是 codex 或 claude；project 可以是工作区下的项目名或绝对路径；"
+            "permission 按任务指定 worker 权限：request（请求批准，默认）、auto-review（帮我批准，仅 codex）、full-access（完全访问）。"
+            "多个任务可并行启动。"
+        ),
     )
     def hub_start_task(
         agent: str,
         project: str,
         prompt: str,
         name: str = "",
+        permission: str = "",
     ) -> dict[str, Any]:
         try:
             return tasks.start_task(
@@ -95,6 +103,7 @@ def build_hub_server(cfg: HubConfig | None = None):
                 project=project,
                 prompt=prompt,
                 name=name,
+                permission=permission,
             )
         except Exception as exc:  # noqa: BLE001
             return _error(exc)

@@ -175,6 +175,18 @@ CHAT_HTML = r"""<!doctype html>
     color: #c7d2fe; font-size: 12px;
   }
   .history-banner[hidden] { display: none; }
+  .approvals { padding: 12px 20px; background: #1f2937; border-bottom: 1px solid #374151; display: flex; flex-direction: column; gap: 8px; }
+  .approvals[hidden] { display: none; }
+  .approval-card { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; background: #111827; border: 1px solid #4b5563; border-radius: 12px; padding: 12px 14px; }
+  .approval-body { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 4px; }
+  .approval-title { font-size: 13px; font-weight: 600; color: #fef3c7; }
+  .approval-meta { font-size: 11px; color: #9ca3af; }
+  .approval-summary { font-size: 13px; color: #f3f4f6; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .approval-reason { font-size: 12px; color: #d1d5db; }
+  .approval-actions { display: flex; gap: 8px; align-items: center; }
+  button.approval-accept { background: #047857; border: 0; color: #ecfdf5; border-radius: 8px; padding: 7px 14px; cursor: pointer; font-size: 12px; font-weight: 600; }
+  button.approval-decline { background: transparent; border: 1px solid #7f1d1d; color: #fca5a5; border-radius: 8px; padding: 7px 14px; cursor: pointer; font-size: 12px; }
+  button.approval-accept:disabled, button.approval-decline:disabled { opacity: .55; cursor: default; }
   main { flex: 1; overflow-y: auto; padding: 20px; }
   .wrap { width: min(860px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
   .bubble {
@@ -244,6 +256,7 @@ CHAT_HTML = r"""<!doctype html>
   <span class="pill"><span class="dot" id="dot"></span><span id="status">在线</span></span>
   <button class="ghost" id="logout" type="button">退出</button>
 </header>
+<div class="approvals" id="approvals" hidden></div>
 <div class="shell">
   <aside class="sidebar" aria-label="聊天记录">
     <div class="sidebar-head">
@@ -279,6 +292,7 @@ CHAT_HTML = r"""<!doctype html>
   const newChatButton = document.getElementById('newChat');
   const historyBanner = document.getElementById('historyBanner');
   const backButton = document.getElementById('backToActive');
+  const approvalsBox = document.getElementById('approvals');
 
   const SOURCE_LABELS = { desktop: '桌面版', web: '网页', telegram: 'Telegram', cli: '命令行' };
 
@@ -286,6 +300,7 @@ CHAT_HTML = r"""<!doctype html>
   let activeId = '';
   let viewingId = '';
   let conversations = [];
+  let approvalsSignature = '';
 
   function setStatus(text, isBusy) {
     statusText.textContent = text;
@@ -488,6 +503,93 @@ CHAT_HTML = r"""<!doctype html>
     } catch (err) { /* 未登录时 api 已跳转 */ }
   }
 
+  function approvalSourceLabel(item) {
+    if (item.source === 'task' || item.task_id) {
+      return '任务：' + (item.task_name || item.task_id || '未命名');
+    }
+    return '大脑';
+  }
+
+  function renderApprovals(items) {
+    const list = items || [];
+    const signature = JSON.stringify(list.map((item) => [item.id, item.title, item.summary, item.reason]));
+    if (signature === approvalsSignature) return;
+    approvalsSignature = signature;
+    approvalsBox.textContent = '';
+    approvalsBox.hidden = !list.length;
+    for (const item of list) {
+      const card = document.createElement('div');
+      card.className = 'approval-card';
+      const body = document.createElement('div');
+      body.className = 'approval-body';
+      const title = document.createElement('div');
+      title.className = 'approval-title';
+      title.textContent = '需要审批 · ' + (item.title || item.kind || '操作');
+      body.appendChild(title);
+      const metaRow = document.createElement('div');
+      metaRow.className = 'approval-meta';
+      const metaParts = [approvalSourceLabel(item)];
+      if (item.agent) metaParts.push(item.agent);
+      if (item.project) metaParts.push('项目：' + item.project);
+      metaRow.textContent = metaParts.join(' · ');
+      body.appendChild(metaRow);
+      if (item.summary) {
+        const summary = document.createElement('div');
+        summary.className = 'approval-summary';
+        summary.textContent = item.summary;
+        body.appendChild(summary);
+      }
+      if (item.reason) {
+        const reason = document.createElement('div');
+        reason.className = 'approval-reason';
+        reason.textContent = '原因：' + item.reason;
+        body.appendChild(reason);
+      }
+      card.appendChild(body);
+      const actions = document.createElement('div');
+      actions.className = 'approval-actions';
+      const accept = document.createElement('button');
+      accept.type = 'button';
+      accept.className = 'approval-accept';
+      accept.textContent = '允许';
+      const decline = document.createElement('button');
+      decline.type = 'button';
+      decline.className = 'approval-decline';
+      decline.textContent = '拒绝';
+      accept.addEventListener('click', () => decideApproval(item.id, 'accept', accept, decline));
+      decline.addEventListener('click', () => decideApproval(item.id, 'decline', accept, decline));
+      actions.appendChild(accept);
+      actions.appendChild(decline);
+      card.appendChild(actions);
+      approvalsBox.appendChild(card);
+    }
+  }
+
+  async function decideApproval(id, decision, acceptButton, declineButton) {
+    acceptButton.disabled = true;
+    declineButton.disabled = true;
+    try {
+      await api('/api/approvals/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: id, decision: decision }),
+      });
+      approvalsSignature = '';
+      await loadApprovals();
+    } catch (err) {
+      approvalsSignature = '';
+      await loadApprovals();
+      if (err.message !== 'unauthorized') setStatus('审批失败', false);
+    }
+  }
+
+  async function loadApprovals() {
+    try {
+      const data = await api('/api/approvals');
+      renderApprovals(data.approvals || []);
+    } catch (err) { /* 未登录时 api 已跳转 */ }
+  }
+
   async function loadActiveMessages() {
     if (!activeId) {
       renderMessages([]);
@@ -555,6 +657,7 @@ CHAT_HTML = r"""<!doctype html>
     await loadStatus();
     await loadConversations();
     await loadActiveMessages();
+    await loadApprovals();
     applyComposerState();
   }
 
@@ -615,6 +718,7 @@ CHAT_HTML = r"""<!doctype html>
 
   init();
   setInterval(loadStatus, 15000);
+  setInterval(loadApprovals, 1500);
 </script>
 </body>
 </html>
