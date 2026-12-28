@@ -1,0 +1,10 @@
+{
+  "name": "say-pilot-hub-cloudflare",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev --local --ip 127.0.0.1 --port 8787"
+  }
+}

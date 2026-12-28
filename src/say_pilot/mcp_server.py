@@ -3742,7 +3742,7 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - éœ
     return app
 
 
-def main() -> None:  # pragma: no cover
+def main(argv: list[str] | None = None) -> None:  # pragma: no cover
     parser = argparse.ArgumentParser(description="say-pilot MCP server")
     parser.add_argument(
         "--transport",
@@ -3751,7 +3751,7 @@ def main() -> None:  # pragma: no cover
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.transport == "stdio":
         server = build_server(enable_voice_widget=True)
         server.run()

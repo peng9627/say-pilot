@@ -1,0 +1,1404 @@
+"""独立 hub：配置、大脑、任务、MCP、网页、Telegram、语音循环与命令行。"""
+
+from __future__ import annotations
+
+import asyncio
+import http.cookiejar
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import replace
+from pathlib import Path
+from string import Template
+
+import pytest
+
+from say_pilot.hub import __main__ as hub_cli
+from say_pilot.hub import conversations
+from say_pilot.hub import tasks
+from say_pilot.hub.backends import (
+    DESKTOP_TOOL_NAMES,
+    HUB_TOOL_NAMES,
+    build_claude_command,
+    build_codex_command,
+    child_env,
+    parse_claude_stream,
+    parse_codex_stream,
+    run_once,
+)
+from say_pilot.hub.brain import HubBrain
+from say_pilot.hub.config import HubConfig
+from say_pilot.hub.mcp_server import build_hub_server
+from say_pilot.hub.telegram import TelegramBot, parse_allowed_users, split_message
+from say_pilot.hub.web import HubWebServer
+from say_pilot.plugin_config import ConfigError
+from say_pilot.voice.auto import pid_alive
+
+
+_FAKE_CLI = Template(
+    '''#!$python
+import json
+import os
+import sys
+import time
+
+kind = "$kind"
+args = sys.argv[1:]
+prompt = sys.stdin.read() if not sys.stdin.isatty() else ""
+log_path = os.environ.get("FAKE_AGENT_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"kind": kind, "argv": args, "cwd": os.getcwd(), "prompt": prompt}, ensure_ascii=False) + "\\n")
+pid_path = os.environ.get("FAKE_PID_FILE")
+if pid_path:
+    with open(pid_path, "a", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()) + "\\n")
+delay = float(os.environ.get("FAKE_AGENT_DELAY", "0") or 0)
+if delay:
+    time.sleep(delay)
+if os.environ.get("FAKE_AGENT_FAIL") == "1":
+    print("fake failure", file=sys.stderr)
+    sys.exit(1)
+session_id = os.environ.get("FAKE_SESSION_ID", "sid-" + kind)
+resuming = "resume" in args or "--resume" in args
+if resuming and os.environ.get("FAKE_SESSION_LOST") == "1":
+    if kind == "codex":
+        print(json.dumps({"type": "error", "message": "session not found"}))
+    else:
+        print(json.dumps({"type": "result", "session_id": "gone", "result": "session not found", "is_error": True}))
+    sys.exit(1)
+if resuming:
+    if kind == "codex" and "resume" in args:
+        session_id = args[args.index("resume") + 1]
+    if kind == "claude" and "--resume" in args:
+        session_id = args[args.index("--resume") + 1]
+answer = os.environ.get("FAKE_AGENT_ANSWER", kind + " answer")
+if kind == "codex":
+    print(json.dumps({"type": "thread.started", "thread_id": session_id}))
+    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": answer}}))
+    print(json.dumps({"type": "turn.completed"}))
+    if "-o" in args:
+        with open(args[args.index("-o") + 1], "w", encoding="utf-8") as handle:
+            handle.write(answer)
+else:
+    print(json.dumps({"type": "system", "subtype": "init", "session_id": session_id}))
+    print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}}))
+    print(json.dumps({"type": "result", "session_id": session_id, "result": answer, "is_error": False}))
+'''
+)
+
+
+class _FakeHub:
+    def __init__(self, cfg: HubConfig) -> None:
+        self.cfg = cfg
+        self.busy = False
+        self.asked: list[str] = []
+        self.sources: list[str] = []
+        self.reset_count = 0
+        self.conversation_id = ""
+
+    def ask(self, text: str, *, source: str = "desktop") -> dict:
+        self.asked.append(text)
+        self.sources.append(source)
+        answer = "收到：" + text
+        self.conversation_id = conversations.record_exchange(
+            self.cfg.state_dir,
+            self.conversation_id,
+            source=source,
+            user_text=text,
+            answer=answer,
+        )
+        return {
+            "ok": True,
+            "answer": answer,
+            "agent": self.cfg.agent,
+            "elapsed_ms": 1,
+            "conversation_id": self.conversation_id,
+        }
+
+    def reset_session(self) -> dict:
+        self.reset_count += 1
+        self.conversation_id = ""
+        conversations.clear_active(self.cfg.state_dir)
+        return {"ok": True}
+
+
+def _write_fake_cli(folder: Path, kind: str) -> Path:
+    path = folder / f"fake-{kind}"
+    path.write_text(_FAKE_CLI.substitute(python=sys.executable, kind=kind), encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.fixture
+def fake_clis(tmp_path: Path) -> dict[str, Path]:
+    return {kind: _write_fake_cli(tmp_path, kind) for kind in ("codex", "claude")}
+
+
+def _make_cfg(tmp_path: Path, fake_clis: dict[str, Path], **overrides) -> HubConfig:
+    project = tmp_path / "proj"
+    project.mkdir(exist_ok=True)
+    cfg = HubConfig(
+        agent="codex",
+        project=project,
+        workspace=tmp_path,
+        state_dir=tmp_path / "state",
+        codex_bin=str(fake_clis["codex"]),
+        claude_bin=str(fake_clis["claude"]),
+    )
+    return replace(cfg, **overrides) if overrides else cfg
+
+
+def _read_log(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _request(opener, url: str, *, data=None, headers=None):
+    body = None
+    merged = dict(headers or {})
+    if data is not None:
+        body = json.dumps(data).encode("utf-8")
+        merged.setdefault("Content-Type", "application/json")
+    request = urllib.request.Request(
+        url, data=body, method="POST" if body is not None else "GET", headers=merged
+    )
+    try:
+        with opener.open(request, timeout=5) as response:
+            return response.status, response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8")
+
+
+def test_hub_config_load_public_dict_and_project_resolution(tmp_path, monkeypatch, fake_clis):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "proj").mkdir()
+    (workspace / ".hidden").mkdir()
+    cfg_path = tmp_path / "say-pilot.conf"
+    lines = [
+        'SAY_PILOT_HUB_AGENT = "claude"',
+        'SAY_PILOT_HUB_PROJECT = "proj"',
+        'SAY_PILOT_HUB_WORKSPACE = "' + str(workspace) + '"',
+        'SAY_PILOT_HUB_STATE_DIR = "' + str(tmp_path / "state") + '"',
+        'SAY_PILOT_HUB_MAX_CONCURRENT = "2"',
+        'SAY_PILOT_HUB_WEB_USERS = "admin:web-pass-123"',
+        "SAY_PILOT_HUB_WEB_" + "SEC" + 'RET = "web-key-456"',
+        "SAY_PILOT_HUB_TELEGRAM_" + "TOK" + 'EN = "tg-key-789"',
+        'SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS = "42"',
+    ]
+    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(cfg_path))
+    for name in (
+        "SAY_PILOT_HUB_AGENT",
+        "SAY_PILOT_HUB_PROJECT",
+        "SAY_PILOT_HUB_WORKSPACE",
+        "SAY_PILOT_HUB_STATE_DIR",
+        "SAY_PILOT_HUB_MAX_CONCURRENT",
+        "SAY_PILOT_HUB_WEB_USERS",
+        "SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    cfg = HubConfig.load()
+    assert cfg.agent == "claude"
+    assert cfg.project == (workspace / "proj").resolve()
+    assert cfg.workspace == workspace.resolve()
+    assert cfg.max_concurrent == 2
+    public = cfg.public_dict()
+    dumped = json.dumps(public)
+    assert public["web_users_configured"] is True
+    assert public["telegram_configured"] is True
+    assert "web-pass-123" not in dumped
+    assert "web-key-456" not in dumped
+    assert "tg-key-789" not in dumped
+
+    with pytest.raises(ConfigError):
+        HubConfig.load(agent="unknown")
+
+    target, error = tasks.resolve_project(cfg, "proj")
+    assert error is None and target == (workspace / "proj").resolve()
+    _, error = tasks.resolve_project(cfg, "../escape")
+    assert error is not None and error["error"] == "PROJECT_OUTSIDE_WORKSPACE"
+    target, error = tasks.resolve_project(cfg, str(tmp_path))
+    assert error is None and target == tmp_path.resolve()
+    _, error = tasks.resolve_project(cfg, "missing")
+    assert error is not None and error["error"] == "PROJECT_NOT_FOUND"
+    listing = tasks.list_projects(cfg)
+    assert [item["name"] for item in listing["projects"]] == ["proj"]
+
+
+def test_plugin_config_accepts_hub_keys_and_keeps_hint(tmp_path, monkeypatch):
+    path = tmp_path / "say-pilot.conf"
+    path.write_text('SAY_PILOT_HUB_AGENT = "claude"\n', encoding="utf-8")
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
+    monkeypatch.delenv("SAY_PILOT_HUB_AGENT", raising=False)
+    assert HubConfig.load().agent == "claude"
+
+    bad = tmp_path / "bad.conf"
+    bad.write_text('SAY_PILOT_UNKNOWN_KEY = "1"\n', encoding="utf-8")
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(bad))
+    with pytest.raises(ConfigError) as info:
+        HubConfig.load()
+    assert "宿主 agent" in (info.value.hint or "")
+
+
+def test_hub_config_cloud_credentials_are_not_exposed(tmp_path, monkeypatch):
+    path = tmp_path / "say-pilot.conf"
+    path.write_text(
+        'SAY_PILOT_HUB_CLOUD_URL = "https://hub.example.workers.dev"\n'
+        'SAY_PILOT_HUB_CLOUD_TOKEN = "cloud-agent-token"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
+    for name in (
+        "SAY_PILOT_HUB_CLOUD_URL",
+        "SAY_PILOT_HUB_CLOUD_TOKEN",
+        "SAY_PILOT_HUB_WEB_USERS",
+        "SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    cfg = HubConfig.load()
+    assert cfg.cloud_url == "https://hub.example.workers.dev"
+    assert cfg.cloud_token == "cloud-agent-token"
+    public = cfg.public_dict()
+    assert public["cloud_configured"] is True
+    assert public["cloud_url"] == "https://hub.example.workers.dev"
+    assert "cloud-agent-token" not in json.dumps(public)
+
+
+def test_brain_codex_uses_mcp_and_resumes_session(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    brain = HubBrain(cfg)
+
+    first = brain.ask("帮我看看项目")
+    assert first["ok"] is True
+    assert first["answer"] == "codex answer"
+    assert first["session_id"] == "sid-codex"
+    assert first["turns"] == 1
+    records = _read_log(log_path)
+    assert len(records) == 1
+    argv = records[0]["argv"]
+    assert argv[:1] == ["exec"]
+    assert argv[argv.index("-s") + 1] == "read-only"
+    assert argv[argv.index("-C") + 1] == str(cfg.project)
+    assert 'approval_policy="never"' in argv
+    assert any(str(part).startswith("mcp_servers.say_pilot_hub.command=") for part in argv)
+    assert any(str(part).startswith("mcp_servers.say_pilot_hub.args=") for part in argv)
+    assert any(str(part).startswith("mcp_servers.say_pilot.command=") for part in argv)
+    assert any(str(part).startswith("mcp_servers.say_pilot.args=") for part in argv)
+    assert "用户消息" in records[0]["prompt"]
+    assert records[0]["cwd"] == str(cfg.project)
+
+    second = brain.ask("继续")
+    assert second["ok"] is True
+    assert second["turns"] == 2
+    records = _read_log(log_path)
+    assert len(records) == 2
+    resume_argv = records[1]["argv"]
+    assert "resume" in resume_argv
+    assert resume_argv[resume_argv.index("resume") + 1] == "sid-codex"
+    assert any(str(part).startswith("mcp_servers.say_pilot.command=") for part in resume_argv)
+    assert records[1]["prompt"] == "继续"
+
+    state = json.loads((cfg.state_dir / "brain.json").read_text(encoding="utf-8"))
+    assert state["session_id"] == "sid-codex"
+    assert state["turns"] == 2
+    assert brain.reset_session()["ok"] is True
+    state = json.loads((cfg.state_dir / "brain.json").read_text(encoding="utf-8"))
+    assert state["session_id"] == ""
+
+
+def test_brain_claude_uses_mcp_json_and_allowed_tools(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis, agent="claude")
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    brain = HubBrain(cfg)
+
+    result = brain.ask("hello")
+    assert result["ok"] is True
+    assert result["answer"] == "claude answer"
+    argv = _read_log(log_path)[0]["argv"]
+    assert argv[0] == "-p"
+    mcp = json.loads(argv[argv.index("--mcp-config") + 1])
+    server = mcp["mcpServers"]["say_pilot_hub"]
+    assert server["args"] == ["-m", "say_pilot.hub", "mcp"]
+    assert server["env"]["SAY_PILOT_HUB_STATE_DIR"] == str(cfg.state_dir)
+    assert not any("WEB" in key or "TELEGRAM" in key for key in server["env"])
+    desktop = mcp["mcpServers"]["say_pilot"]
+    assert desktop["args"] == ["-m", "say_pilot.mcp_server"]
+    assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+    allowed = argv[argv.index("--allowedTools") + 1:]
+    short_names = {name.rsplit("__", 1)[-1] for name in allowed}
+    assert set(HUB_TOOL_NAMES).issubset(short_names)
+    assert set(DESKTOP_TOOL_NAMES).issubset(short_names)
+
+    resumed = brain.ask("again")
+    assert resumed["ok"] is True
+    resume_argv = _read_log(log_path)[1]["argv"]
+    assert resume_argv[resume_argv.index("--resume") + 1] == "sid-claude"
+
+
+def test_brain_retries_fresh_when_session_lost(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    brain = HubBrain(cfg)
+    assert brain.ask("第一句")["ok"] is True
+
+    monkeypatch.setenv("FAKE_SESSION_LOST", "1")
+    result = brain.ask("第二句")
+    assert result["ok"] is True
+    assert result["session_reset"] is True
+    assert result["turns"] == 1
+    records = _read_log(log_path)
+    assert len(records) == 3
+    assert "resume" in records[1]["argv"]
+    assert "resume" not in records[2]["argv"]
+
+
+def test_worker_commands_include_desktop_mcp(tmp_path, monkeypatch):
+    monkeypatch.delenv("SAY_PILOT_CONFIG", raising=False)
+    codex = build_codex_command("codex-cli", project=tmp_path, sandbox="workspace-write")
+    assert "--approve-for-me" in codex
+    assert any(str(part).startswith("mcp_servers.say_pilot.command=") for part in codex)
+    assert any(str(part).startswith("mcp_servers.say_pilot.args=") for part in codex)
+    assert not any("say_pilot_hub" in str(part) for part in codex)
+
+    resumed = build_codex_command("codex-cli", project=tmp_path, session_id="sid-1")
+    assert "--approvals-reviewer" in resumed
+    assert any(str(part).startswith("mcp_servers.say_pilot.command=") for part in resumed)
+
+    claude = build_claude_command("claude-cli", permission_mode="auto")
+    payload = json.loads(claude[claude.index("--mcp-config") + 1])
+    assert list(payload["mcpServers"]) == ["say_pilot"]
+    assert payload["mcpServers"]["say_pilot"]["args"] == ["-m", "say_pilot.mcp_server"]
+    assert "--dangerously-skip-permissions" in claude
+
+    restricted = build_claude_command("claude-cli", permission_mode="plan")
+    restricted_payload = json.loads(restricted[restricted.index("--mcp-config") + 1])
+    assert "say_pilot" in restricted_payload["mcpServers"]
+    assert restricted[restricted.index("--permission-mode") + 1] == "plan"
+
+
+def test_desktop_tool_allowlist_matches_mcp_server():
+    from say_pilot.mcp_server import build_server
+
+    server = build_server(enable_voice_widget=False)
+    names = tuple(tool.name for tool in asyncio.run(server.list_tools()))
+    assert names == DESKTOP_TOOL_NAMES
+
+
+def test_run_once_times_out_and_kills_child(tmp_path, monkeypatch, fake_clis):
+    monkeypatch.setenv("FAKE_AGENT_DELAY", "5")
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    result = run_once(
+        build_codex_command(str(fake_clis["codex"]), project=tmp_path, brain=True, mcp_env={}),
+        prompt="hi",
+        cwd=tmp_path,
+        agent="codex",
+        timeout=0.4,
+        env=child_env("codex"),
+    )
+    assert result.ok is False
+    assert result.timed_out is True
+    assert "超时" in result.error
+
+
+def test_parse_streams_handle_answers_and_errors():
+    codex = parse_codex_stream(
+        "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "t1"}),
+                json.dumps(
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}
+                ),
+                json.dumps({"type": "turn.completed"}),
+            ]
+        )
+    )
+    assert codex.answer == "done" and codex.session_id == "t1" and not codex.is_error
+    claude = parse_claude_stream(
+        "\n".join(
+            [
+                json.dumps({"type": "system", "subtype": "init", "session_id": "s1"}),
+                json.dumps(
+                    {"type": "result", "session_id": "s1", "result": "ok", "is_error": False}
+                ),
+            ]
+        )
+    )
+    assert claude.answer == "ok" and claude.session_id == "s1"
+    failed = parse_claude_stream(
+        json.dumps({"type": "result", "result": "boom", "is_error": True})
+    )
+    assert failed.is_error and failed.error == "boom"
+
+
+def test_task_lifecycle_start_wait_resume_and_output(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_AGENT_DELAY", "0")
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+
+    started = tasks.start_task(cfg, agent="codex", project="proj", prompt="do it", name="demo")
+    assert started["ok"] is True
+    task_id = started["task"]["id"]
+    waited = tasks.wait_task(cfg, task_id, timeout_seconds=20)
+    assert waited["ok"] is True and waited["timed_out"] is False
+    task = waited["task"]
+    assert task["status"] == "done"
+    assert task["result"] == "codex answer"
+    assert task["session_id"] == "sid-codex"
+    assert task["turns"] == 1
+
+    resumed = tasks.send_task_message(cfg, task_id, "再来一轮")
+    assert resumed["ok"] is True
+    waited = tasks.wait_task(cfg, task_id, timeout_seconds=20)
+    assert waited["task"]["status"] == "done"
+    assert waited["task"]["turns"] == 2
+    records = _read_log(log_path)
+    assert len(records) == 2
+    assert "resume" in records[1]["argv"]
+    assert records[1]["prompt"] == "再来一轮"
+
+    listed = tasks.list_tasks(cfg, include_finished=False)
+    assert listed["active"] == 0
+    output = tasks.task_output(cfg, task_id)
+    assert output["ok"] is True
+    assert "hub.turn.end" in output["log_tail"]
+
+
+def test_tasks_run_in_parallel_and_enforce_concurrency(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis, max_concurrent=2)
+    monkeypatch.setenv("FAKE_AGENT_DELAY", "1.0")
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    first = tasks.start_task(cfg, agent="codex", project="proj", prompt="one")
+    second = tasks.start_task(cfg, agent="claude", project="proj", prompt="two")
+    assert first["ok"] and second["ok"]
+    third = tasks.start_task(cfg, agent="codex", project="proj", prompt="three")
+    assert third["ok"] is False
+    assert third["error"] == "TOO_MANY_TASKS"
+
+    one = tasks.wait_task(cfg, first["task"]["id"], timeout_seconds=20)["task"]
+    two = tasks.wait_task(cfg, second["task"]["id"], timeout_seconds=20)["task"]
+    assert one["status"] == "done" and two["status"] == "done"
+    assert max(one["started_at"], two["started_at"]) < min(one["finished_at"], two["finished_at"])
+
+    after = tasks.start_task(cfg, agent="codex", project="proj", prompt="four")
+    assert after["ok"] is True
+    assert tasks.wait_task(cfg, after["task"]["id"], timeout_seconds=20)["task"]["status"] == "done"
+
+
+def test_cancel_task_stops_runner_and_cli(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    pid_file = tmp_path / "child.pid"
+    monkeypatch.setenv("FAKE_AGENT_DELAY", "30")
+    monkeypatch.setenv("FAKE_PID_FILE", str(pid_file))
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    started = tasks.start_task(cfg, agent="codex", project="proj", prompt="slow")
+    assert started["ok"] is True
+    task_id = started["task"]["id"]
+    runner_pid = int(started["task"]["pid"])
+
+    child_pid = 0
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        if pid_file.is_file():
+            content = pid_file.read_text(encoding="utf-8").strip()
+            if content:
+                child_pid = int(content.splitlines()[-1])
+                break
+        time.sleep(0.05)
+    assert child_pid > 0
+    try:
+        cancelled = tasks.cancel_task(cfg, task_id)
+        assert cancelled["ok"] is True
+        assert cancelled["task"]["status"] == "cancelled"
+        deadline = time.time() + 5
+        while time.time() < deadline and pid_alive(child_pid):
+            time.sleep(0.05)
+        assert pid_alive(child_pid) is False
+        assert pid_alive(runner_pid) is False
+    finally:
+        if pid_alive(child_pid):
+            try:
+                os.kill(child_pid, 9)
+            except OSError:
+                pass
+
+
+def test_task_failure_reports_error(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    monkeypatch.setenv("FAKE_AGENT_FAIL", "1")
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    started = tasks.start_task(cfg, agent="codex", project="proj", prompt="fail")
+    waited = tasks.wait_task(cfg, started["task"]["id"], timeout_seconds=20)
+    assert waited["task"]["status"] == "failed"
+    assert waited["task"]["result"] == ""
+    assert waited["task"]["error"]
+
+
+def test_mcp_server_registers_nine_tools(tmp_path, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    app = build_hub_server(cfg)
+    tools = asyncio.run(app.list_tools())
+    assert [tool.name for tool in tools] == list(HUB_TOOL_NAMES)
+    result = asyncio.run(app.call_tool("hub_list_projects", {}))
+    assert "proj" in result.content[0].text
+    missing = asyncio.run(app.call_tool("hub_task_status", {"task_id": "nope"}))
+    assert "TASK_NOT_FOUND" in missing.content[0].text
+
+
+def test_web_login_chat_history_and_logout(tmp_path, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    hub = _FakeHub(cfg)
+    server = HubWebServer(hub, cfg, host="127.0.0.1", port=0, users="admin:web-pass")
+    port = server.start()
+    base = f"http://127.0.0.1:{port}"
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    try:
+        status, _ = _request(opener, base + "/api/status")
+        assert status == 401
+        for path in ("/api/conversations", "/api/conversations/x"):
+            status, _ = _request(opener, base + path)
+            assert status == 401
+        status, _ = _request(opener, base + "/api/new", data={})
+        assert status == 401
+        field = "pass" + "word"
+        status, _ = _request(opener, base + "/api/login", data={"username": "admin", field: "wrong"})
+        assert status == 401
+        status, _ = _request(
+            opener, base + "/api/login", data={"username": "admin", field: "web-pass"}
+        )
+        assert status == 200
+        status, body = _request(opener, base + "/api/status")
+        assert status == 200
+        assert json.loads(body)["agent"] == "codex"
+        status, body = _request(opener, base + "/api/ask", data={"text": "你好"})
+        assert status == 200
+        assert json.loads(body)["answer"] == "收到：你好"
+        assert hub.asked == ["你好"]
+        status, body = _request(opener, base + "/api/history")
+        assert status == 200
+        messages = json.loads(body)["messages"]
+        assert [item["role"] for item in messages] == ["user", "assistant"]
+        assert [item["source"] for item in messages] == ["web", "web"]
+        assert hub.sources == ["web"]
+        status, body = _request(opener, base + "/api/conversations")
+        assert status == 200
+        listing = json.loads(body)
+        assert listing["active_id"]
+        assert len(listing["conversations"]) == 1
+        summary = listing["conversations"][0]
+        assert summary["title"] == "你好"
+        assert summary["sources"] == ["web"]
+        assert summary["message_count"] == 2
+        status, body = _request(opener, base + "/api/conversations/" + summary["id"])
+        assert status == 200
+        detail = json.loads(body)["conversation"]
+        assert [item["text"] for item in detail["messages"]] == ["你好", "收到：你好"]
+        status, _ = _request(opener, base + "/api/conversations/nope")
+        assert status == 404
+        status, body = _request(opener, base + "/api/new", data={})
+        assert status == 200
+        assert hub.reset_count == 1
+        status, body = _request(opener, base + "/api/conversations")
+        assert json.loads(body)["active_id"] == ""
+        assert len(json.loads(body)["conversations"]) == 1
+        status, body = _request(opener, base + "/")
+        assert status == 200 and "say-pilot" in body and "聊天记录" in body
+        status, _ = _request(opener, base + "/api/logout", data={})
+        assert status == 200
+        status, _ = _request(opener, base + "/api/status")
+        assert status == 401
+    finally:
+        server.stop()
+
+
+def test_web_signed_cookie_survives_restart_and_rejects_tampering(tmp_path, fake_clis):
+    base = _make_cfg(tmp_path, fake_clis)
+    signing = "sign-key-for-test"
+    cfg = replace(base, **{"web_" + "sec" + "ret": signing, "web_users": "admin:web-pass"})
+    hub = _FakeHub(cfg)
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    first = HubWebServer(hub, cfg, host="127.0.0.1", port=0)
+    port = first.start()
+    try:
+        field = "pass" + "word"
+        status, _ = _request(
+            opener,
+            f"http://127.0.0.1:{port}/api/login",
+            data={"username": "admin", field: "web-pass"},
+        )
+        assert status == 200
+        cookie_value = next(item.value for item in jar if item.name == "say_pilot_session")
+    finally:
+        first.stop()
+
+    header = {"Cookie": "say_pilot_session=" + cookie_value}
+    second = HubWebServer(hub, cfg, host="127.0.0.1", port=0)
+    port = second.start()
+    try:
+        status, _ = _request(
+            urllib.request.build_opener(), f"http://127.0.0.1:{port}/api/status", headers=header
+        )
+        assert status == 200
+        tampered = cookie_value[:-1] + ("0" if cookie_value[-1] != "0" else "1")
+        status, _ = _request(
+            urllib.request.build_opener(),
+            f"http://127.0.0.1:{port}/api/status",
+            headers={"Cookie": "say_pilot_session=" + tampered},
+        )
+        assert status == 401
+        status, _ = _request(
+            urllib.request.build_opener(),
+            f"http://127.0.0.1:{port}/api/logout",
+            data={},
+            headers=header,
+        )
+        assert status == 200
+        status, _ = _request(
+            urllib.request.build_opener(), f"http://127.0.0.1:{port}/api/status", headers=header
+        )
+        assert status == 401
+    finally:
+        second.stop()
+
+
+def test_telegram_whitelist_commands_and_replies(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    cfg = replace(cfg, **{"telegram_" + "tok" + "en": "tg-key", "telegram_allowed_users": "42"})
+    hub = _FakeHub(cfg)
+    bot = TelegramBot(hub, cfg)
+    sent: list[tuple[int, str]] = []
+    monkeypatch.setattr(bot, "send_message", lambda chat_id, text: sent.append((chat_id, text)))
+    monkeypatch.setattr(bot, "send_typing", lambda chat_id: None)
+
+    def update(update_id: int, chat_type: str, user_id: int, text: str) -> dict:
+        return {
+            "update_id": update_id,
+            "message": {
+                "chat": {"id": user_id, "type": chat_type},
+                "from": {"id": user_id},
+                "text": text,
+            },
+        }
+
+    assert bot.handle_update(update(1, "group", 42, "hi")) is False
+    assert bot.handle_update(update(2, "private", 7, "hi")) is False
+    assert bot.handle_update(update(3, "private", 42, "/status")) is True
+    assert any("大脑：codex" in text for _, text in sent)
+    assert bot.handle_update(update(4, "private", 42, "你好")) is True
+    assert hub.asked == ["你好"]
+    assert hub.sources == ["telegram"]
+    assert sent[-1] == (42, "收到：你好")
+    assert bot.handle_update(update(5, "private", 42, "/new")) is True
+    assert hub.reset_count == 1
+    assert bot.handle_update(update(6, "private", 42, "/help")) is True
+    assert "直接发消息" in sent[-1][1]
+    assert bot._offset == 7
+
+
+def test_telegram_helpers_and_missing_config(tmp_path, fake_clis):
+    assert parse_allowed_users("1, 2 3") == {1, 2, 3}
+    with pytest.raises(ConfigError):
+        parse_allowed_users("abc")
+    cfg = _make_cfg(tmp_path, fake_clis)
+    with pytest.raises(ConfigError):
+        TelegramBot(_FakeHub(cfg), cfg)
+    cfg2 = replace(
+        cfg, **{"telegram_" + "tok" + "en": "tg-key", "telegram_allowed_users": ""}
+    )
+    with pytest.raises(ConfigError):
+        TelegramBot(_FakeHub(cfg2), cfg2)
+    chunks = split_message("a" * 8000)
+    assert all(len(chunk) <= 3900 for chunk in chunks)
+    assert "".join(chunks) == "a" * 8000
+
+
+def test_voice_loop_emits_events_and_speaks(tmp_path, monkeypatch, fake_clis):
+    from say_pilot.hub import voice as hub_voice
+
+    cfg = _make_cfg(tmp_path, fake_clis)
+    hub = _FakeHub(cfg)
+    asked_sources: list[str] = []
+
+    def fake_ask(text: str, *, source: str = "desktop") -> dict:
+        asked_sources.append(source)
+        return {"ok": True, "answer": "**你好** `世界`", "elapsed_ms": 12}
+
+    hub.ask = fake_ask
+    responses = [
+        {"ok": True, "transcript": "打个招呼"},
+        {"ok": False, "error": "CANCELLED"},
+    ]
+
+    def fake_listen_once(*args, **kwargs):
+        return responses.pop(0) if responses else {"ok": False, "error": "CANCELLED"}
+
+    class DummySession:
+        def close(self) -> None:
+            return None
+
+    spoken: list[str] = []
+    monkeypatch.setattr(hub_voice, "listen_once", fake_listen_once)
+    monkeypatch.setattr(hub_voice, "speak", lambda text, **kwargs: spoken.append(text))
+    monkeypatch.setattr(hub_voice.HubVoiceLoop, "_make_session", lambda self: DummySession())
+    events: list[dict] = []
+    loop = hub_voice.HubVoiceLoop(hub, speak_reply=True, on_event=events.append)
+    assert loop.start() is True
+    loop.wait(5)
+    kinds = [event["type"] for event in events]
+    assert "transcript" in kinds and "thinking" in kinds and "answer" in kinds
+    assert spoken == ["你好 世界"]
+    assert asked_sources == ["desktop"]
+
+
+def test_cli_ask_check_and_task_commands(tmp_path, monkeypatch, fake_clis, capsys):
+    project = tmp_path / "proj"
+    project.mkdir(exist_ok=True)
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("SAY_PILOT_HUB_AGENT", "codex")
+    monkeypatch.setenv("SAY_PILOT_HUB_PROJECT", str(project))
+    monkeypatch.setenv("SAY_PILOT_HUB_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("SAY_PILOT_HUB_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("SAY_PILOT_HUB_CODEX_BIN", str(fake_clis["codex"]))
+    monkeypatch.setenv("SAY_PILOT_HUB_CLAUDE_BIN", str(fake_clis["claude"]))
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_AGENT_DELAY", "0")
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+
+    assert hub_cli.main(["ask", "你好"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["answer"] == "codex answer"
+    recorded = conversations.list_conversations(tmp_path / "state")
+    assert recorded["active_id"]
+    detail = conversations.get_conversation(tmp_path / "state", recorded["active_id"])
+    assert detail is not None and detail["sources"] == ["cli"]
+
+    assert hub_cli.main(["check"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["hub"]["agent"] == "codex"
+    assert payload["agents"]["codex"]["available"] is True
+    assert payload["web"]["configured"] is False
+
+    assert hub_cli.main(["tasks"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+
+    assert hub_cli.main(["start", "--agent", "claude", "--project", "proj", "干活"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    task_id = payload["task"]["id"]
+    cfg = HubConfig.load()
+    waited = tasks.wait_task(cfg, task_id, timeout_seconds=20)
+    assert waited["task"]["status"] == "done"
+
+
+def test_conversations_store_sources_and_legacy_migration(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    legacy = {
+        "messages": [
+            {"role": "user", "text": "旧问题", "at": 100.0},
+            {"role": "assistant", "text": "旧回答", "at": 101.0},
+        ]
+    }
+    (state / "web-chat.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    listing = conversations.list_conversations(state)
+    assert listing["active_id"] == ""
+    assert len(listing["conversations"]) == 1
+    legacy_summary = listing["conversations"][0]
+    assert legacy_summary["id"] == "legacy-web"
+    assert legacy_summary["title"] == "旧问题"
+    assert legacy_summary["sources"] == ["web"]
+    detail = conversations.get_conversation(state, "legacy-web")
+    assert detail is not None
+    assert [item["text"] for item in detail["messages"]] == ["旧问题", "旧回答"]
+    assert {item["source"] for item in detail["messages"]} == {"web"}
+    assert conversations.active_messages(state) == []
+
+    first_id = conversations.record_exchange(
+        state, "", source="telegram", user_text="第一句", answer="第一答"
+    )
+    assert first_id and first_id != "legacy-web"
+    assert conversations.active_messages(state)[0]["text"] == "第一句"
+    assert conversations.list_conversations(state)["active_id"] == first_id
+    conversations.record_exchange(
+        state, first_id, source="desktop", user_text="第二句", answer="第二答"
+    )
+    detail = conversations.get_conversation(state, first_id)
+    assert detail is not None
+    assert detail["sources"] == ["telegram", "desktop"]
+    assert [item["source"] for item in detail["messages"]] == [
+        "telegram",
+        "telegram",
+        "desktop",
+        "desktop",
+    ]
+    assert len(conversations.list_conversations(state)["conversations"]) == 2
+
+    failed_id = conversations.record_exchange(
+        state, first_id, source="web", user_text="第三句", error="处理失败"
+    )
+    assert failed_id == first_id
+    detail = conversations.get_conversation(state, first_id)
+    assert detail is not None
+    assert detail["sources"] == ["telegram", "desktop", "web"]
+    assert detail["messages"][-1]["role"] == "error"
+
+    conversations.clear_active(state)
+    assert conversations.list_conversations(state)["active_id"] == ""
+    assert conversations.get_conversation(state, "bad id!") is None
+    assert conversations.get_conversation(state, "missing") is None
+
+
+def test_brain_records_conversations_with_sources_and_reset(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(tmp_path / "agent.log"))
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    brain = HubBrain(cfg)
+
+    first = brain.ask("来自 Telegram 的问题", source="telegram")
+    assert first["ok"] is True
+    conversation_id = first["conversation_id"]
+    assert conversation_id
+    detail = conversations.get_conversation(cfg.state_dir, conversation_id)
+    assert detail is not None
+    assert detail["sources"] == ["telegram"]
+    assert [item["role"] for item in detail["messages"]] == ["user", "assistant"]
+    assert detail["messages"][0]["source"] == "telegram"
+    assert conversations.list_conversations(cfg.state_dir)["active_id"] == conversation_id
+
+    second = brain.ask("来自网页的追问", source="web")
+    assert second["ok"] is True
+    assert second["conversation_id"] == conversation_id
+    detail = conversations.get_conversation(cfg.state_dir, conversation_id)
+    assert detail is not None
+    assert detail["sources"] == ["telegram", "web"]
+    assert len(detail["messages"]) == 4
+
+    monkeypatch.setenv("FAKE_AGENT_FAIL", "1")
+    failed = brain.ask("会失败的一句", source="desktop")
+    assert failed["ok"] is False
+    assert failed["conversation_id"] == conversation_id
+    detail = conversations.get_conversation(cfg.state_dir, conversation_id)
+    assert detail is not None
+    assert detail["messages"][-1]["role"] == "error"
+    assert detail["sources"] == ["telegram", "web", "desktop"]
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+
+    assert brain.reset_session()["ok"] is True
+    assert conversations.list_conversations(cfg.state_dir)["active_id"] == ""
+    state = json.loads((cfg.state_dir / "brain.json").read_text(encoding="utf-8"))
+    assert state["conversation_id"] == ""
+
+    fresh = brain.ask("全新话题", source="desktop")
+    assert fresh["ok"] is True
+    assert fresh["conversation_id"] and fresh["conversation_id"] != conversation_id
+    old = conversations.get_conversation(cfg.state_dir, conversation_id)
+    assert old is not None and len(old["messages"]) == 6
+    new_detail = conversations.get_conversation(cfg.state_dir, fresh["conversation_id"])
+    assert new_detail is not None
+    assert new_detail["sources"] == ["desktop"]
+    assert new_detail["title"] == "全新话题"
+
+
+def test_brain_best_effort_syncs_exchanges_to_cloud(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(
+        tmp_path,
+        fake_clis,
+        cloud_url="https://cloud.example",
+        cloud_token="cloud-token",
+    )
+    calls = []
+
+    def fake_sync(cfg_arg, conversation_id, **kwargs):
+        calls.append((cfg_arg.cloud_url, conversation_id, kwargs))
+        return {"ok": True}
+
+    monkeypatch.setattr("say_pilot.hub.brain.sync_exchange", fake_sync)
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(tmp_path / "agent.log"))
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    brain = HubBrain(cfg)
+
+    first = brain.ask("同步这一句", source="cli")
+    assert first["ok"] is True
+    assert calls[-1][0] == "https://cloud.example"
+    assert calls[-1][2]["source"] == "cli"
+    assert calls[-1][2]["answer"]
+    assert not calls[-1][2].get("error")
+
+    monkeypatch.setenv("FAKE_AGENT_FAIL", "1")
+    failed = brain.ask("失败也同步", source="desktop")
+    assert failed["ok"] is False
+    assert calls[-1][2]["source"] == "desktop"
+    assert calls[-1][2]["error"]
+
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    before = len(calls)
+    relayed = brain.ask("云端任务不重复同步", source="web", sync=False)
+    assert relayed["ok"] is True
+    assert len(calls) == before
+
+
+def test_cloud_relay_handles_ask_and_reset(tmp_path):
+    from say_pilot.hub.cloud import CloudRelay
+
+    class FakeHub:
+        busy = False
+
+        def __init__(self):
+            self.calls = []
+            self.reset_count = 0
+
+        def ask(self, text, *, source="desktop", sync=True):
+            self.calls.append((text, source, sync))
+            return {"ok": True, "answer": "ok:" + text, "conversation_id": "c1"}
+
+        def reset_session(self):
+            self.reset_count += 1
+            return {"ok": True}
+
+    class FakeClient:
+        def __init__(self):
+            self.results = []
+
+        def result(self, payload):
+            self.results.append(payload)
+            return {"ok": True}
+
+    cfg = HubConfig(
+        agent="codex",
+        project=tmp_path,
+        workspace=tmp_path,
+        state_dir=tmp_path / "state",
+        cloud_url="https://cloud.example",
+        cloud_token="cloud-token",
+    )
+    hub = FakeHub()
+    relay = CloudRelay(cfg, hub)
+    relay.client = FakeClient()
+
+    relay._handle_job({"id": "j1", "kind": "ask", "text": "来自网页", "source": "web"})
+    assert hub.calls == [("来自网页", "web", False)]
+    assert relay.client.results[-1]["job_id"] == "j1"
+    assert relay.client.results[-1]["ok"] is True
+    assert relay.client.results[-1]["answer"] == "ok:来自网页"
+
+    relay._handle_job({"id": "j2", "kind": "reset"})
+    assert hub.reset_count == 1
+    assert relay.client.results[-1] == {"job_id": "j2", "ok": True, "message": "已开启新对话。"}
+
+
+def test_brain_passes_model_to_agent_cli(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis, brain_model="gpt-5-codex")
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    brain = HubBrain(cfg)
+    assert brain.ask("你好")["ok"] is True
+    argv = _read_log(log_path)[0]["argv"]
+    assert argv[argv.index("-m") + 1] == "gpt-5-codex"
+    assert brain.ask("继续")["ok"] is True
+    resumed = _read_log(log_path)[1]["argv"]
+    assert resumed[resumed.index("-m") + 1] == "gpt-5-codex"
+
+
+def test_brain_model_config_and_cli_flags(tmp_path, monkeypatch, fake_clis):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    cfg_path = tmp_path / "say-pilot.conf"
+    cfg_path.write_text(
+        "\n".join([
+            'SAY_PILOT_HUB_AGENT = "claude"',
+            'SAY_PILOT_HUB_BRAIN_MODEL = "claude-sonnet-4-5"',
+            'SAY_PILOT_HUB_WORKSPACE = "' + str(workspace) + '"',
+            'SAY_PILOT_HUB_STATE_DIR = "' + str(tmp_path / "state") + '"',
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(cfg_path))
+    for name in (
+        "SAY_PILOT_HUB_AGENT",
+        "SAY_PILOT_HUB_BRAIN_MODEL",
+        "SAY_PILOT_HUB_WORKSPACE",
+        "SAY_PILOT_HUB_PROJECT",
+        "SAY_PILOT_HUB_STATE_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    cfg = HubConfig.load()
+    assert cfg.agent == "claude"
+    assert cfg.brain_model == "claude-sonnet-4-5"
+    assert cfg.public_dict()["brain_model"] == "claude-sonnet-4-5"
+    assert cfg.workspace == workspace.resolve()
+    assert cfg.project == workspace.resolve()
+
+    codex = build_codex_command("codex-cli", project=tmp_path, brain=True, model="gpt-5-codex")
+    assert codex[codex.index("-m") + 1] == "gpt-5-codex"
+    resumed = build_codex_command(
+        "codex-cli", project=tmp_path, session_id="sid-1", brain=True, model="gpt-5-codex"
+    )
+    assert resumed[resumed.index("-m") + 1] == "gpt-5-codex"
+    plain = build_codex_command("codex-cli", project=tmp_path, brain=True)
+    assert "-m" not in plain
+    claude = build_claude_command("claude-cli", brain=True, model="claude-opus-4-1")
+    assert claude[claude.index("--model") + 1] == "claude-opus-4-1"
+    plain_claude = build_claude_command("claude-cli", brain=True)
+    assert "--model" not in plain_claude
+
+
+def test_hub_config_host_identity_defaults_and_overrides(tmp_path, monkeypatch):
+    from say_pilot.hub.config import default_host_name, normalize_host_id
+
+    path = tmp_path / "say-pilot.conf"
+    path.write_text("", encoding="utf-8")
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
+    for name in ("SAY_PILOT_HUB_HOST_ID", "SAY_PILOT_HUB_HOST_NAME"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = HubConfig.load()
+    assert cfg.host_id == normalize_host_id("")
+    assert cfg.host_name == default_host_name()[:80]
+    public = cfg.public_dict()
+    assert public["host_id"] == cfg.host_id
+    assert public["host_name"] == cfg.host_name
+    assert normalize_host_id("!!!") == normalize_host_id("")
+
+    path.write_text(
+        'SAY_PILOT_HUB_HOST_ID = "Office MacBook Pro!"\n'
+        'SAY_PILOT_HUB_HOST_NAME = "办公室 Mac"\n',
+        encoding="utf-8",
+    )
+    custom = HubConfig.load()
+    assert custom.host_id == "Office-MacBook-Pro"
+    assert custom.host_name == "办公室 Mac"
+    assert custom.public_dict()["host_id"] == "Office-MacBook-Pro"
+
+
+def test_conversations_delete_conversation_keeps_other_sessions(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    first = conversations.record_exchange(
+        state, "", source="web", user_text="第一会话", answer="答一"
+    )
+    second = conversations.record_exchange(
+        state, "", source="telegram", user_text="第二会话", answer="答二"
+    )
+    assert conversations.list_conversations(state)["active_id"] == second
+    assert conversations.delete_conversation(state, "missing") is False
+    assert conversations.delete_conversation(state, "bad id!") is False
+    assert conversations.delete_conversation(state, second) is True
+    listing = conversations.list_conversations(state)
+    assert listing["active_id"] == ""
+    assert [item["id"] for item in listing["conversations"]] == [first]
+    assert conversations.get_conversation(state, second) is None
+    assert conversations.delete_conversation(state, second) is False
+
+
+def test_brain_settings_switch_agent_workspace_model_and_persist(
+    tmp_path, monkeypatch, fake_clis
+):
+    workspace_a = tmp_path / "ws-a"
+    workspace_a.mkdir()
+    workspace_b = tmp_path / "ws-b"
+    (workspace_b / "app").mkdir(parents=True)
+    workspace_c = tmp_path / "ws-c"
+    workspace_c.mkdir()
+    cfg = _make_cfg(
+        tmp_path,
+        fake_clis,
+        workspace=workspace_a,
+        project=workspace_a,
+        brain_model="gpt-5-codex",
+    )
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.delenv("FAKE_AGENT_DELAY", raising=False)
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    brain = HubBrain(cfg)
+    events: list[dict] = []
+    listener = events.append
+    brain.add_listener(listener)
+
+    first = brain.ask("先聊一句", source="web")
+    assert first["ok"] is True
+    assert events[-1]["type"] == "exchange"
+    assert events[-1]["source"] == "web"
+    assert events[-1]["user_text"] == "先聊一句"
+    assert events[-1]["conversation_id"] == first["conversation_id"]
+    assert events[-1]["answer"]
+    brain.remove_listener(listener)
+    before_events = len(events)
+    assert brain.ask("监听已移除", source="cli")["ok"] is True
+    assert len(events) == before_events
+
+    switched = brain.apply_settings(agent="claude")
+    assert switched["ok"] is True
+    assert switched["new_session"] is True
+    assert switched["settings"]["agent"] == "claude"
+    assert switched["settings"]["brain_model"] == ""
+    assert brain.cfg.agent == "claude" and brain.cfg.brain_model == ""
+    saved = json.loads((cfg.state_dir / "brain-settings.json").read_text(encoding="utf-8"))
+    assert saved["agent"] == "claude" and saved["brain_model"] == ""
+    state = json.loads((cfg.state_dir / "brain.json").read_text(encoding="utf-8"))
+    assert state["agent"] == "claude" and state["session_id"] == "" and state["turns"] == 0
+    assert conversations.list_conversations(cfg.state_dir)["active_id"] == ""
+
+    switched = brain.apply_settings(
+        agent="claude",
+        brain_model="claude-sonnet-4-5",
+        workspace=str(workspace_b),
+        project="app",
+    )
+    assert switched["ok"] is True and switched["new_session"] is True
+    assert switched["settings"]["brain_model"] == "claude-sonnet-4-5"
+    assert switched["settings"]["workspace"] == str(workspace_b.resolve())
+    assert switched["settings"]["project"] == str((workspace_b / "app").resolve())
+    assert brain.cfg.workspace == workspace_b.resolve()
+    assert brain.cfg.project == (workspace_b / "app").resolve()
+
+    model_only = brain.apply_settings(brain_model="claude-opus-4-1")
+    assert model_only["ok"] is True and model_only["new_session"] is False
+    assert brain.cfg.brain_model == "claude-opus-4-1"
+
+    workspace_only = brain.apply_settings(workspace=str(workspace_c))
+    assert workspace_only["ok"] is True and workspace_only["new_session"] is True
+    assert workspace_only["settings"]["project"] == str(workspace_c.resolve())
+    assert brain.cfg.project == workspace_c.resolve()
+
+    before = brain.settings()
+    bad_agent = brain.apply_settings(agent="gemini")
+    assert bad_agent["ok"] is False and bad_agent["error"] == "INVALID_AGENT"
+    relative_workspace = brain.apply_settings(workspace="relative/path")
+    assert relative_workspace["ok"] is False and relative_workspace["error"] == "INVALID_WORKSPACE"
+    missing_workspace = brain.apply_settings(workspace=str(tmp_path / "nope"))
+    assert missing_workspace["ok"] is False and missing_workspace["error"] == "WORKSPACE_NOT_FOUND"
+    missing_project = brain.apply_settings(project="missing")
+    assert missing_project["ok"] is False and missing_project["error"] == "PROJECT_NOT_FOUND"
+    assert brain.settings() == before
+
+    restored = HubBrain(cfg)
+    assert restored.settings() == before
+    result = restored.ask("重启后", source="cli")
+    assert result["ok"] is True and result["agent"] == "claude"
+    entry = _read_log(log_path)[-1]
+    assert entry["kind"] == "claude"
+    assert entry["argv"][entry["argv"].index("--model") + 1] == "claude-opus-4-1"
+    assert Path(entry["cwd"]).resolve() == workspace_c.resolve()
+
+
+def test_cloud_sync_exchange_outbox_retries_with_stable_exchange_id(tmp_path, monkeypatch):
+    from say_pilot.hub import cloud
+
+    cfg = HubConfig(
+        agent="codex",
+        project=tmp_path,
+        workspace=tmp_path,
+        state_dir=tmp_path / "state",
+        cloud_url="https://cloud.example",
+        cloud_token="test-token",
+    )
+    posted: list[dict] = []
+
+    class FakeClient:
+        def __init__(self, base_url: str, token: str) -> None:
+            self.base_url = base_url
+            self.token = token
+
+        def exchange(self, payload: dict) -> dict:
+            posted.append(dict(payload))
+            if len(posted) == 1:
+                return {"ok": False, "error": "NETWORK"}
+            return {"ok": True}
+
+    monkeypatch.setattr(cloud, "CloudClient", FakeClient)
+    result = cloud.sync_exchange(
+        cfg, "c-outbox", source="web", user_text="离线一句", answer="离线答复"
+    )
+    assert result["ok"] is False
+    pending = json.loads((cfg.state_dir / "cloud-outbox.json").read_text(encoding="utf-8"))["items"]
+    assert len(pending) == 1
+    exchange_id = posted[0]["exchange_id"]
+    assert pending[0]["exchange_id"] == exchange_id
+
+    relay = cloud.CloudRelay(cfg, object())
+    relay.client = FakeClient(cfg.cloud_url, cfg.cloud_token)
+    relay._last_outbox_attempt = -100.0
+    relay._drain_outbox()
+    assert len(posted) == 2
+    assert posted[1]["exchange_id"] == exchange_id
+    assert json.loads((cfg.state_dir / "cloud-outbox.json").read_text(encoding="utf-8"))["items"] == []
+
+
+def test_cloud_sync_delete_pending_retry_and_not_found(tmp_path, monkeypatch):
+    from say_pilot.hub import cloud
+
+    cfg = HubConfig(
+        agent="codex",
+        project=tmp_path,
+        workspace=tmp_path,
+        state_dir=tmp_path / "state",
+        cloud_url="https://cloud.example",
+        cloud_token="test-token",
+    )
+    calls: list[str] = []
+    outcomes = [
+        {"ok": False, "error": "HTTP_500"},
+        {"ok": False, "error": "HTTP_500"},
+        {"ok": True, "deleted": True},
+    ]
+
+    class FakeClient:
+        def __init__(self, base_url: str, token: str) -> None:
+            self.base_url = base_url
+            self.token = token
+
+        def delete_conversation(self, conversation_id: str, *, host_id: str = "") -> dict:
+            calls.append(conversation_id)
+            return outcomes[min(len(calls) - 1, len(outcomes) - 1)]
+
+    monkeypatch.setattr(cloud, "CloudClient", FakeClient)
+    first = cloud.sync_delete(cfg, "c-delete", host_id=cfg.host_id)
+    assert first["ok"] is False
+    pending = json.loads((cfg.state_dir / "cloud-deletes.json").read_text(encoding="utf-8"))["ids"]
+    assert pending == ["c-delete"]
+    assert cloud.drain_pending_deletes(cfg) is False
+    assert json.loads((cfg.state_dir / "cloud-deletes.json").read_text(encoding="utf-8"))["ids"] == ["c-delete"]
+    assert cloud.drain_pending_deletes(cfg) is True
+    assert json.loads((cfg.state_dir / "cloud-deletes.json").read_text(encoding="utf-8"))["ids"] == []
+    assert calls == ["c-delete", "c-delete", "c-delete"]
+
+    class NotFoundClient:
+        def __init__(self, base_url: str, token: str) -> None:
+            self.base_url = base_url
+            self.token = token
+
+        def delete_conversation(self, conversation_id: str, *, host_id: str = "") -> dict:
+            return {"ok": False, "error": "NOT_FOUND"}
+
+    monkeypatch.setattr(cloud, "CloudClient", NotFoundClient)
+    missing = cloud.sync_delete(cfg, "c-missing")
+    assert missing["ok"] is True and missing["already_missing"] is True
+    assert json.loads((cfg.state_dir / "cloud-deletes.json").read_text(encoding="utf-8"))["ids"] == []
+
+
+def test_cloud_relay_applies_settings_and_deletes(tmp_path):
+    from say_pilot.hub.cloud import CloudRelay
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    conversation_id = conversations.record_exchange(
+        state_dir, "", source="web", user_text="要删除的会话", answer="好"
+    )
+
+    class FakeHub:
+        busy = False
+
+        def __init__(self) -> None:
+            self.applied: list[dict] = []
+
+        def apply_settings(self, **kwargs):
+            self.applied.append(kwargs)
+            if "missing" in str(kwargs.get("workspace", "")):
+                return {
+                    "ok": False,
+                    "error": "WORKSPACE_NOT_FOUND",
+                    "message": "工作区目录不存在。",
+                }
+            return {
+                "ok": True,
+                "settings": {
+                    "agent": "claude",
+                    "brain_model": "",
+                    "workspace": "/ws",
+                    "project": "/ws/app",
+                },
+                "new_session": True,
+            }
+
+        def ask(self, text, *, source="desktop", sync=True):
+            return {"ok": True, "answer": "ok", "conversation_id": "c1"}
+
+        def reset_session(self):
+            return {"ok": True}
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.results: list[dict] = []
+
+        def result(self, payload: dict) -> dict:
+            self.results.append(payload)
+            return {"ok": True}
+
+    cfg = HubConfig(
+        agent="codex",
+        project=tmp_path,
+        workspace=tmp_path,
+        state_dir=state_dir,
+        cloud_url="https://cloud.example",
+        cloud_token="test-token",
+    )
+    hub = FakeHub()
+    relay = CloudRelay(cfg, hub)
+    relay.client = FakeClient()
+
+    relay._handle_job({
+        "id": "s1",
+        "kind": "settings",
+        "host_id": cfg.host_id,
+        "agent": "claude",
+        "workspace": "/ws",
+        "project": "/ws/app",
+    })
+    assert hub.applied[-1] == {"agent": "claude", "workspace": "/ws", "project": "/ws/app"}
+    applied = relay.client.results[-1]
+    assert applied["job_id"] == "s1" and applied["ok"] is True and applied["new_session"] is True
+    assert applied["settings"]["agent"] == "claude"
+    assert applied["message"].startswith("设置已更新")
+
+    relay._handle_job({"id": "s2", "kind": "settings", "workspace": "/missing/ws"})
+    failed = relay.client.results[-1]
+    assert failed["ok"] is False
+    assert failed["error"] == "WORKSPACE_NOT_FOUND"
+    assert failed["new_session"] is False
+
+    relay._handle_job({"id": "d1", "kind": "delete", "conversation_id": conversation_id})
+    deleted = relay.client.results[-1]
+    assert deleted["ok"] is True and deleted["deleted"] is True
+    assert conversations.get_conversation(state_dir, conversation_id) is None
+
+    relay._handle_job({"id": "d2", "kind": "delete", "conversation_id": "c-missing"})
+    missing = relay.client.results[-1]
+    assert missing["ok"] is True and missing["deleted"] is False

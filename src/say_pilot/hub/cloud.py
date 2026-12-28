@@ -1,0 +1,496 @@
+"""Cloudflare Worker 中心的本机轮询与聊天记录同步。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from . import conversations
+from .config import HubConfig
+from .state import brain_state_path, read_json, write_json
+
+OUTBOX_LIMIT = 200
+_OUTBOX_LOCK = threading.Lock()
+_DELETE_LOCK = threading.Lock()
+
+
+class CloudClient:
+    def __init__(self, base_url: str, token: str, *, timeout: float = 12.0) -> None:
+        self.base_url = str(base_url or "").rstrip("/")
+        self.token = str(token or "")
+        self.timeout = float(timeout)
+
+    def post(self, path: str, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        if not self.base_url or not self.token:
+            return {"ok": False, "error": "CLOUD_NOT_CONFIGURED"}
+        request = urllib.request.Request(
+            self.base_url + path,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": "say-pilot-hub",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout if timeout is None else timeout) as response:
+                raw = response.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {"ok": False, "error": "CLOUD_BAD_RESPONSE"}
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            return {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+
+    def poll(self, status: dict[str, Any]) -> dict[str, Any]:
+        return self.post("/agent/poll", {"agent": status})
+
+    def result(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.post("/agent/result", payload, timeout=30.0)
+
+    def exchange(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.post("/agent/exchange", payload, timeout=10.0)
+
+    def import_conversations(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        host_id: str = "",
+        host_name: str = "",
+        active_id: str = "",
+    ) -> dict[str, Any]:
+        return self.post(
+            "/agent/import",
+            {
+                "conversations": items,
+                "host_id": host_id,
+                "host_name": host_name,
+                "active_id": active_id,
+            },
+            timeout=30.0,
+        )
+
+    def delete_conversation(self, conversation_id: str, *, host_id: str = "") -> dict[str, Any]:
+        return self.post(
+            "/agent/delete",
+            {
+                "conversation_id": conversation_id,
+                "host_id": host_id,
+                "origin": "host",
+            },
+            timeout=15.0,
+        )
+
+
+def _exchange_id(
+    conversation_id: str,
+    source: str,
+    user_text: str,
+    answer: str,
+    error: str,
+    at: float | None = None,
+) -> str:
+    raw = json.dumps(
+        [
+            conversation_id,
+            source,
+            user_text,
+            answer,
+            error,
+            round(float(at if at is not None else 0.0), 6),
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _outbox_path(cfg: HubConfig) -> Path:
+    return Path(cfg.state_dir) / "cloud-outbox.json"
+
+
+def _read_outbox(cfg: HubConfig) -> list[dict[str, Any]]:
+    raw = read_json(_outbox_path(cfg)).get("items")
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)][-OUTBOX_LIMIT:]
+
+
+def _write_outbox(cfg: HubConfig, items: list[dict[str, Any]]) -> None:
+    write_json(_outbox_path(cfg), {"version": 1, "items": items[-OUTBOX_LIMIT:]})
+
+
+def _enqueue_outbox(cfg: HubConfig, payload: dict[str, Any]) -> None:
+    exchange_id = str(payload.get("exchange_id") or "")
+    if not exchange_id:
+        return
+    with _OUTBOX_LOCK:
+        items = _read_outbox(cfg)
+        if any(str(item.get("exchange_id") or "") == exchange_id for item in items):
+            return
+        items.append(dict(payload))
+        _write_outbox(cfg, items)
+
+
+def _deletes_path(cfg: HubConfig) -> Path:
+    return Path(cfg.state_dir) / "cloud-deletes.json"
+
+
+def _read_pending_deletes(cfg: HubConfig) -> list[str]:
+    raw = read_json(_deletes_path(cfg)).get("ids")
+    if not isinstance(raw, list):
+        return []
+    ids: list[str] = []
+    for item in raw:
+        conversation_id = str(item or "")
+        if conversations.valid_conversation_id(conversation_id) and conversation_id not in ids:
+            ids.append(conversation_id)
+    return ids[-OUTBOX_LIMIT:]
+
+
+def _write_pending_deletes(cfg: HubConfig, ids: list[str]) -> None:
+    write_json(_deletes_path(cfg), {"version": 1, "ids": ids[-OUTBOX_LIMIT:]})
+
+
+def _remember_delete(cfg: HubConfig, conversation_id: str) -> None:
+    if not conversations.valid_conversation_id(conversation_id):
+        return
+    with _DELETE_LOCK:
+        ids = _read_pending_deletes(cfg)
+        if conversation_id not in ids:
+            ids.append(conversation_id)
+        _write_pending_deletes(cfg, ids)
+
+
+def _forget_deletes(cfg: HubConfig, conversation_ids: list[str]) -> None:
+    wanted = set(conversation_ids)
+    if not wanted:
+        return
+    with _DELETE_LOCK:
+        remaining = [item for item in _read_pending_deletes(cfg) if item not in wanted]
+        _write_pending_deletes(cfg, remaining)
+
+
+def sync_delete(
+    cfg: HubConfig,
+    conversation_id: str,
+    *,
+    host_id: str = "",
+) -> dict[str, Any]:
+    if not cfg.cloud_url or not cfg.cloud_token:
+        return {"ok": False, "error": "CLOUD_NOT_CONFIGURED"}
+    if not conversations.valid_conversation_id(conversation_id):
+        return {"ok": False, "error": "NOT_FOUND", "message": "没有找到这个会话"}
+    client = CloudClient(cfg.cloud_url, cfg.cloud_token)
+    try:
+        result = client.delete_conversation(conversation_id, host_id=host_id or cfg.host_id)
+    except Exception as exc:  # noqa: BLE001
+        result = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+    if result.get("ok") or result.get("error") == "NOT_FOUND":
+        _forget_deletes(cfg, [conversation_id])
+        if not result.get("ok"):
+            return {"ok": True, "already_missing": True}
+        return result
+    _remember_delete(cfg, conversation_id)
+    return result
+
+
+def drain_pending_deletes(cfg: HubConfig) -> bool:
+    if not (cfg.cloud_url and cfg.cloud_token):
+        return False
+    pending = _read_pending_deletes(cfg)
+    if not pending:
+        return False
+    client = CloudClient(cfg.cloud_url, cfg.cloud_token)
+    delivered: list[str] = []
+    for conversation_id in pending:
+        try:
+            result = client.delete_conversation(conversation_id, host_id=cfg.host_id)
+        except Exception:  # noqa: BLE001
+            break
+        if result.get("ok") or result.get("error") == "NOT_FOUND":
+            delivered.append(conversation_id)
+            continue
+        break
+    _forget_deletes(cfg, delivered)
+    return bool(delivered)
+
+
+def sync_exchange(
+    cfg: HubConfig,
+    conversation_id: str,
+    *,
+    source: str,
+    user_text: str,
+    answer: str = "",
+    error: str = "",
+) -> dict[str, Any]:
+    if not cfg.cloud_url or not cfg.cloud_token:
+        return {"ok": False, "error": "CLOUD_NOT_CONFIGURED"}
+    at = time.time()
+    payload = {
+        "host_id": cfg.host_id,
+        "host_name": cfg.host_name,
+        "conversation_id": conversation_id,
+        "source": source,
+        "user_text": user_text,
+        "answer": answer,
+        "error": error,
+        "exchange_id": _exchange_id(conversation_id, source, user_text, answer, error, at),
+        "at": at,
+    }
+    client = CloudClient(cfg.cloud_url, cfg.cloud_token)
+    try:
+        result = client.exchange(payload)
+    except Exception as exc:  # noqa: BLE001
+        result = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+    if not result.get("ok"):
+        _enqueue_outbox(cfg, payload)
+    return result
+
+
+def _format_settings(settings: dict[str, Any]) -> str:
+    project = str(settings.get("project") or "")
+    return "设置已更新｜大脑：" + str(settings.get("agent") or "codex") + "；模型：" + (
+        str(settings.get("brain_model") or "默认")
+    ) + "；项目：" + (Path(project).name if project else "未设置") + "；工作区：" + str(
+        settings.get("workspace") or ""
+    )
+
+
+class CloudRelay:
+    def __init__(self, cfg: HubConfig, hub: Any) -> None:
+        self.cfg = cfg
+        self.hub = hub
+        self.client = CloudClient(cfg.cloud_url, cfg.cloud_token)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._imported = False
+        self._last_import_attempt = 0.0
+        self._last_outbox_attempt = 0.0
+        self._last_delete_attempt = 0.0
+        self._projects_cache: tuple[str, float, list[str]] | None = None
+
+    def start(self) -> threading.Thread:
+        if self._thread and self._thread.is_alive():
+            return self._thread
+        self._thread = threading.Thread(target=self._run, name="say-pilot-cloud-relay", daemon=True)
+        self._thread.start()
+        return self._thread
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def _hub_cfg(self) -> HubConfig:
+        current = getattr(self.hub, "cfg", None)
+        return current if isinstance(current, HubConfig) else self.cfg
+
+    def _list_projects(self, workspace: Path) -> list[str]:
+        key = str(workspace)
+        current = time.monotonic()
+        if self._projects_cache and self._projects_cache[0] == key and current - self._projects_cache[1] < 30.0:
+            return list(self._projects_cache[2])
+        try:
+            names = sorted(
+                item.name
+                for item in workspace.iterdir()
+                if item.is_dir() and not item.name.startswith(".")
+            )[:80]
+        except OSError:
+            names = []
+        self._projects_cache = (key, current, names)
+        return list(names)
+
+    def _status(self) -> dict[str, Any]:
+        cfg = self._hub_cfg()
+        state = read_json(brain_state_path(cfg.state_dir))
+        matches_session = (
+            state.get("agent") == cfg.agent
+            and state.get("project") == str(cfg.project)
+        )
+        return {
+            "host_id": self.cfg.host_id,
+            "host_name": self.cfg.host_name,
+            "agent": cfg.agent,
+            "brain_model": cfg.brain_model,
+            "project": Path(str(cfg.project)).name,
+            "project_path": str(cfg.project),
+            "workspace": str(cfg.workspace),
+            "projects": self._list_projects(Path(cfg.workspace)),
+            "busy": bool(getattr(self.hub, "busy", False)),
+            "conversation_id": str(state.get("conversation_id") or "") if matches_session else "",
+        }
+
+    def _import_once(self) -> None:
+        if self._imported or time.monotonic() - self._last_import_attempt < 30.0:
+            return
+        self._last_import_attempt = time.monotonic()
+        snapshot = conversations.list_conversations(self.cfg.state_dir, limit=50)
+        items: list[dict[str, Any]] = []
+        for summary in snapshot.get("conversations", []):
+            conversation = conversations.get_conversation(self.cfg.state_dir, str(summary.get("id") or ""))
+            if conversation:
+                items.append(conversation)
+        if not items:
+            self._imported = True
+            return
+        result = self.client.import_conversations(
+            items,
+            host_id=self.cfg.host_id,
+            host_name=self.cfg.host_name,
+            active_id=str(snapshot.get("active_id") or ""),
+        )
+        if result.get("ok"):
+            self._imported = True
+
+    def _handle_job(self, job: dict[str, Any]) -> None:
+        job_id = str(job.get("id") or "")
+        if not job_id:
+            return
+        kind = str(job.get("kind") or "")
+        if kind == "reset":
+            try:
+                self.hub.reset_session()
+                self.client.result({"job_id": job_id, "ok": True, "message": "已开启新对话。"})
+            except Exception as exc:  # noqa: BLE001
+                self.client.result({"job_id": job_id, "ok": False, "error": type(exc).__name__, "message": str(exc)})
+            return
+        if kind == "delete":
+            conversation_id = str(job.get("conversation_id") or "")
+            try:
+                deleted = conversations.delete_conversation(self.cfg.state_dir, conversation_id)
+                self.client.result({
+                    "job_id": job_id,
+                    "ok": True,
+                    "deleted": bool(deleted),
+                    "message": "会话已删除。" if deleted else "本机没有这个会话，已完成同步。",
+                })
+            except Exception as exc:  # noqa: BLE001
+                self.client.result({
+                    "job_id": job_id,
+                    "ok": False,
+                    "error": type(exc).__name__,
+                    "message": str(exc),
+                })
+            return
+        if kind == "settings":
+            apply_settings = getattr(self.hub, "apply_settings", None)
+            if not callable(apply_settings):
+                self.client.result({
+                    "job_id": job_id,
+                    "ok": False,
+                    "error": "SETTINGS_UNSUPPORTED",
+                    "message": "当前大脑不支持在线修改设置。",
+                })
+                return
+            kwargs: dict[str, Any] = {}
+            for key in ("agent", "brain_model", "workspace", "project"):
+                if key in job:
+                    kwargs[key] = job[key]
+            try:
+                applied = apply_settings(**kwargs)
+            except Exception as exc:  # noqa: BLE001
+                applied = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+            ok = bool(applied.get("ok"))
+            settings = applied.get("settings") if isinstance(applied.get("settings"), dict) else {}
+            self.client.result({
+                "job_id": job_id,
+                "ok": ok,
+                "error": "" if ok else str(applied.get("error") or "SETTINGS_FAILED"),
+                "message": _format_settings(settings) if ok else str(applied.get("message") or "应用设置失败。"),
+                "settings": settings,
+                "new_session": bool(applied.get("new_session")),
+            })
+            return
+        try:
+            result = self.hub.ask(
+                str(job.get("text") or ""),
+                source=str(job.get("source") or "web"),
+                sync=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+        self.client.result({
+            "job_id": job_id,
+            "ok": bool(result.get("ok")),
+            "answer": str(result.get("answer") or ""),
+            "error": str(result.get("error") or ""),
+            "message": str(result.get("message") or ""),
+            "conversation_id": str(result.get("conversation_id") or ""),
+        })
+
+    def _drain_outbox(self) -> None:
+        if not (self.cfg.cloud_url and self.cfg.cloud_token):
+            return
+        current = time.monotonic()
+        if current - self._last_outbox_attempt < 5.0:
+            return
+        self._last_outbox_attempt = current
+        with _OUTBOX_LOCK:
+            pending = _read_outbox(self.cfg)
+        if not pending:
+            return
+        delivered: set[str] = set()
+        for payload in pending:
+            try:
+                result = self.client.exchange(payload)
+            except Exception:  # noqa: BLE001
+                break
+            if not result.get("ok"):
+                break
+            exchange_id = str(payload.get("exchange_id") or "")
+            if exchange_id:
+                delivered.add(exchange_id)
+        if not delivered:
+            return
+        with _OUTBOX_LOCK:
+            remaining = [
+                item
+                for item in _read_outbox(self.cfg)
+                if str(item.get("exchange_id") or "") not in delivered
+            ]
+            _write_outbox(self.cfg, remaining)
+
+    def _drain_deletes(self) -> None:
+        if not (self.cfg.cloud_url and self.cfg.cloud_token):
+            return
+        current = time.monotonic()
+        if current - self._last_delete_attempt < 5.0:
+            return
+        self._last_delete_attempt = current
+        drain_pending_deletes(self._hub_cfg())
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._drain_outbox()
+                self._drain_deletes()
+                self._import_once()
+                response = self.client.poll(self._status())
+                if not response.get("ok"):
+                    self._stop.wait(2.0)
+                    continue
+                job = response.get("job")
+                if job:
+                    self._handle_job(job)
+                else:
+                    self._stop.wait(0.8)
+            except Exception:  # noqa: BLE001
+                self._stop.wait(2.0)
+
+
+__all__ = [
+    "CloudClient",
+    "CloudRelay",
+    "OUTBOX_LIMIT",
+    "drain_pending_deletes",
+    "sync_delete",
+    "sync_exchange",
+]

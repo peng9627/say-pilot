@@ -1,0 +1,25 @@
+{
+  "name": "say-pilot-hub",
+  "main": "src/index.js",
+  "compatibility_date": "2026-08-01",
+  "routes": [
+    {
+      "pattern": "say-pilot.883848.xyz",
+      "custom_domain": true
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "HUB_CENTER",
+        "class_name": "HubCenterDurableObject"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["HubCenterDurableObject"]
+    }
+  ]
+}

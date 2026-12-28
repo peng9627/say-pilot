@@ -18,6 +18,10 @@ shots/
 # 临时脚本
 .scratch/
 
+# Cloudflare 本地调试
+cloudflare/.wrangler/
+cloudflare/.dev.vars
+
 # 真机诊断产物（截图与一次性探针脚本，不入库）
 artifacts/
 

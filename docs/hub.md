@@ -1,0 +1,223 @@
+# 独立 Hub 模式
+
+say-pilot hub 是一个独立桌面入口：本机悬浮窗语音、命令行、网页和 Telegram 都连接到同一个配置好的默认「大脑」agent（Codex 或 Claude），由它通过 MCP 工具把任务分配给不同项目里的 Codex / Claude 并行执行。正式网页和 Telegram webhook 发布在 Cloudflare Worker 上，本机 App 通过 `CloudRelay` 轮询任务并回传结果；接入时不需要在 Codex 或 Claude 会话里安装 say-pilot 技能或插件：大脑和 worker 启动时都会自动注入 say-pilot 的 34 个桌面与手机控制工具，`skills/say-pilot/SKILL.md` 只是给宿主模型的使用指引。项目和任务不需要单独的列表界面，直接问大脑即可；网页只保留与大脑的聊天记录列表（带来源，可回看历史会话）。多台电脑同时启动时，网页和 Telegram 都可以选择目标电脑，并切换该电脑的大脑 agent、模型、工作区和项目。
+
+## 工作方式
+
+```text
+浏览器 / Telegram
+        ↓ HTTPS
+Cloudflare Worker（登录、网页、Telegram webhook、会话历史、任务队列）
+        ↕ /agent/poll、/agent/result
+本机 say-pilot-hub App（CloudRelay + HubBrain）
+        ↓ MCP stdio（9 个 hub_* 协调工具 + 34 个 say_pilot 桌面/手机工具）
+                 任务状态与 runner 进程
+                    ↙              ↘
+              Codex CLI         Claude CLI
+           （注入 say_pilot）  （注入 say_pilot）
+               项目 A             项目 B
+
+本机悬浮窗语音 / 命令行 ask ──→ HubBrain，并通过 /agent/exchange 同步聊天记录
+```
+
+大脑每次启动时通过命令行参数注入 `say_pilot_hub`（9 个协调工具）和 `say_pilot`（34 个桌面与手机工具）两个 MCP 服务，会话记录保存在状态目录的 `brain.json` 里，按「agent + 项目」续聊；续聊发现旧会话丢失时会自动新建一次。Codex 大脑以只读沙箱运行，Claude 大脑使用 `dontAsk` 权限并放行 9 个 hub 工具与 34 个 say_pilot 工具；两者都可以直接操作本机界面或手机，也可以把独立任务分配给 worker。
+
+真正动手的是 runner 进程拉起的 worker CLI：Codex 默认 `workspace-write` 沙箱，Claude 默认 `auto`（`--dangerously-skip-permissions`），可在配置里收紧或调整。无论大脑还是 worker、新会话还是续聊，启动时都会注入 `say_pilot` MCP 服务（34 个桌面与手机工具），所以 worker 不需要另外安装技能或插件也能控制电脑和手机；Claude 在更严格的 permission mode（如 `plan`）下，工具调用会按该模式的权限规则受限。启动任务不会阻塞大脑，多个任务可以同时运行，数量受 `SAY_PILOT_HUB_MAX_CONCURRENT` 限制。
+
+## 配置
+
+配置文件位置：
+
+- macOS / Linux：`~/.config/say-pilot/say-pilot.conf`
+- Windows：`%APPDATA%\say-pilot\say-pilot.conf`
+- 可用 `SAY_PILOT_CONFIG` 环境变量指向其他文件
+
+同名环境变量优先于配置文件。配置键与语音设置共用这份文件。
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `SAY_PILOT_HUB_AGENT` | `codex` | 默认大脑，`codex` 或 `claude` |
+| `SAY_PILOT_HUB_BRAIN_MODEL` | 空 | 大脑使用的模型，留空用 CLI 默认；Codex 传 `-m`，Claude 传 `--model` |
+| `SAY_PILOT_HUB_WORKSPACE` | `~/IdeaProjects`（不存在时为用户目录） | 工作区根目录；大脑默认在这里运行（未单独设置 `SAY_PILOT_HUB_PROJECT` 时），也是项目列表的基准 |
+| `SAY_PILOT_HUB_PROJECT` | 等于工作区 | 默认项目；相对路径按工作区解析 |
+| `SAY_PILOT_HUB_STATE_DIR` | 配置文件同级的 `hub/` | 大脑会话、任务与聊天记录保存目录 |
+| `SAY_PILOT_HUB_CODEX_BIN` | 自动探测 | 指定 Codex CLI 路径 |
+| `SAY_PILOT_HUB_CLAUDE_BIN` | 自动探测 | 指定 Claude CLI 路径 |
+| `SAY_PILOT_HUB_CODEX_SANDBOX` | `workspace-write` | worker 的 Codex 沙箱：`read-only` / `workspace-write` / `danger-full-access` |
+| `SAY_PILOT_HUB_CLAUDE_PERMISSION_MODE` | `auto` | worker 的 Claude 权限：`auto`（跳过确认）、`acceptEdits`、`bypassPermissions`、`manual`、`dontAsk`、`plan` |
+| `SAY_PILOT_HUB_MAX_CONCURRENT` | `4` | 同时运行的任务上限，范围 1–16 |
+| `SAY_PILOT_HUB_BRAIN_TIMEOUT` | `600` | 大脑单次回复超时（秒），范围 5–7200 |
+| `SAY_PILOT_HUB_HOST_ID` | 主机名规范化后的值 | 这台电脑在网页和 Telegram 里的唯一标识，只允许字母、数字、`_` 和 `-`，最长 48 个字符 |
+| `SAY_PILOT_HUB_HOST_NAME` | 本机主机名 | 网页电脑下拉框和 Telegram `/hosts` 里显示的名字 |
+| `SAY_PILOT_HUB_CLOUD_URL` | 空 | Cloudflare Worker 公网地址，例如 `https://say-pilot.883848.xyz`；配置后网页和 Telegram 使用云端入口 |
+| `SAY_PILOT_HUB_CLOUD_TOKEN` | 空 | 本机 App 调用 Worker 的 Bearer token，对应 Worker secret `CENTER_AGENT_TOKEN` |
+| `SAY_PILOT_HUB_WEB_HOST` | `127.0.0.1` | 网页监听地址 |
+| `SAY_PILOT_HUB_WEB_PORT` | `8765` | 网页监听端口 |
+| `SAY_PILOT_HUB_WEB_USERS` | 空 | 网页登录账号，格式 `用户名:密码`，多个用逗号分隔；留空则不启用网页 |
+| `SAY_PILOT_HUB_WEB_SECRET` | 空 | 登录 cookie 的签名密钥；配置后重启仍保持登录，留空则每次启动重新生成临时密钥 |
+| `SAY_PILOT_HUB_TELEGRAM_TOKEN` | 空 | Telegram bot token；留空则不启用 Telegram |
+| `SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS` | 空 | 允许访问的 Telegram 数字用户 id，多个用逗号或空格分隔；启用 Telegram 时必填 |
+| `SAY_PILOT_HUB_TELEGRAM_PROXY` | 空 | 访问 Telegram API 的 HTTP/HTTPS 代理，例如 `http://127.0.0.1:7890` |
+
+一份最小配置示例：
+
+```ini
+SAY_PILOT_HUB_AGENT = "codex"
+SAY_PILOT_HUB_BRAIN_MODEL = ""
+SAY_PILOT_HUB_WORKSPACE = "/Users/you/IdeaProjects"
+SAY_PILOT_HUB_PROJECT = "my-app"
+SAY_PILOT_HUB_MAX_CONCURRENT = "4"
+SAY_PILOT_HUB_CLOUD_URL = "https://say-pilot.883848.xyz"
+SAY_PILOT_HUB_CLOUD_TOKEN = "和 Worker 的 CENTER_AGENT_TOKEN 相同"
+```
+
+`SAY_PILOT_HUB_BRAIN_MODEL` 留空时使用 CLI 自己的默认模型，填入模型名后大脑每次启动都会带上它（如 Codex 的 `gpt-5-codex`、Claude 的 `claude-sonnet-4-5`）。`SAY_PILOT_HUB_WORKSPACE` 设置大脑默认工作区，`SAY_PILOT_HUB_PROJECT` 可指定默认项目。要使用正式网页入口，配置 `SAY_PILOT_HUB_CLOUD_URL` 与 `SAY_PILOT_HUB_CLOUD_TOKEN`；本机调试仍可追加 `SAY_PILOT_HUB_WEB_USERS = "admin:换成你的密码"` 和 `SAY_PILOT_HUB_TELEGRAM_TOKEN` 等本地入口配置。运行 `say-pilot-hub check` 会检查配置、CLI、语音依赖与入口状态，输出不包含密钥。
+
+## 使用
+
+### 语音悬浮窗
+
+```bash
+say-pilot-hub            # 等价于 say-pilot-hub widget
+```
+
+悬浮窗支持开始 / 暂停连续语音聆听并显示转写与回复，默认朗读回复；来自网页、Telegram 和命令行的新往来也会实时显示在悬浮窗里。点底部“历史”会打开本地历史会话窗口，可按来源查看全部会话并删除（删除会同时同步到云端）。`widget` 会自动启动已经配置好的网页与 Telegram 入口，可用 `--no-web`、`--no-telegram` 分别关闭，也可用 `--agent`、`--project` 临时覆盖默认大脑与项目。
+
+### 网页与 Telegram
+
+正式入口是 Cloudflare Worker：浏览器打开部署后的 Worker 地址（当前为 `https://say-pilot.883848.xyz/`），登录后直接和大脑对话。页面顶栏的“电脑”下拉框用于在多台已启动的电脑之间切换（选择会记在浏览器里）；点“设置”可以修改所选电脑的大脑 agent（Codex / Claude）、模型、工作区路径和项目，保存后由该电脑的 `CloudRelay` 应用并写入本地配置，之后的消息按新设置执行。切换 agent 或工作区会开启新的大脑上下文，旧会话仍保留在历史里。
+
+页面左侧是聊天记录列表：每条会话和消息都带来源标签（本地语音 / 网页 / Telegram / 命令行），可以只读回看任意历史会话并回到当前对话；列表右侧的“删除”会删除云端记录并通知所属电脑同步删除本地记录。每次“新对话”或大脑会话失效后会自动开启一个新会话。Cloudflare Worker 会把网页和 Telegram 消息排入队列，由本机 App 的 `CloudRelay` 取走交给大脑；本机 App 离线时页面会显示“本机离线”，消息保留在队列里，等本机上线再处理。
+
+Telegram 只有白名单用户的私聊消息会被处理（群聊消息直接忽略）。直接发消息就是交给所选电脑的大脑处理并记入聊天记录（来源为 Telegram），支持的命令：
+
+- `/start`、`/help`：帮助
+- `/hosts`：列出已连接的电脑；`/hosts 序号` 选择电脑
+- `/status`、`/settings`：查看所选电脑的大脑、模型、工作区和项目
+- `/agent`：查看当前 agent；`/agent codex` 或 `/agent claude` 切换大脑（会清空当前模型并开启新上下文）
+- `/model`：查看当前模型；`/model 模型名` 指定模型；`/model default` 恢复 CLI 默认模型
+- `/workspace`：查看工作区；`/workspace /绝对/路径` 切换工作区（新工作区必须在该电脑上存在）
+- `/project`：查看项目；`/project 项目名或路径` 切换项目
+- `/new`：开启新对话，清空大脑续聊会话，历史记录仍保留
+- `/history`：查看当前会话的最近消息（带来源）
+- `/delete 会话ID`：删除会话（云端立即删除，并通知电脑同步删除本地记录）
+
+长回复会按 3900 字符分块发送。设置类命令由 Cloudflare 排入所选电脑的任务队列，电脑上线后应用并在 Telegram 里回执结果；设置会持久化，重启 App 后仍然生效。
+
+桌面悬浮窗、命令行和语音的大脑对话会通过 `HubBrain` 同步到 Worker 的 `conversations`，因此网页聊天列表能看到全部来源：本地语音 / 网页 / Telegram / 命令行。三端共用同一个大脑上下文：无论从哪一端发送，后续在另一端继续发消息都会沿用它；桌面端、网页和 Telegram 里的新往来也会实时出现在另外两端。网络异常时本机会把未送达的往来和删除请求写入状态目录，恢复连接后自动重试。
+
+本机的 `say-pilot-hub web`、`say-pilot-hub telegram`、`say-pilot-hub serve` 仍保留作为调试入口；当配置了 `SAY_PILOT_HUB_CLOUD_URL` 和 `SAY_PILOT_HUB_CLOUD_TOKEN` 时，`widget`/`serve` 会优先启动 CloudRelay，不再启动本机 Telegram 长轮询，避免和 Cloudflare webhook 冲突。
+
+### Cloudflare Worker 部署
+
+`cloudflare/` 是 Worker 项目，包含网页登录、Durable Object 会话存储、任务队列、Telegram webhook 和本机 agent API。首次配置：
+
+```bash
+cd cloudflare
+wrangler secret put WEB_USERS --name say-pilot-hub
+wrangler secret put WEB_SESSION_SECRET --name say-pilot-hub
+wrangler secret put TELEGRAM_BOT_TOKEN --name say-pilot-hub
+wrangler secret put ALLOWED_TELEGRAM_USER_IDS --name say-pilot-hub
+wrangler secret put TELEGRAM_WEBHOOK_SECRET --name say-pilot-hub
+wrangler secret put CENTER_AGENT_TOKEN --name say-pilot-hub
+wrangler deploy
+```
+
+`CENTER_AGENT_TOKEN` 只在本机配置和 Worker secret 中使用，不要写进仓库。`wrangler.jsonc` 已配置自定义域 `say-pilot.883848.xyz`；换账号或换域名时修改 `routes`，然后重新执行 `wrangler deploy`。部署完成后用本机配置中的 token 调用 webhook 设置接口：
+
+```bash
+curl -X POST https://say-pilot.883848.xyz/admin/telegram/set-webhook \
+  -H "Authorization: Bearer <CENTER_AGENT_TOKEN>"
+```
+
+Worker 通过 `getWebhookInfo` 显示 webhook 地址应为 `https://say-pilot.883848.xyz/telegram/webhook`。本机 App 需要保持运行，才能把网页/Telegram 任务交给大脑并回传结果。
+
+### 命令行
+
+```bash
+# 把一句话交给大脑（可加 --agent、--project、--file 音频文件、--speak）
+say-pilot-hub ask "现在有哪些任务在跑"
+
+# 绕过大脑，直接让指定 agent 在项目里执行任务
+say-pilot-hub start --agent claude --project my-app --name 修复登录 "继续完成登录页的校验"
+
+# 查看、续发、取消任务
+say-pilot-hub tasks --all
+say-pilot-hub task t1a2b3c4
+say-pilot-hub message t1a2b3c4 "再补一组测试"
+say-pilot-hub cancel t1a2b3c4
+
+# 以 MCP stdio 运行 say-pilot 桌面与手机工具（Hub 会自动注入，也可单独给其他 MCP 客户端注册）
+say-pilot-hub desktop-mcp
+```
+
+`start` 的 `--agent` 是执行任务的 worker，默认跟随配置里的默认大脑。`message` 只对已经结束且有会话 id 的任务续聊，会沿用原会话重新启动一轮。
+
+### 对大脑说
+
+- 「打开 codex 的 my-app 项目，继续完成登录页」
+- 「同时让 claude 去 api-server 项目检查接口测试」
+- 「看看这两个任务现在什么状态，完成后告诉我结果」
+- 「给 my-app 那个任务追加一句：顺便更新 README」
+- 「取消 api-server 的任务」
+
+## MCP 工具
+
+大脑通过 `say_pilot_hub` 调用以下 9 个协调工具：
+
+| 工具 | 作用 |
+|---|---|
+| `hub_list_agents` | 查看可用 agent 与 CLI、默认配置 |
+| `hub_list_projects` | 列出工作区里的项目目录 |
+| `hub_start_task` | 在指定项目里启动指定 agent 的任务，可连续调用并行启动多个 |
+| `hub_task_status` | 查询单个任务的状态、结果或错误 |
+| `hub_wait_task` | 等待任务结束，单次最多 120 秒，可多次调用 |
+| `hub_list_tasks` | 列出任务，可包含已结束的 |
+| `hub_send_task_message` | 向已结束的任务续发指令（沿用会话） |
+| `hub_cancel_task` | 取消正在运行或排队中的任务 |
+| `hub_task_output` | 查看任务结果与日志尾部 |
+
+项目参数为相对路径时必须在工作区内；绝对路径必须存在。任务状态包括 `queued`、`running`、`done`、`failed`、`cancelled`。
+
+### say_pilot 桌面与手机工具
+
+大脑和 worker 都会自动获得以下 34 个工具（服务名 `say_pilot`），不需要执行安装脚本：
+
+- 桌面与窗口（9）：`permissions`、`list_windows`、`get_ui_tree`、`act`、`quick`、`act_sequence`、`screenshot`、`wait_change`、`register_points`
+- 任务协议与确认（6）：`begin_task`、`task_status`、`finish_task`、`verify_task`、`stop_task`、`confirm_action`
+- Android 手机（13）：`phone_list_devices`、`phone_screenshot`、`phone_start_session`、`phone_send_instruction`、`phone_session_status`、`phone_session_step`、`phone_cancel_session`、`phone_confirm`、`phone_tap`、`phone_swipe`、`phone_input_text`、`phone_nav`、`phone_launch_app`
+- 语音（6）：`voice_listen`、`voice_next`、`voice_speak`、`voice_auto_start`、`voice_auto_stop`、`voice_auto_status`
+
+这些工具由 Hub 启动 Codex / Claude 时通过 `-c mcp_servers.say_pilot...`（Codex）或 `--mcp-config`（Claude）自动注入；`skills/say-pilot/SKILL.md` 只是调用顺序与恢复策略的说明。Hub 的语音悬浮窗直接监听，不依赖 `voice_auto_*` 工具。
+
+## 状态文件
+
+状态目录默认在 `~/.config/say-pilot/hub/`：
+
+- `brain.json`：大脑续聊的 agent、项目、会话 id、轮次与当前聊天会话 id
+- `tasks/<id>.json`：任务状态与结果；同目录的 `.log` 保存原始输出，`.last.txt` 为 Codex 最后一条回复
+- `conversations.json`：聊天会话与消息（含每条消息的来源：`desktop` / `web` / `telegram` / `cli`），最多保留 200 个会话、每个会话最近 1000 条消息
+- `web-chat.json`：旧版网页历史；首次读取时会自动迁移为 `conversations.json` 里一个来源为网页的历史会话，原文件保留不删
+- `brain-settings.json`：从网页或 Telegram 切换后的大脑设置（agent、模型、工作区、项目），启动时自动恢复
+- `cloud-outbox.json`：云端同步失败的往来，带稳定 `exchange_id`，重连后按顺序重试
+- `cloud-deletes.json`：云端删除失败的会话 id，重连后自动重试删除
+
+Cloudflare Worker 的 Durable Object 保存云端会话历史，本机启动时会通过 `/agent/import` 导入本地已有会话；本机产生的每条新往来会通过 `/agent/exchange` 追加到云端。本机状态目录仍是断网时的本地记录。
+
+## 打包
+
+```bash
+.venv/bin/pip install 'say-pilot[package,voice]'
+.venv/bin/python scripts/build_app.py
+```
+
+- macOS：生成 `dist/say-pilot-hub.app` 并打包为 `dist/say-pilot-hub-0.1.0.dmg`
+- Windows：在 Windows 上运行同一脚本，生成单文件 `dist/say-pilot-hub.exe`
+
+打包后的程序直接进入 hub 命令行，双击运行等同于 `widget`。`--skip-build` 可跳过 PyInstaller，只用已有产物生成 DMG。DMG 与 EXE 都包含 `CloudRelay` 与本机大脑实现（仅用标准库），正式网页与 Telegram webhook 由 Cloudflare Worker 提供；语音采集需要安装 `voice` 依赖。
+
+打包产物已内置 `say_pilot.mcp_server`，冻结程序里的 `say-pilot-hub desktop-mcp` 同样可完成 MCP 握手并列出 34 个工具。
+
+## 与旧 tgbot-codex 的关系
+
+旧的 `tgbot-codex` 目录保持不动，可以停用。当前 hub 采用了它的 Cloudflare Worker 中心模式：Worker 负责公网网页、登录、Telegram webhook 和云端会话历史，本机 App 负责大脑与桌面/手机工具。旧的“直接调用 agent + 多项目/会话列表”界面不再需要，网页只保留与大脑的聊天记录。

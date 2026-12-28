@@ -1,0 +1,776 @@
+export const LOGIN_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>say-pilot hub · 登录</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b1220; color: #f3f4f6; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif; padding: 24px; }
+  .card { width: min(380px, 100%); background: #111827; border: 1px solid #374151; border-radius: 16px; padding: 28px; box-shadow: 0 18px 48px rgba(0,0,0,.35); }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  p.sub { margin: 0 0 22px; color: #9ca3af; font-size: 13px; line-height: 1.5; }
+  label { display: block; font-size: 13px; color: #d1d5db; margin: 14px 0 6px; }
+  input { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid #374151; background: #0b1220; color: #f3f4f6; font-size: 15px; outline: none; }
+  input:focus { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37,99,235,.25); }
+  button { width: 100%; margin-top: 20px; padding: 11px; border: 0; border-radius: 10px; background: #2563eb; color: #f3f4f6; font-size: 15px; font-weight: 600; cursor: pointer; }
+  button:hover { background: #1d4ed8; }
+  button:disabled { opacity: .6; cursor: default; }
+  .error { min-height: 20px; margin-top: 12px; color: #fca5a5; font-size: 13px; }
+  .foot { margin-top: 16px; color: #6b7280; font-size: 12px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<form class="card" id="form">
+  <h1>say-pilot hub</h1>
+  <p class="sub">登录后可从任意设备访问本机大脑，网页和 Telegram 共用同一份聊天记录。</p>
+  <label for="username">账号</label>
+  <input id="username" name="username" autocomplete="username" required autofocus>
+  <label for="password">密码</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button id="submit" type="submit">登录</button>
+  <div class="error" id="error" role="alert"></div>
+  <div class="foot">账号由 Cloudflare Worker 的 WEB_USERS 配置提供。</div>
+</form>
+<script>
+  const form = document.getElementById('form');
+  const error = document.getElementById('error');
+  const submit = document.getElementById('submit');
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    error.textContent = '';
+    submit.disabled = true;
+    try {
+      const response = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: document.getElementById('username').value.trim(),
+          password: document.getElementById('password').value,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.ok) { location.href = '/'; return; }
+      error.textContent = data.message || '登录失败，请检查账号密码';
+    } catch (err) {
+      error.textContent = '无法连接服务：' + err.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>`;
+
+export const APP_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>say-pilot hub</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --src-desktop: #c084fc;
+    --src-web: #60a5fa;
+    --src-telegram: #2dd4bf;
+    --src-cli: #9ca3af;
+    --bg: #0b1220;
+    --panel: #111827;
+    --panel-soft: #0d1526;
+    --border: #263244;
+    --text: #f8fafc;
+    --muted: #9ca3af;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .brand { font-weight: 700; font-size: 16px; }
+  .brand-block { min-width: 180px; }
+  .meta { color: var(--muted); font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
+  .spacer { flex: 1; }
+  .header-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .host-picker { display: flex; align-items: center; gap: 6px; color: #d1d5db; font-size: 12px; }
+  select, input { min-height: 40px; padding: 8px 10px; border-radius: 9px; border: 1px solid #374151; background: var(--bg); color: var(--text); font: inherit; outline: none; }
+  select:focus, input:focus { border-color: #60a5fa; box-shadow: 0 0 0 3px rgba(96,165,250,.22); }
+  select:disabled, input:disabled { opacity: .65; }
+  #hostSelect { max-width: 220px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; background: #1f2937; color: #e5e7eb; font-size: 12px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #34d399; }
+  .dot.offline { background: #f59e0b; }
+  .dot.busy { background: #f59e0b; animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  button.ghost { min-height: 40px; background: transparent; border: 1px solid #4b5563; color: #e5e7eb; border-radius: 9px; padding: 7px 11px; cursor: pointer; font: inherit; font-size: 12px; }
+  button.ghost:hover { border-color: #93c5fd; color: #f8fafc; }
+  button.ghost:disabled { opacity: .5; cursor: default; }
+  .shell { flex: 1; min-height: 0; display: flex; }
+  .chat { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .sidebar { width: 284px; flex: none; display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--panel-soft); }
+  .sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .sidebar-title { font-size: 13px; font-weight: 600; color: #e5e7eb; }
+  button.new-chat { min-height: 38px; background: #1d4ed8; border: 0; color: #f8fafc; border-radius: 8px; padding: 6px 12px; cursor: pointer; font-size: 12px; font-weight: 600; }
+  button.new-chat:hover { background: #1e40af; }
+  button.new-chat:disabled { opacity: .55; cursor: default; }
+  .conv-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .conv-empty { padding: 18px 10px; color: var(--muted); font-size: 12px; line-height: 1.6; text-align: center; }
+  div.conv-item { width: 100%; text-align: left; background: transparent; border: 1px solid transparent; border-radius: 10px; padding: 9px 10px; cursor: pointer; color: inherit; font: inherit; display: flex; flex-direction: column; gap: 6px; }
+  div.conv-item:hover { background: var(--panel); border-color: var(--border); }
+  div.conv-item.selected { background: var(--panel); border-color: var(--accent); }
+  div.conv-item:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+  .conv-head { display: flex; align-items: center; gap: 6px; }
+  .conv-title { flex: 1; min-width: 0; font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .conv-tag { flex: none; font-size: 10px; color: #bfdbfe; border: 1px solid #3b82f6; border-radius: 999px; padding: 0 6px; line-height: 1.6; }
+  button.conv-del { flex: none; border: 0; background: transparent; color: #fca5a5; border-radius: 6px; padding: 4px 6px; min-height: 28px; font-size: 11px; cursor: pointer; }
+  button.conv-del:hover { background: #3b1113; color: #fecaca; }
+  button.conv-del:disabled { opacity: .45; cursor: default; }
+  .conv-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--muted); font-size: 11px; }
+  .badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; background: #1f2937; color: #e5e7eb; font-size: 11px; line-height: 1.6; }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--src-cli); }
+  .badge.desktop::before { background: var(--src-desktop); }
+  .badge.web::before { background: var(--src-web); }
+  .badge.telegram::before { background: var(--src-telegram); }
+  .badge.cli::before { background: var(--src-cli); }
+  .history-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 20px; background: #1e1b4b; border-bottom: 1px solid #3730a3; color: #e0e7ff; font-size: 12px; }
+  .history-banner[hidden] { display: none; }
+  main { flex: 1; overflow-y: auto; padding: 20px; }
+  .wrap { width: min(860px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  .bubble { max-width: 82%; padding: 10px 14px; border-radius: 14px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; font-size: 14px; }
+  .bubble.user { align-self: flex-end; background: #1d4ed8; color: #f8fafc; border-bottom-right-radius: 4px; }
+  .bubble.assistant { align-self: flex-start; background: #1f2937; color: var(--text); border-bottom-left-radius: 4px; }
+  .bubble.error { align-self: flex-start; background: #3b1113; color: #fecaca; border: 1px solid #7f1d1d; }
+  .bubble.typing { align-self: flex-start; background: #1f2937; color: #d1d5db; }
+  .bubble-meta { margin-top: 6px; display: flex; align-items: center; gap: 6px; font-size: 11px; color: #d1d5db; }
+  .bubble.user .bubble-meta { justify-content: flex-end; color: #dbeafe; }
+  .bubble.user .badge { background: rgba(255,255,255,.16); color: #f8fafc; }
+  .empty { text-align: center; padding: 56px 16px; color: var(--muted); }
+  .empty h2 { color: var(--text); font-size: 18px; margin: 0 0 8px; }
+  .empty p { margin: 0 0 20px; font-size: 13px; line-height: 1.6; }
+  .samples { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
+  .samples button { background: var(--panel); border: 1px solid #4b5563; color: #e5e7eb; border-radius: 10px; padding: 9px 12px; cursor: pointer; font-size: 13px; text-align: left; max-width: 260px; min-height: 44px; }
+  .samples button:hover { border-color: var(--accent); color: var(--text); }
+  footer { border-top: 1px solid var(--border); background: var(--panel); padding: 14px 20px; }
+  .composer { width: min(860px, 100%); margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }
+  textarea { flex: 1; resize: none; min-height: 44px; max-height: 180px; padding: 10px 12px; border-radius: 12px; border: 1px solid #4b5563; background: var(--bg); color: var(--text); font-family: inherit; font-size: 14px; line-height: 1.45; outline: none; }
+  textarea:focus { border-color: #60a5fa; box-shadow: 0 0 0 3px rgba(96,165,250,.22); }
+  textarea:disabled { opacity: .65; }
+  button.send { height: 44px; padding: 0 18px; border: 0; border-radius: 12px; background: #1d4ed8; color: #f8fafc; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button.send:hover { background: #1e40af; }
+  button.send:disabled { opacity: .55; cursor: default; }
+  .hint { width: min(860px, 100%); margin: 8px auto 0; color: var(--muted); font-size: 11px; }
+  dialog { width: min(540px, calc(100vw - 28px)); border: 1px solid #4b5563; border-radius: 16px; padding: 0; background: var(--panel); color: var(--text); box-shadow: 0 24px 70px rgba(0,0,0,.55); }
+  dialog::backdrop { background: rgba(3,7,18,.78); }
+  .settings-body { padding: 22px; display: flex; flex-direction: column; gap: 14px; }
+  .settings-body h2 { margin: 0; font-size: 18px; }
+  .settings-sub { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field label { font-size: 13px; color: #e5e7eb; }
+  .field .help { color: var(--muted); font-size: 11px; line-height: 1.5; }
+  .field input, .field select { width: 100%; }
+  .settings-status { min-height: 20px; color: #bfdbfe; font-size: 12px; }
+  .settings-error { min-height: 20px; color: #fca5a5; font-size: 12px; }
+  .form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+  .form-actions button { min-height: 40px; }
+  @media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } }
+  @media (max-width: 820px) {
+    .shell { flex-direction: column; }
+    .sidebar { width: 100%; max-height: 176px; border-right: 0; border-bottom: 1px solid var(--border); }
+    .conv-list { flex-direction: row; overflow-x: auto; overflow-y: hidden; }
+    div.conv-item { min-width: 240px; max-width: 260px; flex: none; }
+    .conv-empty { padding: 12px 10px; }
+    .history-banner { padding: 8px 14px; }
+    .brand-block { min-width: 0; }
+  }
+  @media (max-width: 680px) {
+    header { padding: 10px 12px; }
+    .spacer { display: none; }
+    .header-controls { width: 100%; }
+    #hostSelect { max-width: 180px; }
+    main { padding: 14px; }
+    footer { padding: 12px 14px; }
+    .bubble { max-width: 92%; }
+    .meta { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand-block">
+    <div class="brand">say-pilot hub</div>
+    <div class="meta" id="meta">正在读取电脑状态…</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="header-controls">
+    <label class="host-picker" for="hostSelect"><span>电脑</span><select id="hostSelect" aria-label="选择电脑"><option value="">连接中…</option></select></label>
+    <span class="pill"><span class="dot offline" id="dot"></span><span id="status">连接中</span></span>
+    <button class="ghost" id="settingsOpen" type="button">设置</button>
+    <button class="ghost" id="logout" type="button">退出</button>
+  </div>
+</header>
+<div class="shell">
+  <aside class="sidebar" aria-label="聊天记录">
+    <div class="sidebar-head">
+      <span class="sidebar-title">聊天记录</span>
+      <button class="new-chat" id="newChat" type="button">新对话</button>
+    </div>
+    <div class="conv-list" id="convList"></div>
+  </aside>
+  <div class="chat">
+    <div class="history-banner" id="historyBanner" hidden>
+      <span>正在查看历史会话（只读）</span>
+      <button class="ghost" id="backToActive" type="button">回到当前对话</button>
+    </div>
+    <main id="main"><div class="wrap" id="messages"></div></main>
+    <footer>
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="告诉大脑要做什么，例如：让 codex 检查 say-pilot 的测试…"></textarea>
+        <button class="send" id="send" type="button">发送</button>
+      </div>
+      <div class="hint">Enter 发送 · Shift+Enter 换行 · 本地语音、网页和 Telegram 共用当前上下文，并实时同步</div>
+    </footer>
+  </div>
+</div>
+<dialog id="settingsDialog" aria-labelledby="settingsTitle">
+  <form class="settings-body" id="settingsForm">
+    <h2 id="settingsTitle">大脑设置</h2>
+    <p class="settings-sub" id="settingsHost">选择要修改的电脑。</p>
+    <div class="field">
+      <label for="settingAgent">大脑 agent</label>
+      <select id="settingAgent">
+        <option value="codex">Codex</option>
+        <option value="claude">Claude</option>
+      </select>
+      <span class="help">切换 agent 会按新的大脑开启对应上下文。</span>
+    </div>
+    <div class="field">
+      <label for="settingModel">模型</label>
+      <input id="settingModel" type="text" autocomplete="off" placeholder="留空使用该 agent 的默认模型">
+    </div>
+    <div class="field">
+      <label for="settingWorkspace">工作区</label>
+      <input id="settingWorkspace" type="text" autocomplete="off" placeholder="/Users/you/project" required>
+      <span class="help">填写本机可访问的目录绝对路径，也支持 ~。</span>
+    </div>
+    <div class="field">
+      <label for="settingProject">项目</label>
+      <input id="settingProject" type="text" autocomplete="off" list="projectOptions" placeholder="留空则使用工作区目录">
+      <datalist id="projectOptions"></datalist>
+    </div>
+    <div class="settings-status" id="settingsStatus" role="status"></div>
+    <div class="settings-error" id="settingsError" role="alert"></div>
+    <div class="form-actions">
+      <button class="ghost" id="settingsCancel" type="button">取消</button>
+      <button class="send" id="settingsSave" type="submit">保存并应用</button>
+    </div>
+  </form>
+</dialog>
+<script>
+  const messages = document.getElementById('messages');
+  const main = document.getElementById('main');
+  const input = document.getElementById('input');
+  const sendButton = document.getElementById('send');
+  const statusText = document.getElementById('status');
+  const statusDot = document.getElementById('dot');
+  const meta = document.getElementById('meta');
+  const convList = document.getElementById('convList');
+  const newChatButton = document.getElementById('newChat');
+  const historyBanner = document.getElementById('historyBanner');
+  const backButton = document.getElementById('backToActive');
+  const hostSelect = document.getElementById('hostSelect');
+  const settingsOpen = document.getElementById('settingsOpen');
+  const settingsDialog = document.getElementById('settingsDialog');
+  const settingsForm = document.getElementById('settingsForm');
+  const settingsCancel = document.getElementById('settingsCancel');
+  const settingsSave = document.getElementById('settingsSave');
+  const settingsHost = document.getElementById('settingsHost');
+  const settingAgent = document.getElementById('settingAgent');
+  const settingModel = document.getElementById('settingModel');
+  const settingWorkspace = document.getElementById('settingWorkspace');
+  const settingProject = document.getElementById('settingProject');
+  const projectOptions = document.getElementById('projectOptions');
+  const settingsStatus = document.getElementById('settingsStatus');
+  const settingsError = document.getElementById('settingsError');
+
+  const SOURCE_LABELS = { desktop: '本地语音', web: '网页', telegram: 'Telegram', cli: '命令行' };
+  let hosts = [];
+  let hostId = '';
+  let preferredHost = localStorage.getItem('saypilot.host') || '';
+  let currentStatus = null;
+  let busy = false;
+  let settingsSaving = false;
+  let refreshing = false;
+  let activeId = '';
+  let viewingId = '';
+  let conversations = [];
+  let agentOnline = false;
+  let lastHostSignature = '';
+  let lastConversationSignature = '';
+  let lastMessageSignature = '';
+  let settingsProjectInitial = '';
+  let settingsAgentInitial = 'codex';
+
+  function setStatus(text, state) {
+    statusText.textContent = text;
+    statusDot.classList.toggle('busy', state === 'busy');
+    statusDot.classList.toggle('offline', state === 'offline');
+  }
+
+  function scrollToBottom() { main.scrollTop = main.scrollHeight; }
+  function sourceLabel(source) { return SOURCE_LABELS[source] || source || '未知来源'; }
+  function hostLabel(host) { return host ? (host.host_name || host.name || host.host_id || host.id || '未命名电脑') : ''; }
+  function formatTime(ts) {
+    const value = Number(ts || 0);
+    if (!value) return '';
+    const date = new Date(value * 1000);
+    const current = new Date();
+    const pad = (number) => String(number).padStart(2, '0');
+    const clock = pad(date.getHours()) + ':' + pad(date.getMinutes());
+    if (date.toDateString() === current.toDateString()) return clock;
+    const day = (date.getMonth() + 1) + '月' + date.getDate() + '日 ' + clock;
+    if (date.getFullYear() === current.getFullYear()) return day;
+    return date.getFullYear() + '年' + day;
+  }
+  function makeBadge(source) {
+    const span = document.createElement('span');
+    span.className = 'badge ' + (SOURCE_LABELS[source] ? source : 'cli');
+    span.textContent = sourceLabel(source);
+    return span;
+  }
+  function appendMessage(role, text, info) {
+    const empty = messages.querySelector('.empty');
+    if (empty) empty.remove();
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble ' + role;
+    const body = document.createElement('div');
+    body.textContent = text;
+    bubble.appendChild(body);
+    if (info && (info.source || info.at)) {
+      const footer = document.createElement('div');
+      footer.className = 'bubble-meta';
+      if (info.source) footer.appendChild(makeBadge(info.source));
+      const time = formatTime(info.at);
+      if (time) { const stamp = document.createElement('span'); stamp.textContent = time; footer.appendChild(stamp); }
+      if (footer.childNodes.length) bubble.appendChild(footer);
+    }
+    messages.appendChild(bubble);
+    scrollToBottom();
+    return bubble;
+  }
+  function renderEmpty() {
+    if (messages.children.length) return;
+    const box = document.createElement('div');
+    box.className = 'empty';
+    const title = document.createElement('h2');
+    title.textContent = hostId ? '直接说需求，大脑来分配' : '还没有可用的电脑';
+    const sub = document.createElement('p');
+    sub.textContent = hostId
+      ? '网页只负责入口和聊天记录；真正的 Codex / Claude 与桌面工具在所选电脑上执行。'
+      : '在本机启动 say-pilot，等待它连上后再刷新即可。';
+    box.appendChild(title); box.appendChild(sub);
+    if (hostId) {
+      const samples = document.createElement('div');
+      samples.className = 'samples';
+      for (const prompt of ['看看工作区里有哪些项目', '让 codex 检查 say-pilot 的测试并修复失败', '让 claude 审查 say-pilot 当前工作区的改动']) {
+        const button = document.createElement('button');
+        button.type = 'button'; button.textContent = prompt;
+        button.addEventListener('click', () => { input.value = prompt; input.focus(); autoGrow(); });
+        samples.appendChild(button);
+      }
+      box.appendChild(samples);
+    }
+    messages.appendChild(box);
+  }
+  function renderMessages(items) {
+    messages.textContent = '';
+    for (const item of items || []) {
+      if (!item || !item.text) continue;
+      const role = item.role === 'user' ? 'user' : (item.role === 'error' ? 'error' : 'assistant');
+      appendMessage(role, item.text, { source: item.source, at: item.at });
+    }
+    renderEmpty(); scrollToBottom();
+  }
+  function renderConversations() {
+    convList.textContent = '';
+    if (!conversations.length) {
+      const empty = document.createElement('div'); empty.className = 'conv-empty';
+      empty.textContent = hostId ? '还没有聊天记录。发一句话，就会出现在这里。' : '连接电脑后，这里会显示聊天记录。';
+      convList.appendChild(empty); return;
+    }
+    const selectedId = viewingId || activeId;
+    for (const item of conversations) {
+      const row = document.createElement('div');
+      row.className = 'conv-item' + (item.id === selectedId ? ' selected' : '');
+      row.setAttribute('role', 'button');
+      row.setAttribute('tabindex', '0');
+      row.title = item.title || '';
+      const head = document.createElement('div'); head.className = 'conv-head';
+      const title = document.createElement('div'); title.className = 'conv-title'; title.textContent = item.title || '新对话';
+      head.appendChild(title);
+      if (item.id === activeId) { const tag = document.createElement('span'); tag.className = 'conv-tag'; tag.textContent = '当前'; head.appendChild(tag); }
+      const remove = document.createElement('button');
+      remove.type = 'button'; remove.className = 'conv-del'; remove.textContent = '删除'; remove.disabled = busy;
+      remove.title = '删除会话 ' + (item.title || '');
+      remove.setAttribute('aria-label', remove.title);
+      remove.addEventListener('click', (event) => deleteConversation(item, event));
+      head.appendChild(remove);
+      row.appendChild(head);
+      const metaRow = document.createElement('div'); metaRow.className = 'conv-meta';
+      const sources = Array.isArray(item.sources) && item.sources.length ? item.sources : ['desktop'];
+      for (const source of sources) metaRow.appendChild(makeBadge(source));
+      const time = formatTime(item.updated_at);
+      if (time) { const stamp = document.createElement('span'); stamp.textContent = time; metaRow.appendChild(stamp); }
+      const count = document.createElement('span'); count.textContent = (item.message_count || 0) + ' 条'; metaRow.appendChild(count);
+      row.appendChild(metaRow);
+      row.addEventListener('click', () => openConversation(item.id));
+      row.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openConversation(item.id); }
+      });
+      convList.appendChild(row);
+    }
+  }
+  function applyComposerState() {
+    const readonly = !!viewingId;
+    const unavailable = !hostId;
+    historyBanner.hidden = !readonly;
+    input.disabled = readonly || busy || settingsSaving || unavailable;
+    sendButton.disabled = readonly || busy || settingsSaving || unavailable;
+    newChatButton.disabled = busy || settingsSaving || unavailable;
+    hostSelect.disabled = busy || settingsSaving || !hosts.length;
+    settingsOpen.disabled = !hostId || settingsSaving;
+    input.placeholder = unavailable
+      ? '还没有可用的电脑，请先启动本机 App'
+      : readonly
+        ? '正在查看历史会话，点击“回到当前对话”后可继续输入'
+        : '告诉大脑要做什么，例如：让 codex 检查 say-pilot 的测试…';
+  }
+  function autoGrow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px'; }
+  function hostQuery() { return hostId ? '?host=' + encodeURIComponent(hostId) : ''; }
+  async function api(path, options) {
+    const response = await fetch(path, Object.assign({ credentials: 'same-origin' }, options || {}));
+    if (response.status === 401) { location.href = '/'; throw new Error('unauthorized'); }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.message || ('请求失败：' + response.status));
+    return data;
+  }
+  function renderHostOptions() {
+    const signature = JSON.stringify(hosts.map((host) => [host.id, hostLabel(host), !!host.online, host.agent || '', host.project || '']));
+    if (signature === lastHostSignature && hostSelect.querySelectorAll('option').length === Math.max(1, hosts.length)) {
+      hostSelect.value = hostId;
+      return;
+    }
+    lastHostSignature = signature;
+    hostSelect.textContent = '';
+    if (!hosts.length) {
+      const option = document.createElement('option'); option.value = ''; option.textContent = '没有已连接电脑';
+      hostSelect.appendChild(option); hostSelect.disabled = true;
+      return;
+    }
+    for (const host of hosts) {
+      const option = document.createElement('option');
+      option.value = host.id;
+      option.textContent = hostLabel(host) + '（' + (host.online ? '在线' : '离线') + '） · ' + (host.agent || 'codex');
+      hostSelect.appendChild(option);
+    }
+    hostSelect.value = hostId;
+  }
+  async function loadHosts() {
+    const data = await api('/api/hosts');
+    hosts = Array.isArray(data.hosts) ? data.hosts : [];
+    const previous = hostId;
+    let chosen = '';
+    if (hosts.some((host) => host.id === hostId)) chosen = hostId;
+    else if (preferredHost && hosts.some((host) => host.id === preferredHost)) chosen = preferredHost;
+    else if (hosts.length) chosen = (hosts.find((host) => host.online) || hosts[0]).id;
+    hostId = chosen;
+    renderHostOptions();
+    if (previous !== hostId) {
+      viewingId = '';
+      activeId = '';
+      lastConversationSignature = '';
+      lastMessageSignature = '';
+      renderMessages([]);
+    }
+    return previous !== hostId;
+  }
+  async function loadStatus() {
+    const requestedHost = hostId;
+    try {
+      const data = await api('/api/status' + hostQuery());
+      if (requestedHost !== hostId) return;
+      currentStatus = data;
+      agentOnline = !!data.online;
+      if (!data.host_id) {
+        meta.textContent = '还没有电脑连接';
+        meta.title = '';
+        setStatus('没有电脑', 'offline');
+      } else {
+        const parts = ['大脑：' + (data.agent || 'codex'), '模型：' + (data.brain_model || '默认')];
+        if (data.project) parts.push('项目：' + data.project);
+        meta.textContent = parts.join(' · ');
+        meta.title = '工作区：' + (data.workspace || '');
+        if (data.busy || busy) setStatus('思考中', 'busy');
+        else if (!agentOnline) setStatus('离线', 'offline');
+        else setStatus('在线', 'online');
+      }
+      applyComposerState();
+    } catch (err) {
+      if (err.message !== 'unauthorized') setStatus('连接异常', 'offline');
+    }
+  }
+  async function loadConversations(options) {
+    const force = !!(options && options.force);
+    const requestedHost = hostId;
+    const data = await api('/api/conversations' + hostQuery());
+    if (requestedHost !== hostId) return false;
+    activeId = data.active_id || '';
+    conversations = data.conversations || [];
+    if (viewingId && !conversations.some((item) => item.id === viewingId)) viewingId = '';
+    const signature = JSON.stringify({
+      activeId: activeId,
+      items: conversations.map((item) => [item.id, item.title, item.sources, item.updated_at, item.message_count]),
+    });
+    if (force || signature !== lastConversationSignature) {
+      lastConversationSignature = signature;
+      renderConversations();
+      applyComposerState();
+    }
+    return true;
+  }
+  async function loadActiveMessages(options) {
+    const force = !!(options && options.force);
+    if (viewingId) return;
+    if (!activeId) {
+      if (force || lastMessageSignature) { lastMessageSignature = ''; renderMessages([]); }
+      return;
+    }
+    const requestedHost = hostId;
+    const requestedConversation = activeId;
+    try {
+      const data = await api('/api/conversations/' + encodeURIComponent(requestedConversation));
+      if (requestedHost !== hostId || requestedConversation !== activeId || viewingId) return;
+      const items = (data.conversation && data.conversation.messages) || [];
+      const signature = JSON.stringify(items.map((item) => [item.seq, item.role, item.text, item.at, item.source]));
+      if (force || signature !== lastMessageSignature) {
+        lastMessageSignature = signature;
+        renderMessages(items);
+      }
+    } catch (err) {
+      if (force && err.message !== 'unauthorized') renderMessages([]);
+    }
+  }
+  async function refresh(options) {
+    const force = !!(options && options.force);
+    if (refreshing || settingsSaving) return;
+    refreshing = true;
+    try {
+      const hostChanged = await loadHosts();
+      await loadStatus();
+      await loadConversations({ force: force || hostChanged });
+      if (!busy && !viewingId) await loadActiveMessages({ force: force || hostChanged });
+    } catch (err) {
+      if (err.message !== 'unauthorized') setStatus('连接异常', 'offline');
+    } finally {
+      refreshing = false;
+    }
+  }
+  async function showActive() {
+    viewingId = ''; applyComposerState();
+    await loadConversations({ force: true }); await loadActiveMessages({ force: true }); input.focus();
+  }
+  async function openConversation(id) {
+    if (busy) return;
+    if (id === activeId) { await showActive(); return; }
+    try {
+      const data = await api('/api/conversations/' + encodeURIComponent(id));
+      viewingId = id; historyBanner.hidden = false;
+      renderMessages((data.conversation && data.conversation.messages) || []);
+      renderConversations(); applyComposerState();
+    } catch (err) {
+      if (err.message !== 'unauthorized') setStatus('读取失败', 'offline');
+    }
+  }
+  async function deleteConversation(item, event) {
+    event.stopPropagation();
+    if (busy || settingsSaving) return;
+    const name = item.title || '新对话';
+    if (!window.confirm('删除会话“' + name + '”？此操作不可恢复。')) return;
+    try {
+      const data = await api('/api/conversations/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: item.id, host: hostId }),
+      });
+      if (!data.ok) throw new Error(data.message || data.error || '删除失败');
+      if (viewingId === item.id) viewingId = '';
+      if (activeId === item.id) activeId = '';
+      lastConversationSignature = '';
+      lastMessageSignature = '';
+      await loadConversations({ force: true });
+      await loadActiveMessages({ force: true });
+    } catch (err) {
+      if (err.message !== 'unauthorized') window.alert('删除失败：' + err.message);
+    }
+  }
+  async function startNewChat() {
+    if (busy || !hostId) return;
+    newChatButton.disabled = true;
+    try {
+      const data = await api('/api/new', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: hostId }),
+      });
+      if (!data.ok) throw new Error(data.message || data.error || '开启新对话失败');
+      viewingId = ''; activeId = ''; lastConversationSignature = ''; lastMessageSignature = '';
+      renderMessages([]);
+      await loadConversations({ force: true }); applyComposerState();
+      setStatus(agentOnline ? '在线' : '离线', agentOnline ? 'online' : 'offline'); input.focus();
+    } catch (err) {
+      if (err.message !== 'unauthorized') setStatus('操作失败', 'offline');
+    } finally { applyComposerState(); }
+  }
+  function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+  async function pollJob(jobId, onProgress) {
+    const started = Date.now();
+    while (Date.now() - started < 600000) {
+      const data = await api('/api/jobs/' + encodeURIComponent(jobId));
+      const job = data.job || {};
+      if (job.status === 'done') return job.result || {};
+      if (job.status === 'error') throw new Error(job.error || '处理失败');
+      if (typeof onProgress === 'function') onProgress(data);
+      await sleep(600);
+    }
+    throw new Error('等待电脑响应超时');
+  }
+  function openSettings() {
+    if (!hostId) return;
+    const host = hosts.find((item) => item.id === hostId) || currentStatus || {};
+    settingsHost.textContent = '将应用到电脑：' + hostLabel(host);
+    settingAgent.value = host.agent === 'claude' ? 'claude' : 'codex';
+    settingsAgentInitial = settingAgent.value;
+    settingModel.value = host.brain_model || '';
+    settingWorkspace.value = host.workspace || '';
+    const workspacePath = String(host.workspace || '').replace(/\\/+$/, '');
+    const projectPath = String(host.project_path || '').replace(/\\/+$/, '');
+    settingsProjectInitial = projectPath && projectPath !== workspacePath
+      ? projectPath
+      : (projectPath ? '' : String(host.project || ''));
+    settingProject.value = settingsProjectInitial;
+    projectOptions.textContent = '';
+    for (const value of (host.projects || [])) {
+      const option = document.createElement('option'); option.value = value; projectOptions.appendChild(option);
+    }
+    settingsStatus.textContent = '';
+    settingsError.textContent = '';
+    settingsDialog.showModal();
+  }
+  async function saveSettings(event) {
+    event.preventDefault();
+    if (settingsSaving || !hostId) return;
+    const workspace = settingWorkspace.value.trim();
+    if (!workspace) {
+      settingsError.textContent = '请填写工作区路径。';
+      settingWorkspace.focus();
+      return;
+    }
+    settingsSaving = true; settingsSave.disabled = true; settingsCancel.disabled = true;
+    settingsError.textContent = ''; settingsStatus.textContent = '正在提交设置…';
+    applyComposerState();
+    try {
+      const data = await api('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: hostId,
+          agent: settingAgent.value,
+          brain_model: settingModel.value.trim(),
+          workspace: workspace,
+          project: settingProject.value.trim(),
+        }),
+      });
+      if (!data.ok) throw new Error(data.message || data.error || '提交设置失败');
+      settingsStatus.textContent = '等待所选电脑应用设置…';
+      const result = await pollJob(data.job_id, (job) => {
+        settingsStatus.textContent = job.online === false ? '电脑当前离线，设置任务已排队…' : '等待所选电脑应用设置…';
+      });
+      if (!result.ok) throw new Error(result.message || result.error || '应用设置失败');
+      settingsStatus.textContent = result.message || '设置已更新';
+      settingsDialog.close();
+      await refresh({ force: true });
+    } catch (err) {
+      if (err.message !== 'unauthorized') settingsError.textContent = err.message;
+    } finally {
+      settingsSaving = false; settingsSave.disabled = false; settingsCancel.disabled = false;
+      applyComposerState();
+    }
+  }
+  async function send() {
+    const text = input.value.trim();
+    if (!text || busy || viewingId || !hostId) return;
+    busy = true; input.value = ''; autoGrow(); applyComposerState(); renderConversations();
+    appendMessage('user', text, { source: 'web', at: Date.now() / 1000 });
+    const typing = appendMessage('typing', '正在交给所选电脑的大脑…');
+    setStatus('思考中', 'busy');
+    try {
+      const data = await api('/api/ask', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: text, host: hostId }),
+      });
+      if (!data.ok) throw new Error(data.message || data.error || '提交失败');
+      if (data.online === false) typing.firstChild.textContent = '电脑当前离线，消息已排队；上线后会自动处理…';
+      const result = await pollJob(data.job_id, (job) => {
+        const target = typing.firstChild;
+        target.textContent = job.online === false ? '电脑当前离线，消息已排队；上线后会自动处理…' : '大脑思考中…';
+      });
+      typing.remove();
+      if (!result.ok) setStatus('出错', 'offline');
+      else setStatus(agentOnline ? '在线' : '离线', agentOnline ? 'online' : 'offline');
+      if (result.conversation_id) activeId = result.conversation_id;
+      await loadConversations({ force: true }); await loadActiveMessages({ force: true });
+    } catch (err) {
+      typing.remove();
+      if (err.message !== 'unauthorized') { appendMessage('error', '请求失败：' + err.message, { source: 'web', at: Date.now() / 1000 }); setStatus('连接异常', 'offline'); }
+    } finally {
+      busy = false; applyComposerState(); renderConversations(); if (!viewingId) input.focus();
+    }
+  }
+  sendButton.addEventListener('click', send);
+  input.addEventListener('input', autoGrow);
+  input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(); } });
+  document.getElementById('logout').addEventListener('click', async () => { try { await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }); } catch (err) {} location.href = '/'; });
+  newChatButton.addEventListener('click', startNewChat);
+  backButton.addEventListener('click', showActive);
+  hostSelect.addEventListener('change', async () => {
+    if (busy || settingsSaving) { hostSelect.value = hostId; return; }
+    hostId = hostSelect.value;
+    preferredHost = hostId;
+    localStorage.setItem('saypilot.host', hostId);
+    viewingId = ''; activeId = ''; lastConversationSignature = ''; lastMessageSignature = '';
+    renderMessages([]);
+    await refresh({ force: true });
+  });
+  settingsOpen.addEventListener('click', openSettings);
+  settingsCancel.addEventListener('click', () => settingsDialog.close());
+  settingsForm.addEventListener('submit', saveSettings);
+  settingAgent.addEventListener('change', () => {
+    if (settingAgent.value !== settingsAgentInitial) settingModel.value = '';
+  });
+  settingWorkspace.addEventListener('input', () => {
+    if (settingProject.value.trim() === settingsProjectInitial) settingProject.value = '';
+  });
+  settingsDialog.addEventListener('cancel', (event) => { if (settingsSaving) event.preventDefault(); });
+  init();
+  setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+
+  async function init() {
+    applyComposerState();
+    await refresh({ force: true });
+  }
+</script>
+</body>
+</html>`;

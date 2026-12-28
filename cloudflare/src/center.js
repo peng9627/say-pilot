@@ -1,0 +1,1013 @@
+const MAX_CONVERSATIONS = 200;
+const MAX_MESSAGES = 1000;
+const MAX_MESSAGE_CHARS = 20000;
+const MAX_JOBS = 200;
+const MAX_TELEGRAM_UPDATES = 200;
+const MAX_EXCHANGE_IDS = 500;
+const MAX_HOSTS = 50;
+const MAX_DELETED_IDS = 500;
+const MAX_HISTORY_MESSAGES = 30;
+const ONLINE_WINDOW_SECONDS = 45;
+const SOURCES = new Set(["desktop", "web", "telegram", "cli"]);
+const SOURCE_LABELS = Object.freeze({
+  desktop: "本地语音",
+  web: "网页",
+  telegram: "Telegram",
+  cli: "命令行",
+});
+
+function nowSeconds() {
+  return Math.floor(Date.now() / 1000);
+}
+
+function newId(prefix) {
+  return `${prefix}${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+}
+
+function validId(value) {
+  return /^[A-Za-z0-9_-]{1,48}$/.test(String(value || ""));
+}
+
+function normalizeSource(value) {
+  const source = String(value || "").trim().toLowerCase();
+  return SOURCES.has(source) ? source : "desktop";
+}
+
+function titleFrom(text) {
+  const value = String(text || "").replace(/\s+/g, " ").trim();
+  return value ? (value.length > 40 ? `${value.slice(0, 40).trim()}…` : value) : "新对话";
+}
+
+function clampText(value, limit = MAX_MESSAGE_CHARS) {
+  return String(value || "").trim().slice(0, limit);
+}
+
+function hostFromStatus(agent) {
+  const source = agent && typeof agent === "object" ? agent : {};
+  const rawId = String(source.host_id || "").trim().replace(/[^A-Za-z0-9_-]/g, "-").replace(/^-+|-+$/g, "");
+  const id = rawId.slice(0, 48) || "default";
+  const name = String(source.host_name || "").trim().slice(0, 80) || id;
+  const projects = Array.isArray(source.projects)
+    ? source.projects.slice(0, 80).map((value) => String(value || "").trim().slice(0, 120)).filter(Boolean)
+    : [];
+  return {
+    id,
+    name,
+    agent: String(source.agent || "codex").slice(0, 20),
+    brain_model: String(source.brain_model || "").slice(0, 120),
+    project: String(source.project || "").slice(0, 200),
+    project_path: String(source.project_path || "").slice(0, 500),
+    workspace: String(source.workspace || "").slice(0, 500),
+    projects,
+    busy: !!source.busy,
+    conversation_id: String(source.conversation_id || "").slice(0, 48),
+    last_seen: nowSeconds(),
+  };
+}
+
+function exchangeBroadcastText(meta, hostId, source, userText, answer, error) {
+  const host = (meta.hosts || []).find((item) => item.id === hostId);
+  const hostName = (host && host.name) || hostId || "本机";
+  const label = SOURCE_LABELS[source] || source || "未知来源";
+  const lines = [`[${hostName} · ${label}]`];
+  const question = clampText(userText);
+  if (question) lines.push(`你：${question}`);
+  const reply = clampText(answer);
+  const failure = clampText(error);
+  if (reply) lines.push(`大脑：${reply}`);
+  else if (failure) lines.push(`错误：${failure}`);
+  return lines.join("\n");
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+function defaultMeta() {
+  return {
+    version: 2,
+    hosts: [],
+    active_by_host: {},
+    conversations: [],
+    jobs: [],
+    telegram_updates: [],
+    exchange_ids: [],
+    telegram_hosts: {},
+    deleted_ids: [],
+  };
+}
+
+function convKey(id) {
+  return `conv:${id}`;
+}
+
+function msgKey(id, seq) {
+  return `msg:${id}:${String(seq).padStart(8, "0")}`;
+}
+
+function jobKey(id) {
+  return `job:${id}`;
+}
+
+export class HubCenterDurableObject {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    this.storage = state.storage;
+    this.storageMutex = Promise.resolve();
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    let body = {};
+    if (request.method !== "GET") {
+      body = await request.json().catch(() => ({}));
+      if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
+    }
+    if (path === "/internal/status") return json(await this.status(body));
+    if (path === "/internal/hosts") return json(await this.hosts());
+    if (path === "/internal/conversations") return json(await this.conversations(body));
+    if (path === "/internal/conversation") return json(await this.conversation(body));
+    if (path === "/internal/new") return json(await this.newConversation(body));
+    if (path === "/internal/ask") return json(await this.ask(body));
+    if (path === "/internal/job") return json(await this.job(body));
+    if (path === "/internal/poll") return json(await this.poll(body));
+    if (path === "/internal/result") return json(await this.result(body));
+    if (path === "/internal/exchange") return json(await this.exchange(body));
+    if (path === "/internal/import") return json(await this.importConversations(body));
+    if (path === "/internal/delete") return json(await this.deleteConversation(body));
+    if (path === "/internal/settings") return json(await this.settings(body));
+    if (path === "/internal/history") return json(await this.history(body));
+    if (path === "/internal/telegram/state") return json(await this.telegramState(body));
+    if (path === "/internal/telegram/select-host") return json(await this.selectTelegramHost(body));
+    return json({ ok: false, error: "NOT_FOUND" }, 404);
+  }
+
+  async _readMeta() {
+    const stored = await this.storage.get("meta");
+    if (!stored || typeof stored !== "object") return defaultMeta();
+    const meta = {
+      ...defaultMeta(),
+      ...stored,
+      conversations: Array.isArray(stored.conversations) ? stored.conversations : [],
+      jobs: Array.isArray(stored.jobs) ? stored.jobs : [],
+      telegram_updates: Array.isArray(stored.telegram_updates) ? stored.telegram_updates : [],
+      exchange_ids: Array.isArray(stored.exchange_ids) ? stored.exchange_ids : [],
+      hosts: Array.isArray(stored.hosts) ? stored.hosts : [],
+      active_by_host:
+        stored.active_by_host && typeof stored.active_by_host === "object" && !Array.isArray(stored.active_by_host)
+          ? stored.active_by_host
+          : {},
+      telegram_hosts:
+        stored.telegram_hosts && typeof stored.telegram_hosts === "object" && !Array.isArray(stored.telegram_hosts)
+          ? stored.telegram_hosts
+          : {},
+      deleted_ids: Array.isArray(stored.deleted_ids) ? stored.deleted_ids : [],
+    };
+    meta.legacy =
+      !Array.isArray(stored.hosts) &&
+      !!(stored.agent || stored.active_id || (Array.isArray(stored.conversations) && stored.conversations.length));
+    return meta;
+  }
+
+  async _mutate(mutator) {
+    const run = this.storageMutex.then(async () => {
+      const meta = await this._readMeta();
+      const result = await mutator(meta);
+      await this.storage.put("meta", meta);
+      return result;
+    });
+    this.storageMutex = run.catch(() => {});
+    return run;
+  }
+
+  _normalizeHostId(value) {
+    const raw = String(value || "").trim().replace(/[^A-Za-z0-9_-]/g, "-").replace(/^-+|-+$/g, "");
+    return raw.slice(0, 48);
+  }
+
+  _hostOnline(host) {
+    const lastSeen = Number(host?.last_seen || 0);
+    return lastSeen > 0 && nowSeconds() - lastSeen <= ONLINE_WINDOW_SECONDS;
+  }
+
+  _hostView(host) {
+    if (!host || typeof host !== "object") return null;
+    return {
+      id: host.id,
+      host_id: host.id,
+      name: host.name || host.id,
+      host_name: host.name || host.id,
+      online: this._hostOnline(host),
+      agent: host.agent || "codex",
+      brain_model: host.brain_model || "",
+      project: host.project || "",
+      project_path: host.project_path || "",
+      workspace: host.workspace || "",
+      projects: Array.isArray(host.projects) ? [...host.projects] : [],
+      busy: !!host.busy,
+      conversation_id: host.conversation_id || "",
+      last_seen: Number(host.last_seen || 0),
+    };
+  }
+
+  _hosts(meta) {
+    return [...(meta.hosts || [])].sort(
+      (a, b) =>
+        Number(this._hostOnline(b)) - Number(this._hostOnline(a)) ||
+        Number(b.last_seen || 0) - Number(a.last_seen || 0),
+    );
+  }
+
+  _findHost(meta, id) {
+    return (meta.hosts || []).find((host) => host && host.id === id) || null;
+  }
+
+  _resolveHostId(meta, body = {}) {
+    const explicit = this._normalizeHostId(body.host_id || body.host || "");
+    if (explicit) return this._findHost(meta, explicit) ? explicit : "";
+    const telegramUser = String(body.telegram_user_id || body.user_id || "").trim();
+    if (telegramUser) {
+      const selected = this._normalizeHostId(meta.telegram_hosts?.[telegramUser] || "");
+      if (selected && this._findHost(meta, selected)) return selected;
+      const online = this._hosts(meta).filter((host) => this._hostOnline(host));
+      if (online.length === 1) return online[0].id;
+      if ((meta.hosts || []).length === 1) return meta.hosts[0].id;
+      return "";
+    }
+    return this._hosts(meta)[0]?.id || "";
+  }
+
+  _noHostMessage(meta) {
+    return (meta.hosts || []).length
+      ? "还没有选择电脑，请先发送 /hosts 选择。"
+      : "没有可用电脑，请先启动本机 App，再发送 /hosts 查看。";
+  }
+
+  _pruneHosts(meta) {
+    if (!Array.isArray(meta.hosts) || meta.hosts.length <= MAX_HOSTS) return;
+    const keep = new Set([
+      ...Object.keys(meta.active_by_host || {}),
+      ...Object.values(meta.telegram_hosts || {}).map((value) => String(value || "")),
+    ]);
+    const ordered = [...meta.hosts].sort((a, b) => Number(b.last_seen || 0) - Number(a.last_seen || 0));
+    const kept = [];
+    for (const host of ordered) {
+      if (kept.length < MAX_HOSTS || keep.has(host.id)) kept.push(host);
+    }
+    meta.hosts = kept;
+    for (const userId of Object.keys(meta.telegram_hosts || {})) {
+      if (!this._findHost(meta, meta.telegram_hosts[userId])) delete meta.telegram_hosts[userId];
+    }
+  }
+
+  _pruneMeta(meta) {
+    if (meta.conversations.length > MAX_CONVERSATIONS) {
+      const keep = new Set(Object.values(meta.active_by_host || {}));
+      const sorted = [...meta.conversations].sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+      const kept = [];
+      for (const item of sorted) {
+        if (kept.length < MAX_CONVERSATIONS || keep.has(item.id)) kept.push(item);
+      }
+      meta.conversations = kept;
+    }
+    if (meta.jobs.length > MAX_JOBS) meta.jobs = meta.jobs.slice(-MAX_JOBS);
+    if (meta.telegram_updates.length > MAX_TELEGRAM_UPDATES) {
+      meta.telegram_updates = meta.telegram_updates.slice(-MAX_TELEGRAM_UPDATES);
+    }
+    if (meta.exchange_ids.length > MAX_EXCHANGE_IDS) {
+      meta.exchange_ids = meta.exchange_ids.slice(-MAX_EXCHANGE_IDS);
+    }
+    if (meta.deleted_ids.length > MAX_DELETED_IDS) {
+      meta.deleted_ids = meta.deleted_ids.slice(-MAX_DELETED_IDS);
+    }
+    this._pruneHosts(meta);
+  }
+
+  async _getConversationRecord(id) {
+    if (!validId(id)) return null;
+    const record = await this.storage.get(convKey(id));
+    if (!record || typeof record !== "object") return null;
+    const listed = await this.storage.list({ prefix: "msg:" + id + ":", limit: MAX_MESSAGES });
+    const messages = [...listed.values()].sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0));
+    return { ...record, messages };
+  }
+
+  _rememberHostIdentity(meta, hostId, hostName) {
+    const id = this._normalizeHostId(hostId);
+    if (!id) return "";
+    const cleanName = String(hostName || "").trim().slice(0, 80);
+    let host = this._findHost(meta, id);
+    if (!host) {
+      host = {
+        id,
+        name: cleanName || id,
+        agent: "codex",
+        brain_model: "",
+        project: "",
+        project_path: "",
+        workspace: "",
+        projects: [],
+        busy: false,
+        conversation_id: "",
+        last_seen: 0,
+      };
+      meta.hosts.push(host);
+    } else if (cleanName) {
+      host.name = cleanName;
+    }
+    this._pruneHosts(meta);
+    return id;
+  }
+
+  _upsertHost(meta, incoming) {
+    if (!incoming || !incoming.id) return;
+    const index = meta.hosts.findIndex((host) => host && host.id === incoming.id);
+    if (index >= 0) {
+      const existing = meta.hosts[index];
+      const merged = { ...existing, ...incoming };
+      if ((!incoming.name || incoming.name === incoming.id) && existing.name && existing.name !== existing.id) {
+        merged.name = existing.name;
+      }
+      meta.hosts[index] = merged;
+    } else {
+      meta.hosts.push(incoming);
+    }
+    this._pruneHosts(meta);
+  }
+
+  async _assignHostToUnowned(meta, hostId) {
+    if (!hostId) return;
+    for (const summary of meta.conversations) {
+      if (!summary || summary.host_id) continue;
+      summary.host_id = hostId;
+      const record = await this.storage.get(convKey(String(summary.id || "")));
+      if (record && typeof record === "object" && !record.host_id) {
+        record.host_id = hostId;
+        await this.storage.put(convKey(String(summary.id || "")), record);
+      }
+    }
+    for (const jobId of meta.jobs) {
+      if (!validId(jobId)) continue;
+      const job = await this.storage.get(jobKey(jobId));
+      if (job && typeof job === "object" && !job.host_id) {
+        job.host_id = hostId;
+        await this.storage.put(jobKey(jobId), job);
+      }
+    }
+  }
+
+  async _appendExchange(meta, hostId, conversationId, source, userText, answer, error, atUser, atReply) {
+    const normalizedSource = normalizeSource(source);
+    const content = clampText(userText);
+    if (!content) return conversationId;
+    let id = validId(conversationId) ? String(conversationId) : newId("c");
+    let record = await this.storage.get(convKey(id));
+    let ownerId = "";
+    if (record && typeof record === "object" && validId(record.host_id)) ownerId = String(record.host_id);
+    if (!ownerId) ownerId = this._normalizeHostId(hostId);
+    if (!ownerId) ownerId = this._hosts(meta)[0]?.id || "default";
+    const now = nowSeconds();
+    if (!record || typeof record !== "object") {
+      record = {
+        id,
+        host_id: ownerId,
+        title: titleFrom(content),
+        sources: [],
+        created_at: Number(atUser || now),
+        updated_at: Number(atReply || atUser || now),
+        next_seq: 0,
+        message_count: 0,
+      };
+    } else if (!record.host_id) {
+      record.host_id = ownerId;
+    }
+    const sequence = Number(record.next_seq || 0);
+    await this.storage.put(msgKey(id, sequence), {
+      seq: sequence,
+      role: "user",
+      text: content,
+      at: Number(atUser || now),
+      source: normalizedSource,
+    });
+    record.next_seq = sequence + 1;
+    record.message_count = Number(record.message_count || 0) + 1;
+    const replySeq = record.next_seq;
+    const reply = clampText(answer);
+    const failure = clampText(error);
+    if (reply) {
+      await this.storage.put(msgKey(id, replySeq), {
+        seq: replySeq,
+        role: "assistant",
+        text: reply,
+        at: Number(atReply || now),
+        source: normalizedSource,
+      });
+      record.next_seq += 1;
+      record.message_count += 1;
+    } else if (failure) {
+      await this.storage.put(msgKey(id, replySeq), {
+        seq: replySeq,
+        role: "error",
+        text: failure,
+        at: Number(atReply || now),
+        source: normalizedSource,
+      });
+      record.next_seq += 1;
+      record.message_count += 1;
+    }
+    if (!Array.isArray(record.sources)) record.sources = [];
+    if (!record.sources.includes(normalizedSource)) record.sources.push(normalizedSource);
+    if (!record.title) record.title = titleFrom(content);
+    record.updated_at = Number(atReply || atUser || now);
+    await this.storage.put(convKey(id), record);
+
+    const summary = {
+      id,
+      host_id: record.host_id,
+      title: record.title,
+      sources: [...record.sources],
+      created_at: record.created_at,
+      updated_at: record.updated_at,
+      message_count: record.message_count,
+    };
+    const index = meta.conversations.findIndex((item) => item.id === id);
+    if (index >= 0) meta.conversations[index] = summary;
+    else meta.conversations.push(summary);
+    meta.active_by_host[record.host_id] = id;
+    this._pruneMeta(meta);
+    return id;
+  }
+
+  async _enqueue(meta, kind, payload = {}) {
+    const job = {
+      id: newId("j"),
+      kind,
+      status: "pending",
+      created_at: nowSeconds(),
+      ...payload,
+    };
+    await this.storage.put(jobKey(job.id), job);
+    meta.jobs.push(job.id);
+    this._pruneMeta(meta);
+    return job;
+  }
+
+  async status(body = {}) {
+    const meta = await this._readMeta();
+    const hostId = this._resolveHostId(meta, body);
+    const host = this._findHost(meta, hostId);
+    if (!host) {
+      return {
+        ok: true,
+        online: false,
+        host_id: "",
+        host_name: "",
+        agent: "",
+        brain_model: "",
+        project: "",
+        project_path: "",
+        workspace: "",
+        projects: [],
+        busy: false,
+        conversation_id: "",
+        last_seen: 0,
+        active_id: "",
+      };
+    }
+    return {
+      ok: true,
+      ...this._hostView(host),
+      active_id: meta.active_by_host[host.id] || "",
+    };
+  }
+
+  async hosts() {
+    const meta = await this._readMeta();
+    return { ok: true, hosts: this._hosts(meta).map((host) => this._hostView(host)) };
+  }
+
+  async conversations(body = {}) {
+    const meta = await this._readMeta();
+    const explicit = String(body.host_id || body.host || "").trim();
+    const hostId = explicit ? this._resolveHostId(meta, body) : this._resolveHostId(meta, body);
+    const ordered = [...meta.conversations]
+      .filter((item) => {
+        if (!hostId) return !explicit;
+        return item.host_id === hostId || (!item.host_id && (meta.hosts || []).length <= 1);
+      })
+      .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+    return {
+      ok: true,
+      host_id: hostId,
+      active_id: hostId ? String(meta.active_by_host?.[hostId] || "") : "",
+      conversations: ordered,
+    };
+  }
+
+  async conversation(body) {
+    const id = String(body.id || "");
+    if (!validId(id)) return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
+    const record = await this._getConversationRecord(id);
+    if (!record) return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
+    return { ok: true, conversation: record };
+  }
+
+  async newConversation(body = {}) {
+    const source = normalizeSource(body.source) === "telegram" ? "telegram" : "web";
+    return this._mutate(async (meta) => {
+      const hostId = this._resolveHostId(meta, body);
+      if (!hostId && source === "telegram") {
+        return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
+      }
+      if (hostId) meta.active_by_host[hostId] = "";
+      if (!hostId && meta.hosts.length > 1) {
+        return { ok: false, error: "NO_HOST_SELECTED", message: "请先选择电脑。" };
+      }
+      const job = await this._enqueue(meta, "reset", {
+        source,
+        host_id: hostId,
+        telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
+      });
+      return { ok: true, queued: true, job_id: job.id, host_id: hostId };
+    });
+  }
+
+  async ask(body) {
+    const text = clampText(body.text);
+    if (!text) return { ok: false, error: "EMPTY_TEXT", message: "消息不能为空" };
+    const source = normalizeSource(body.source);
+    const updateId = Number(body.update_id || 0);
+    return this._mutate(async (meta) => {
+      const hostId = this._resolveHostId(meta, body);
+      const host = this._findHost(meta, hostId);
+      if (updateId && meta.telegram_updates.includes(updateId)) {
+        return {
+          ok: true,
+          duplicate: true,
+          online: !!(host && this._hostOnline(host)),
+          host_id: hostId,
+          host_name: host ? host.name : "",
+        };
+      }
+      if (source === "telegram" && !hostId) {
+        return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
+      }
+      if (updateId) meta.telegram_updates.push(updateId);
+      const job = await this._enqueue(meta, "ask", {
+        text,
+        source,
+        host_id: hostId,
+        telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
+      });
+      return {
+        ok: true,
+        job_id: job.id,
+        online: !!(host && this._hostOnline(host)),
+        host_id: hostId,
+        host_name: host ? host.name : "",
+      };
+    });
+  }
+
+  async job(body) {
+    const id = String(body.id || "");
+    if (!validId(id)) return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
+    const job = await this.storage.get(jobKey(id));
+    if (!job || typeof job !== "object") {
+      return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
+    }
+    const meta = await this._readMeta();
+    const host = this._findHost(meta, job.host_id || this._resolveHostId(meta, {}));
+    return {
+      ok: true,
+      online: !!(host && this._hostOnline(host)),
+      host_id: host ? host.id : "",
+      host_name: host ? host.name : "",
+      job: {
+        id: job.id,
+        kind: job.kind,
+        status: job.status,
+        result: job.result || null,
+        error: job.error || "",
+        created_at: job.created_at || 0,
+        started_at: job.started_at || 0,
+        finished_at: job.finished_at || 0,
+      },
+    };
+  }
+
+  async poll(body) {
+    return this._mutate(async (meta) => {
+      const incoming = hostFromStatus(body.agent);
+      const hadLegacy = !!meta.legacy;
+      this._upsertHost(meta, incoming);
+      const host = this._findHost(meta, incoming.id) || incoming;
+      if (hadLegacy) {
+        if (meta.active_id) meta.active_by_host[host.id] = String(meta.active_id);
+        delete meta.agent;
+        delete meta.active_id;
+        meta.legacy = false;
+      }
+      if ((meta.hosts || []).length === 1) {
+        await this._assignHostToUnowned(meta, host.id);
+      }
+      let selected = null;
+      for (const id of meta.jobs) {
+        if (!validId(id)) continue;
+        const job = await this.storage.get(jobKey(id));
+        if (!job || typeof job !== "object") continue;
+        if (job.host_id && job.host_id !== host.id) continue;
+        const stale = job.status === "running" && nowSeconds() - Number(job.started_at || 0) > 180;
+        if (job.status === "pending" || stale) {
+          if (!job.host_id) job.host_id = host.id;
+          job.status = "running";
+          job.started_at = nowSeconds();
+          await this.storage.put(jobKey(id), job);
+          selected = job;
+          break;
+        }
+      }
+      return { ok: true, host_id: host.id, job: selected };
+    });
+  }
+
+  async result(body) {
+    const jobId = String(body.job_id || "");
+    const sends = [];
+    const send = (chatId, text) => {
+      if (!chatId || !text) return;
+      sends.push({ chatId: String(chatId), text: String(text) });
+    };
+    const out = await this._mutate(async (meta) => {
+      if (!validId(jobId)) return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
+      const job = await this.storage.get(jobKey(jobId));
+      if (!job || typeof job !== "object") {
+        return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
+      }
+      const finished = nowSeconds();
+      if (job.kind === "reset") {
+        job.status = "done";
+        job.finished_at = finished;
+        job.result = { ok: true };
+        await this.storage.put(jobKey(jobId), job);
+        if (job.telegram && job.telegram.chat_id) send(job.telegram.chat_id, "已开启新对话。");
+        return { ok: true, result: job.result };
+      }
+      if (job.kind === "settings" || job.kind === "delete") {
+        const ok = body.ok !== false;
+        const fallback = job.kind === "delete" ? "会话已删除。" : "设置已更新。";
+        const detail = clampText(body.message, 1000);
+        const error = ok ? "" : clampText(body.error || detail || "操作失败", 1000);
+        const result = {
+          ok,
+          message: ok ? detail || fallback : detail || error,
+          error,
+          ...(body.settings && typeof body.settings === "object" ? { settings: body.settings } : {}),
+          ...(job.kind === "delete" ? { deleted: ok && body.deleted !== false } : {}),
+          ...(job.kind === "settings" && ok && body.new_session === true ? { new_session: true } : {}),
+        };
+        const jobHostId = this._normalizeHostId(job.host_id || "");
+        if (job.kind === "settings" && ok && body.new_session === true && jobHostId) {
+          meta.active_by_host[jobHostId] = "";
+        }
+        job.status = "done";
+        job.finished_at = finished;
+        job.result = result;
+        await this.storage.put(jobKey(jobId), job);
+        if (job.telegram && job.telegram.chat_id) {
+          send(job.telegram.chat_id, ok ? result.message : "操作失败：" + (result.message || result.error));
+        }
+        return { ok: true, result };
+      }
+      const ok = body.ok !== false;
+      const answer = ok ? clampText(body.answer) : "";
+      const error = ok ? "" : clampText(body.error || body.message || "处理失败");
+      const hostId = job.host_id || meta.hosts[0]?.id || "default";
+      const conversationId = await this._appendExchange(
+        meta,
+        hostId,
+        String(body.conversation_id || ""),
+        job.source,
+        job.text,
+        answer,
+        error,
+        job.created_at,
+        finished,
+      );
+      const result = {
+        ok,
+        answer,
+        error: ok ? "" : String(body.error || "BRAIN_FAILED"),
+        message: ok ? "" : String(body.message || error),
+        conversation_id: conversationId,
+      };
+      job.status = "done";
+      job.finished_at = finished;
+      job.result = result;
+      await this.storage.put(jobKey(jobId), job);
+      if (job.telegram && job.telegram.chat_id) {
+        send(job.telegram.chat_id, ok ? answer : "处理失败：" + error);
+      } else if (normalizeSource(job.source) !== "telegram") {
+        const text = exchangeBroadcastText(meta, hostId, normalizeSource(job.source), job.text, answer, error);
+        for (const chatId of this._telegramRecipients()) send(chatId, text);
+      }
+      return { ok: true, result };
+    });
+    await this._deliverTelegram(sends);
+    return out;
+  }
+
+  async exchange(body) {
+    const exchangeId = String(body.exchange_id || "").slice(0, 80);
+    const text = clampText(body.user_text);
+    if (!text) return { ok: false, error: "EMPTY_TEXT" };
+    const out = await this._mutate(async (meta) => {
+      const requested = this._normalizeHostId(body.host_id || body.host || "");
+      let hostId = requested
+        ? this._rememberHostIdentity(meta, requested, body.host_name)
+        : this._resolveHostId(meta, body) || this._hosts(meta)[0]?.id || "default";
+      if (!requested && hostId === "default") hostId = this._rememberHostIdentity(meta, hostId, body.host_name) || hostId;
+      if (exchangeId && meta.exchange_ids.includes(exchangeId)) {
+        return {
+          response: {
+            ok: true,
+            duplicate: true,
+            conversation_id: String(body.conversation_id || meta.active_by_host?.[hostId] || ""),
+            host_id: hostId,
+          },
+          broadcast: "",
+        };
+      }
+      if (exchangeId) meta.exchange_ids.push(exchangeId);
+      const normalizedSource = normalizeSource(body.source);
+      const answer = clampText(body.answer);
+      const error = clampText(body.error);
+      const conversationId = await this._appendExchange(
+        meta,
+        hostId,
+        String(body.conversation_id || ""),
+        normalizedSource,
+        text,
+        answer,
+        error,
+        Number(body.at || nowSeconds()),
+        Number(body.at || nowSeconds()),
+      );
+      const broadcast =
+        normalizedSource === "telegram"
+          ? ""
+          : exchangeBroadcastText(meta, hostId, normalizedSource, text, answer, error);
+      return {
+        response: { ok: true, conversation_id: conversationId, host_id: hostId },
+        broadcast,
+      };
+    });
+    if (out.broadcast) {
+      await this._deliverTelegram(this._telegramRecipients().map((chatId) => ({ chatId, text: out.broadcast })));
+    }
+    return out.response;
+  }
+
+  async importConversations(body) {
+    const items = Array.isArray(body.conversations) ? body.conversations : [];
+    return this._mutate(async (meta) => {
+      const requested = this._normalizeHostId(body.host_id || body.host || "");
+      let hostId = requested
+        ? this._rememberHostIdentity(meta, requested, body.host_name)
+        : this._resolveHostId(meta, body) || this._hosts(meta)[0]?.id || "default";
+      if (!hostId) hostId = this._rememberHostIdentity(meta, "default", body.host_name) || "default";
+      let imported = 0;
+      for (const item of items.slice(-MAX_CONVERSATIONS)) {
+        if (!item || !validId(item.id)) continue;
+        if (meta.deleted_ids.includes(String(item.id))) continue;
+        const exists = await this.storage.get(convKey(String(item.id)));
+        if (exists) continue;
+        let record = {
+          id: String(item.id),
+          host_id: hostId,
+          title: titleFrom(item.title || "新对话"),
+          sources: Array.isArray(item.sources) ? item.sources.map(normalizeSource) : ["desktop"],
+          created_at: Number(item.created_at || nowSeconds()),
+          updated_at: Number(item.updated_at || item.created_at || nowSeconds()),
+          next_seq: 0,
+          message_count: 0,
+        };
+        for (const message of Array.isArray(item.messages) ? item.messages.slice(-MAX_MESSAGES) : []) {
+          const text = clampText(message?.text);
+          if (!text) continue;
+          const seq = record.next_seq;
+          await this.storage.put(msgKey(record.id, seq), {
+            seq,
+            role: ["user", "assistant", "error"].includes(message.role) ? message.role : "assistant",
+            text,
+            at: Number(message.at || record.updated_at),
+            source: normalizeSource(message.source),
+          });
+          record.next_seq += 1;
+          record.message_count += 1;
+        }
+        await this.storage.put(convKey(record.id), record);
+        meta.conversations.push({
+          id: record.id,
+          host_id: hostId,
+          title: record.title,
+          sources: record.sources,
+          created_at: record.created_at,
+          updated_at: record.updated_at,
+          message_count: record.message_count,
+        });
+        imported += 1;
+      }
+      this._pruneMeta(meta);
+      const activeId = String(body.active_id || "");
+      if (validId(activeId)) {
+        const activeStored = await this.storage.get(convKey(activeId));
+        const activeHost = activeStored && typeof activeStored === "object" ? String(activeStored.host_id || "") : "";
+        if (!activeHost || activeHost === hostId) meta.active_by_host[hostId] = activeId;
+      }
+      return { ok: true, imported, host_id: hostId, active_id: meta.active_by_host[hostId] || "" };
+    });
+  }
+
+  async deleteConversation(body) {
+    const id = String(body.conversation_id || body.id || "");
+    if (!validId(id)) return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
+    return this._mutate(async (meta) => {
+      const stored = await this.storage.get(convKey(id));
+      const summary = meta.conversations.find((item) => item && item.id === id);
+      if ((!stored || typeof stored !== "object") && !summary) {
+        return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
+      }
+      const hostId = this._normalizeHostId(
+        (stored && stored.host_id) ||
+          (summary && summary.host_id) ||
+          body.host_id ||
+          body.host ||
+          this._resolveHostId(meta, body) ||
+          "",
+      );
+      const keys = [convKey(id)];
+      const listed = await this.storage.list({ prefix: "msg:" + id + ":", limit: MAX_MESSAGES });
+      for (const key of listed.keys()) keys.push(key);
+      await this.storage.delete(keys);
+      meta.conversations = meta.conversations.filter((item) => !item || item.id !== id);
+      for (const [owner, conversationId] of Object.entries(meta.active_by_host || {})) {
+        if (conversationId === id) meta.active_by_host[owner] = "";
+      }
+      if (!meta.deleted_ids.includes(id)) meta.deleted_ids.push(id);
+      let job = null;
+      const origin = String(body.origin || "").trim().toLowerCase();
+      if (hostId && origin !== "host") {
+        job = await this._enqueue(meta, "delete", {
+          host_id: hostId,
+          conversation_id: id,
+          source: normalizeSource(body.source),
+          telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
+        });
+      }
+      this._pruneMeta(meta);
+      return {
+        ok: true,
+        deleted: true,
+        host_id: hostId,
+        ...(job ? { job_id: job.id } : {}),
+      };
+    });
+  }
+
+  async settings(body) {
+    const updates = {};
+    const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
+    if (has("agent")) {
+      const value = String(body.agent || "").trim().toLowerCase();
+      if (!["codex", "claude"].includes(value)) {
+        return { ok: false, error: "INVALID_AGENT", message: "agent 只能是 codex 或 claude。" };
+      }
+      updates.agent = value;
+    }
+    if (has("brain_model")) updates.brain_model = String(body.brain_model || "").trim().slice(0, 120);
+    if (has("workspace")) updates.workspace = String(body.workspace || "").trim().slice(0, 500);
+    if (has("project")) updates.project = String(body.project || "").trim().slice(0, 200);
+    if (!Object.keys(updates).length) {
+      return { ok: false, error: "EMPTY_SETTINGS", message: "没有可更新的设置。" };
+    }
+    return this._mutate(async (meta) => {
+      const hostId = this._resolveHostId(meta, body);
+      if (!hostId) return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
+      const source = normalizeSource(body.source);
+      const job = await this._enqueue(meta, "settings", {
+        host_id: hostId,
+        source,
+        telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
+        ...updates,
+      });
+      return { ok: true, job_id: job.id, host_id: hostId };
+    });
+  }
+
+  async history(body = {}) {
+    const meta = await this._readMeta();
+    const hostId = this._resolveHostId(meta, body);
+    const host = this._findHost(meta, hostId);
+    if (!host) return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
+    const conversationId = String(meta.active_by_host?.[host.id] || "");
+    const record = conversationId ? await this._getConversationRecord(conversationId) : null;
+    const requested = Number(body.limit || MAX_HISTORY_MESSAGES);
+    const limit = Number.isFinite(requested)
+      ? Math.max(1, Math.min(MAX_HISTORY_MESSAGES, Math.floor(requested)))
+      : MAX_HISTORY_MESSAGES;
+    return {
+      ok: true,
+      host: this._hostView(host),
+      conversation: record
+        ? {
+            id: record.id,
+            host_id: record.host_id || host.id,
+            title: record.title || "新对话",
+            message_count: Number(record.message_count || 0),
+          }
+        : null,
+      messages: record ? record.messages.slice(-limit) : [],
+    };
+  }
+
+  async telegramState(body) {
+    const meta = await this._readMeta();
+    const userId = String(body.user_id || body.telegram_user_id || "").trim();
+    const hostId = this._resolveHostId(meta, { telegram_user_id: userId });
+    const host = this._findHost(meta, hostId);
+    return {
+      ok: true,
+      host_id: host ? host.id : "",
+      host: host ? this._hostView(host) : null,
+      hosts: this._hosts(meta).map((item) => this._hostView(item)),
+    };
+  }
+
+  async selectTelegramHost(body) {
+    const userId = String(body.user_id || body.telegram_user_id || "").trim();
+    const hostId = this._normalizeHostId(body.host_id || "");
+    if (!userId || !validId(hostId)) {
+      return { ok: false, error: "INVALID_HOST", message: "电脑编号无效。" };
+    }
+    return this._mutate(async (meta) => {
+      const host = this._findHost(meta, hostId);
+      if (!host) return { ok: false, error: "NOT_FOUND", message: "没有找到这台电脑。" };
+      meta.telegram_hosts[userId] = hostId;
+      return { ok: true, host: this._hostView(host) };
+    });
+  }
+
+  _telegramRecipients() {
+    const values = String(this.env.ALLOWED_TELEGRAM_USER_IDS || "").split(/[\s,]+/);
+    const result = [];
+    for (const value of values) {
+      const id = Number(value);
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      const text = String(id);
+      if (!result.includes(text)) result.push(text);
+    }
+    return result;
+  }
+
+  async _deliverTelegram(sends) {
+    if (!Array.isArray(sends) || !sends.length) return;
+    const task = (async () => {
+      for (const item of sends) {
+        if (!item || !item.chatId || !item.text) continue;
+        await this._sendTelegram(item.chatId, item.text);
+      }
+    })();
+    if (this.state && typeof this.state.waitUntil === "function") {
+      try {
+        this.state.waitUntil(task);
+        return;
+      } catch {}
+    }
+    await task;
+  }
+
+
+  async _sendTelegram(chatId, text) {
+    const token = this.env.TELEGRAM_BOT_TOKEN || "";
+    if (!token || !chatId || !text) return;
+    const value = String(text);
+    for (let offset = 0; offset < value.length; offset += 3900) {
+      const chunk = value.slice(offset, offset + 3900);
+      try {
+        await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chat_id: chatId, text: chunk, disable_web_page_preview: true }),
+        });
+      } catch {
+        return;
+      }
+    }
+  }
+}

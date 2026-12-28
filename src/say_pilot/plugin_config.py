@@ -1,6 +1,6 @@
 """插件级语音配置：用户目录中的 ``say-pilot.conf``。
 
-这里只保存 STT 与 TTS 设置。任务规划使用宿主 agent 自己的模型，
+这里保存 STT/TTS 设置与独立 hub 的配置。任务规划使用宿主 agent 自己的模型，
 因此模型地址、模型名与密钥不属于插件配置。
 
 读取顺序：同名环境变量 → 配置文件 → 默认值。调用参数的优先级由各
@@ -34,6 +34,28 @@ ALLOWED_KEYS = frozenset({
     "SAY_PILOT_TTS_MODEL",
     "SAY_PILOT_VOICE_REPLY_HINT",
     "SAY_PILOT_VOICE_FULL_DUPLEX",
+    "SAY_PILOT_HUB_AGENT",
+    "SAY_PILOT_HUB_BRAIN_MODEL",
+    "SAY_PILOT_HUB_PROJECT",
+    "SAY_PILOT_HUB_WORKSPACE",
+    "SAY_PILOT_HUB_STATE_DIR",
+    "SAY_PILOT_HUB_CODEX_BIN",
+    "SAY_PILOT_HUB_CLAUDE_BIN",
+    "SAY_PILOT_HUB_CODEX_SANDBOX",
+    "SAY_PILOT_HUB_CLAUDE_PERMISSION_MODE",
+    "SAY_PILOT_HUB_MAX_CONCURRENT",
+    "SAY_PILOT_HUB_BRAIN_TIMEOUT",
+    "SAY_PILOT_HUB_HOST_ID",
+    "SAY_PILOT_HUB_HOST_NAME",
+    "SAY_PILOT_HUB_CLOUD_URL",
+    "SAY_PILOT_HUB_CLOUD_TOKEN",
+    "SAY_PILOT_HUB_WEB_HOST",
+    "SAY_PILOT_HUB_WEB_PORT",
+    "SAY_PILOT_HUB_WEB_USERS",
+    "SAY_PILOT_HUB_WEB_SECRET",
+    "SAY_PILOT_HUB_TELEGRAM_TOKEN",
+    "SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS",
+    "SAY_PILOT_HUB_TELEGRAM_PROXY",
 })
 
 
@@ -142,7 +164,7 @@ def load_config(path: str | Path | None = None) -> PluginConfig:
     if unknown:
         raise ConfigError(
             "语音插件配置包含不支持的配置项：" + ", ".join(unknown),
-            "say-pilot.conf 只配置 STT/TTS；LLM 使用宿主 agent 自己的模型",
+            "say-pilot.conf 只配置语音与 hub 设置；任务规划使用宿主 agent 自己的模型",
         )
 
     values: dict[str, str] = {}
