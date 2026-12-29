@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import queue
 import threading
 import time
 import urllib.error
@@ -19,6 +18,9 @@ from .state import brain_state_path, read_json, write_json
 OUTBOX_LIMIT = 200
 _OUTBOX_LOCK = threading.Lock()
 _DELETE_LOCK = threading.Lock()
+_PROGRESS_FLUSH_INTERVAL = 2.0
+_PROGRESS_TEXT_LIMIT = 20000
+_PROGRESS_PENDING_LIMIT = 60000
 
 
 class CloudClient:
@@ -280,7 +282,10 @@ class CloudRelay:
         self._job_order: list[str] = []
         self._completed_jobs: set[str] = set()
         self._result_condition = threading.Condition()
-        self._progress_queue: queue.Queue[dict[str, Any] | None] | None = None
+        self._progress_condition = threading.Condition()
+        self._pending_progress: dict[str, dict[str, Any]] = {}
+        self._progress_running = False
+        self._progress_interval = _PROGRESS_FLUSH_INTERVAL
         self._progress_thread: threading.Thread | None = None
         self._current_job_id = ""
         self._deferred_jobs: list[dict[str, Any]] = []
@@ -294,39 +299,97 @@ class CloudRelay:
             add_listener(self._on_hub_event)
 
     def _on_hub_event(self, event: dict[str, Any]) -> None:
-        client_id = str(event.get("client_id") or "")
-        if not client_id:
+        event_type = str(event.get("type") or "")
+        if event_type not in ("brain.text.delta", "brain.turn.completed", "brain.stopped"):
             return
-        if str(event.get("type") or "") != "brain.text.delta":
-            return
-        progress_queue = self._progress_queue
-        if progress_queue is None:
-            return
-        try:
-            progress_queue.put_nowait({
-                "job_id": client_id,
-                "progress": {"text": str(event.get("text") or ""), "turn_id": event.get("turn_id", "")},
-            })
-        except queue.Full:
-            return
+        with self._progress_condition:
+            if not self._progress_running:
+                return
+            client_id = str(event.get("client_id") or "")
+            turn_id = str(event.get("turn_id") or "")
+            if event_type == "brain.text.delta":
+                if not client_id:
+                    return
+                text = str(event.get("text") or "")
+                if not text:
+                    return
+                pending = self._pending_progress.get(client_id)
+                if pending is None or (
+                    turn_id
+                    and pending.get("turn_id")
+                    and pending.get("turn_id") != turn_id
+                ):
+                    pending = {
+                        "text": "",
+                        "turn_id": turn_id,
+                        "first_at": time.monotonic(),
+                    }
+                    self._pending_progress[client_id] = pending
+                elif turn_id and not pending.get("turn_id"):
+                    pending["turn_id"] = turn_id
+                room = _PROGRESS_PENDING_LIMIT - len(pending["text"])
+                if room > 0:
+                    pending["text"] += text[:room]
+                self._progress_condition.notify()
+                return
+            # 轮次结束或停止后结果消息已包含全文，丢弃尚未发送的流式进度。
+            if client_id and client_id in self._pending_progress:
+                pending = self._pending_progress[client_id]
+                if not turn_id or pending.get("turn_id") in ("", turn_id):
+                    self._pending_progress.pop(client_id, None)
+            if turn_id:
+                for key, pending in list(self._pending_progress.items()):
+                    if pending.get("turn_id") == turn_id:
+                        self._pending_progress.pop(key, None)
+            self._progress_condition.notify()
 
     def _progress_loop(self) -> None:
-        progress_queue = self._progress_queue
-        if progress_queue is None:
-            return
         while True:
-            payload = progress_queue.get()
-            if payload is None:
-                return
+            batch: dict[str, dict[str, Any]] = {}
+            with self._progress_condition:
+                while True:
+                    if not self._progress_running or self._stop.is_set():
+                        return
+                    if not self._pending_progress:
+                        self._progress_condition.wait()
+                        continue
+                    first_at = min(
+                        float(item.get("first_at") or 0.0)
+                        for item in self._pending_progress.values()
+                    )
+                    remaining = first_at + self._progress_interval - time.monotonic()
+                    if remaining <= 0:
+                        batch = self._pending_progress
+                        self._pending_progress = {}
+                        break
+                    self._progress_condition.wait(timeout=remaining)
+            for job_id, item in batch.items():
+                self._send_progress(job_id, item)
+
+    def _send_progress(self, job_id: str, item: dict[str, Any]) -> None:
+        text = str(item.get("text") or "")
+        if not text:
+            return
+        turn_id = str(item.get("turn_id") or "")
+        for start in range(0, len(text), _PROGRESS_TEXT_LIMIT):
+            payload = {
+                "job_id": job_id,
+                "progress": {
+                    "text": text[start : start + _PROGRESS_TEXT_LIMIT],
+                    "turn_id": turn_id,
+                },
+            }
             try:
                 self.client.result(payload)
-            except Exception:  # noqa: BLE001
-                continue
+            except Exception:  # noqa: BLE001 - 流式输出尽力而为，失败静默丢弃
+                return
 
     def start(self) -> threading.Thread:
         if self._thread and self._thread.is_alive():
             return self._thread
-        self._progress_queue = queue.Queue(maxsize=400)
+        with self._progress_condition:
+            self._pending_progress.clear()
+            self._progress_running = True
         self._progress_thread = threading.Thread(
             target=self._progress_loop,
             name="say-pilot-cloud-progress",
@@ -341,14 +404,14 @@ class CloudRelay:
         self._stop.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
-        progress_queue = self._progress_queue
-        if progress_queue is not None:
-            progress_queue.put(None)
+        with self._progress_condition:
+            self._progress_running = False
+            self._pending_progress.clear()
+            self._progress_condition.notify_all()
         progress_thread = self._progress_thread
         self._progress_thread = None
-        self._progress_queue = None
         if progress_thread is not None and progress_thread.is_alive():
-            progress_thread.join(timeout=1.0)
+            progress_thread.join(timeout=2.0)
 
     def _hub_cfg(self) -> HubConfig:
         current = getattr(self.hub, "cfg", None)
@@ -695,7 +758,7 @@ class CloudRelay:
                 if self._worker is None and self._deferred_jobs:
                     self._start_job(self._deferred_jobs.pop(0))
                     continue
-                self._stop.wait(1.0 if self._worker_alive() else 0.8)
+                self._stop.wait(1.0 if self._worker_alive() else 2.0)
             except Exception:  # noqa: BLE001
                 self._stop.wait(2.0)
 

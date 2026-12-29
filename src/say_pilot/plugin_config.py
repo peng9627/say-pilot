@@ -10,9 +10,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
+import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -181,6 +183,85 @@ def load_config(path: str | Path | None = None) -> PluginConfig:
     return PluginConfig(path=selected, exists=True, values=values)
 
 
+def update_config(
+    updates: dict[str, str], *, path: str | Path | None = None
+) -> Path:
+    """原子更新若干配置项，保留其它键、注释和原有顺序。"""
+    unknown = sorted(set(updates) - ALLOWED_KEYS)
+    if unknown:
+        raise ConfigError(
+            "语音插件配置包含不支持的配置项：" + ", ".join(unknown),
+            "say-pilot.conf 只配置语音与 hub 设置；任务规划使用宿主 agent 自己的模型",
+        )
+    for key, value in updates.items():
+        if not isinstance(value, str):
+            raise ConfigError(
+                f"配置项 {key} 必须是字符串",
+                "配置值使用字符串保存",
+            )
+
+    selected = Path(path).expanduser() if path is not None else config_path()
+    current = load_config(selected)
+    try:
+        original = selected.read_text(encoding="utf-8") if current.exists else ""
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
+        raise ConfigError(
+            f"无法读取语音插件配置 {selected}：{reason}",
+            "检查文件权限；也可以用 SAY_PILOT_CONFIG 指向另一个可读文件",
+        ) from exc
+
+    newline = "\r\n" if "\r\n" in original else "\n"
+    lines = original.splitlines(keepends=True)
+    pending = dict(updates)
+    for index, line in enumerate(lines):
+        for key, value in pending.items():
+            if re.match(rf"^\s*{re.escape(key)}\s*=", line):
+                ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                lines[index] = f"{key} = {json.dumps(value, ensure_ascii=False)}{ending}"
+                pending.pop(key)
+                break
+    if pending:
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] += newline
+        for key in sorted(pending):
+            value = json.dumps(pending[key], ensure_ascii=False)
+            lines.append(f"{key} = {value}{newline}")
+    rendered = "".join(lines)
+
+    try:
+        selected.parent.mkdir(parents=True, exist_ok=True)
+        mode = selected.stat().st_mode & 0o777 if current.exists else None
+        handle = tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=selected.parent,
+            prefix=f".{selected.name}.",
+            suffix=".tmp",
+            delete=False,
+        )
+        temp_path = Path(handle.name)
+        try:
+            with handle:
+                handle.write(rendered)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if mode is not None:
+                temp_path.chmod(mode)
+            os.replace(temp_path, selected)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        raise ConfigError(
+            f"无法写入语音插件配置 {selected}：{reason}",
+            "检查配置文件和目录的写权限",
+        ) from exc
+    return selected
+
+
 def describe_config() -> dict[str, object]:
     path = config_path()
     return {
@@ -200,5 +281,6 @@ __all__ = [
     "default_config_path",
     "describe_config",
     "load_config",
+    "update_config",
     "user_config_dir",
 ]

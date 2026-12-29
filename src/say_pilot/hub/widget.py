@@ -8,7 +8,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 from pathlib import Path
 from typing import Any, Callable
 
@@ -165,8 +165,20 @@ class HubWidget:
         self._web_status: tk.Label | None = None
         self._web_panel: tk.Frame | None = None
         self._cloud_web_button: _FlatButton | None = None
+        self._settings_button: _FlatButton | None = None
+        self._settings_window: tk.Toplevel | None = None
+        self._settings_agent = "codex"
+        self._settings_agent_initial = "codex"
+        self._settings_agent_buttons: dict[str, _FlatButton] = {}
+        self._settings_model_entry: tk.Entry | None = None
+        self._settings_workspace_entry: tk.Entry | None = None
+        self._settings_project_entry: tk.Entry | None = None
+        self._settings_error: tk.Label | None = None
+        self._answer_text = "大脑：—"
+        self._transcript_text = "你：—"
+        self._answer_streaming = False
         self._base_width = 460 if local_web is not None else 420
-        self._base_height = 270 if local_web is not None else 210
+        self._base_height = 400 if local_web is not None else 330
         self._queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._loop: HubVoiceLoop | None = None
         self._listening = False
@@ -216,7 +228,7 @@ class HubWidget:
         agent = getattr(self.hub, "cfg", None)
         agent_name = getattr(agent, "agent", "")
         project_name = Path(str(getattr(agent, "project", ""))).name
-        title = tk.Label(
+        self._title_label = tk.Label(
             header,
             text=f"say-pilot hub · 大脑 {agent_name}",
             bg=BG,
@@ -224,16 +236,101 @@ class HubWidget:
             font=(family, 13, "bold"),
             anchor="w",
         )
-        title.pack(side="left")
-        if project_name:
-            tk.Label(
-                header,
-                text=project_name,
-                bg=BG,
-                fg=MUTED,
+        self._title_label.pack(side="left")
+        self._project_label = tk.Label(
+            header,
+            text=project_name,
+            bg=BG,
+            fg=MUTED,
+            font=(family, 10),
+            anchor="e",
+        )
+        self._project_label.pack(side="right")
+
+        footer = tk.Frame(self._root, bg=BG)
+        footer.pack(side="bottom", fill="x", padx=14, pady=(8, 12))
+        self._footer = footer
+        primary = tk.Frame(footer, bg=BG)
+        primary.pack(fill="x")
+        secondary = tk.Frame(footer, bg=BG)
+        secondary.pack(fill="x", pady=(6, 0))
+        self._button = _FlatButton(
+            primary,
+            text="开始聆听",
+            command=self._toggle,
+            bg=START,
+            fg=TEXT,
+            activebackground=START_HOVER,
+            activeforeground=TEXT,
+            padx=12,
+            pady=3,
+            font=(family, 10, "bold"),
+        )
+        self._button.pack(side="left")
+        self._stop_brain_button = _FlatButton(
+            primary,
+            text="停止大脑",
+            command=self._stop_brain,
+            bg=STOP,
+            fg=TEXT,
+            activebackground=STOP_HOVER,
+            activeforeground=TEXT,
+            padx=10,
+            pady=3,
+            font=(family, 10),
+        )
+        self._stop_brain_button.pack(side="left", padx=(6, 0))
+        self._settings_button = _FlatButton(
+            primary,
+            text="设置",
+            command=self._open_settings,
+            bg=PANEL,
+            fg=TEXT,
+            activebackground=BORDER,
+            activeforeground=TEXT,
+            padx=10,
+            pady=3,
+            font=(family, 10),
+        )
+        self._settings_button.pack(side="left", padx=(6, 0))
+        _FlatButton(
+            primary,
+            text="关闭",
+            command=self._close,
+            bg=BG,
+            fg=MUTED,
+            activebackground=BORDER,
+            activeforeground=TEXT,
+            padx=8,
+            pady=3,
+            font=(family, 10),
+        ).pack(side="right")
+        if self.on_open_web is not None:
+            self._cloud_web_button = _FlatButton(
+                secondary,
+                text=self.open_web_label,
+                command=self.on_open_web,
+                bg=PANEL,
+                fg=TEXT,
+                activebackground=BORDER,
+                activeforeground=TEXT,
+                padx=10,
+                pady=3,
                 font=(family, 10),
-                anchor="e",
-            ).pack(side="right")
+            )
+            self._cloud_web_button.pack(side="left")
+        _FlatButton(
+            secondary,
+            text="历史",
+            command=self._open_history,
+            bg=PANEL,
+            fg=TEXT,
+            activebackground=BORDER,
+            activeforeground=TEXT,
+            padx=10,
+            pady=3,
+            font=(family, 10),
+        ).pack(side="left", padx=(6 if self._cloud_web_button else 0, 0))
 
         self._status = tk.Label(
             self._root,
@@ -245,33 +342,14 @@ class HubWidget:
         )
         self._status.pack(fill="x", padx=14)
 
-        self._transcript = tk.Label(
-            self._root,
-            text="你：—",
-            bg=PANEL,
-            fg=MUTED,
-            font=(family, 11),
-            anchor="w",
-            justify="left",
-            wraplength=384,
-            padx=10,
-            pady=6,
+        transcript_frame, self._transcript = self._make_scroll_text(
+            self._root, family, height=2, fg=MUTED
         )
-        self._transcript.pack(fill="x", padx=14, pady=(8, 4))
-
-        self._answer = tk.Label(
-            self._root,
-            text="大脑：—",
-            bg=PANEL,
-            fg=TEXT,
-            font=(family, 11),
-            anchor="w",
-            justify="left",
-            wraplength=384,
-            padx=10,
-            pady=6,
+        transcript_frame.pack(fill="x", padx=14, pady=(8, 4))
+        answer_frame, self._answer = self._make_scroll_text(
+            self._root, family, height=6, fg=TEXT
         )
-        self._answer.pack(fill="x", padx=14)
+        answer_frame.pack(fill="both", expand=True, padx=14)
 
         if self.local_web is not None:
             self._build_web_panel(family)
@@ -315,78 +393,58 @@ class HubWidget:
             font=(family, 10),
         ).pack(side="left", padx=(4, 0))
 
-        footer = tk.Frame(self._root, bg=BG)
-        footer.pack(fill="x", padx=14, pady=(10, 12))
-        self._footer = footer
-        self._button = _FlatButton(
-            footer,
-            text="开始聆听",
-            command=self._toggle,
-            bg=START,
-            fg=TEXT,
-            activebackground=START_HOVER,
-            activeforeground=TEXT,
-            padx=14,
-            pady=4,
-            font=(family, 11, "bold"),
-        )
-        self._button.pack(side="left")
-        self._stop_brain_button = _FlatButton(
-            footer,
-            text="停止大脑",
-            command=self._stop_brain,
-            bg=STOP,
-            fg=TEXT,
-            activebackground=STOP_HOVER,
-            activeforeground=TEXT,
-            padx=12,
-            pady=4,
-            font=(family, 11),
-        )
-        self._stop_brain_button.pack(side="left", padx=(8, 0))
-        if self.on_open_web is not None:
-            self._cloud_web_button = _FlatButton(
-                footer,
-                text=self.open_web_label,
-                command=self.on_open_web,
-                bg=PANEL,
-                fg=TEXT,
-                activebackground=BORDER,
-                activeforeground=TEXT,
-                padx=12,
-                pady=4,
-                font=(family, 11),
-            )
-            self._cloud_web_button.pack(side="left", padx=(8, 0))
-        _FlatButton(
-            footer,
-            text="历史",
-            command=self._open_history,
+
+    @staticmethod
+    def _make_scroll_text(
+        parent: tk.Misc, family: str, *, height: int, fg: str
+    ) -> tuple[tk.Frame, tk.Text]:
+        frame = tk.Frame(parent, bg=PANEL)
+        scroll = tk.Scrollbar(frame, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        text = tk.Text(
+            frame,
+            height=height,
+            width=1,
+            wrap="word",
+            state="disabled",
             bg=PANEL,
-            fg=TEXT,
-            activebackground=BORDER,
-            activeforeground=TEXT,
-            padx=12,
-            pady=4,
-            font=(family, 11),
-        ).pack(side="left", padx=(8, 0))
-        _FlatButton(
-            footer,
-            text="关闭",
-            command=self._close,
-            bg=BG,
-            fg=MUTED,
-            activebackground=BORDER,
-            activeforeground=TEXT,
+            fg=fg,
+            insertbackground=TEXT,
+            selectbackground=START,
+            selectforeground=TEXT,
+            borderwidth=0,
+            highlightthickness=0,
             padx=10,
-            pady=4,
+            pady=6,
+            spacing1=2,
+            spacing3=2,
             font=(family, 11),
-        ).pack(side="right")
+            yscrollcommand=scroll.set,
+        )
+        text.pack(side="left", fill="both", expand=True)
+        scroll.configure(command=text.yview)
+        return frame, text
+
+    @staticmethod
+    def _write_scroll_text(widget: tk.Text, value: str, *, scroll_end: bool = False) -> None:
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", value)
+        widget.configure(state="disabled")
+        widget.see("end" if scroll_end else "1.0")
+
+    def _set_transcript(self, value: str) -> None:
+        self._transcript_text = value
+        self._write_scroll_text(self._transcript, value)
+
+    def _set_answer(self, value: str, *, scroll_end: bool = False) -> None:
+        self._answer_text = value
+        self._write_scroll_text(self._answer, value, scroll_end=scroll_end)
 
     def _build_web_panel(self, family: str) -> None:
         panel = tk.Frame(self._root, bg=PANEL)
         self._web_panel = panel
-        panel.pack(fill="x", padx=14, pady=(10, 0))
+        panel.pack(side="bottom", fill="x", padx=14, pady=(8, 0))
         controls = tk.Frame(panel, bg=PANEL)
         controls.pack(fill="x", padx=10, pady=(6, 0))
         tk.Label(
@@ -440,13 +498,11 @@ class HubWidget:
             return
         local_web = self.local_web
         approval = getattr(self, "_approval", None)
-        approval_visible = bool(approval and approval.winfo_ismapped())
-        panel_visible = self._web_panel is not None and bool(self._web_panel.winfo_manager())
-        height = self._base_height + 60 if approval_visible else (self._base_height if panel_visible else 210)
+        approval_visible = bool(approval and approval.winfo_manager())
+        height = self._base_height + (60 if approval_visible else 0)
         if local_web is None:
             text = "使用云端网页"
             self._toggle_web_panel(False)
-            height = self._base_height + 60 if approval_visible else 210
         elif self._local_web_busy:
             text = "正在开启…" if self._local_web_pending_action == "start" else "正在关闭…"
             self._toggle_web_panel(True)
@@ -503,13 +559,9 @@ class HubWidget:
         panel = self._web_panel
         if panel is None:
             return
-        approval = getattr(self, "_approval", None)
         try:
             if visible and not panel.winfo_manager():
-                if approval is not None:
-                    panel.pack(fill="x", padx=14, pady=(10, 0), before=approval)
-                else:
-                    panel.pack(fill="x", padx=14, pady=(10, 0))
+                panel.pack(side="bottom", fill="x", padx=14, pady=(8, 0))
             elif not visible and panel.winfo_manager():
                 panel.pack_forget()
         except tk.TclError:
@@ -674,8 +726,8 @@ class HubWidget:
             try:
                 self._approval_label.configure(text=text)
                 self._status.configure(text=f"等待审批（{len(pending)}）")
-                if not self._approval.winfo_ismapped():
-                    self._approval.pack(fill="x", padx=14, pady=(8, 0), before=self._footer)
+                if not self._approval.winfo_manager():
+                    self._approval.pack(side="bottom", fill="x", padx=14, pady=(8, 0))
                     self._root.geometry(f"{self._base_width}x{self._base_height + 60}")
             except tk.TclError:
                 return
@@ -710,21 +762,27 @@ class HubWidget:
     def _apply_event(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
         if kind == "brain.turn.started":
+            self._answer_streaming = True
+            self._set_answer("大脑：…")
             self._status.configure(text="思考中…")
             return
         if kind == "brain.text.delta":
-            current = str(self._answer.cget("text") or "")
             prefix = "大脑："
+            current = self._answer_text if self._answer_streaming else ""
             if current.startswith(prefix):
                 current = current[len(prefix):]
+            if current == "…":
+                current = ""
+            self._answer_streaming = True
             text = current + str(event.get("text") or "")
-            self._answer.configure(text=f"大脑：{text[-180:]}")
+            self._set_answer(f"大脑：{text}", scroll_end=True)
             self._status.configure(text="思考中…")
             return
         if kind == "brain.turn.completed":
+            self._answer_streaming = False
             answer = str(event.get("answer") or "")
             if answer:
-                self._answer.configure(text=f"大脑：{answer[:180]}")
+                self._set_answer(f"大脑：{answer}")
             stopped = str(event.get("error") or "") == "已停止当前大脑轮次"
             if stopped:
                 self._status.configure(text="已停止大脑轮次")
@@ -738,13 +796,14 @@ class HubWidget:
             return
         if kind == "transcript":
             text = str(event.get("text") or "")
-            self._transcript.configure(text=f"你：{text[:140]}")
+            self._set_transcript(f"你：{text}")
             self._status.configure(text="思考中…")
         elif kind == "thinking":
             self._status.configure(text="思考中…")
         elif kind == "answer":
+            self._answer_streaming = False
             text = str(event.get("text") or "")
-            self._answer.configure(text=f"大脑：{text[:180]}")
+            self._set_answer(f"大脑：{text}")
             seconds = float(event.get("elapsed_ms") or 0) / 1000.0
             self._status.configure(text=f"已回复 · {seconds:.1f}s" if seconds else "已回复")
         elif kind == "error":
@@ -763,11 +822,13 @@ class HubWidget:
                 answer = str(event.get("answer") or "")
                 error = str(event.get("error") or "")
                 if user_text:
-                    self._transcript.configure(text=f"{label} · 你：{user_text[:140]}")
+                    self._set_transcript(f"{label} · 你：{user_text}")
                 if error:
-                    self._answer.configure(text=f"大脑出错：{error[:180]}")
+                    self._answer_streaming = False
+                    self._set_answer(f"大脑出错：{error}")
                 elif answer:
-                    self._answer.configure(text=f"大脑：{answer[:180]}")
+                    self._answer_streaming = False
+                    self._set_answer(f"大脑：{answer}")
                 self._status.configure(text="正在聆听…" if self._listening else f"来自{label} · 已更新")
         elif kind == "history_delete_result":
             self._history_deleting = False
@@ -785,6 +846,340 @@ class HubWidget:
                 else self._format_local_web_error(event.get("message"))
             )
             self._refresh_local_web_ui()
+
+    def _current_settings(self) -> dict[str, str]:
+        getter = getattr(self.hub, "settings", None)
+        if callable(getter):
+            try:
+                value = getter()
+            except Exception:  # noqa: BLE001 - 配置读取失败时退回当前配置
+                value = None
+            if isinstance(value, dict):
+                return {str(key): str(item or "") for key, item in value.items()}
+        cfg = getattr(self.hub, "cfg", None)
+        return {
+            "agent": str(getattr(cfg, "agent", "") or ""),
+            "brain_model": str(getattr(cfg, "brain_model", "") or ""),
+            "workspace": str(getattr(cfg, "workspace", "") or ""),
+            "project": str(getattr(cfg, "project", "") or ""),
+        }
+
+    def _refresh_header(self, settings: dict[str, str] | None = None) -> None:
+        current = settings or self._current_settings()
+        agent_name = current.get("agent") or "codex"
+        project = current.get("project") or current.get("workspace") or ""
+        try:
+            self._title_label.configure(text=f"say-pilot hub · 大脑 {agent_name}")
+            self._project_label.configure(text=Path(project).name if project else "")
+        except tk.TclError:
+            pass
+
+    def _open_settings(self) -> None:
+        window = self._settings_window
+        if window is not None:
+            try:
+                window.deiconify()
+                window.lift()
+                window.focus_set()
+            except tk.TclError:
+                self._settings_window = None
+            else:
+                return
+        current = self._current_settings()
+        workspace = current.get("workspace", "")
+        project = current.get("project", "")
+        if project.rstrip("/\\") == workspace.rstrip("/\\"):
+            project = ""
+        self._settings_agent = current.get("agent") if current.get("agent") in ("codex", "claude") else "codex"
+        self._settings_agent_initial = self._settings_agent
+        self._settings_agent_buttons = {}
+
+        family = self._family
+        window = tk.Toplevel(self._root)
+        window.title("say-pilot 设置")
+        window.geometry("600x470")
+        window.minsize(520, 430)
+        window.configure(bg=BG)
+        window.transient(self._root)
+        window.protocol("WM_DELETE_WINDOW", self._close_settings)
+        self._settings_window = window
+
+        top = tk.Frame(window, bg=BG)
+        top.pack(fill="x", padx=18, pady=(16, 4))
+        tk.Label(
+            top,
+            text="大脑设置",
+            bg=BG,
+            fg=TEXT,
+            font=(family, 15, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            top,
+            text="保存后写入配置文件",
+            bg=BG,
+            fg=MUTED,
+            font=(family, 10),
+        ).pack(side="right")
+
+        actions = tk.Frame(window, bg=BG)
+        actions.pack(side="bottom", fill="x", padx=18, pady=(10, 14))
+        _FlatButton(
+            actions,
+            text="取消",
+            command=self._close_settings,
+            bg=PANEL,
+            fg=TEXT,
+            activebackground=BORDER,
+            activeforeground=TEXT,
+            padx=14,
+            pady=4,
+            font=(family, 11),
+        ).pack(side="right")
+        _FlatButton(
+            actions,
+            text="保存",
+            command=self._save_settings,
+            bg=START,
+            fg=TEXT,
+            activebackground=START_HOVER,
+            activeforeground=TEXT,
+            padx=16,
+            pady=4,
+            font=(family, 11, "bold"),
+        ).pack(side="right", padx=(0, 8))
+
+        tk.Label(
+            window,
+            text="模型留空使用默认模型；项目留空使用工作区目录。切换大脑或工作区会开启新会话。",
+            bg=BG,
+            fg=MUTED,
+            font=(family, 10),
+            anchor="w",
+            justify="left",
+            wraplength=560,
+        ).pack(side="bottom", fill="x", padx=18, pady=(6, 0))
+        self._settings_error = tk.Label(
+            window,
+            text="",
+            bg=BG,
+            fg="#FCA5A5",
+            font=(family, 10),
+            anchor="w",
+            justify="left",
+            wraplength=560,
+        )
+        self._settings_error.pack(side="bottom", fill="x", padx=18, pady=(6, 0))
+
+        form = tk.Frame(window, bg=BG)
+        form.pack(fill="both", expand=True, padx=18, pady=(12, 0))
+        form.grid_columnconfigure(1, weight=1)
+
+        tk.Label(
+            form,
+            text="大脑",
+            bg=BG,
+            fg=MUTED,
+            font=(family, 11),
+        ).grid(row=0, column=0, sticky="w", padx=(0, 14), pady=8)
+        agent_row = tk.Frame(form, bg=BG)
+        agent_row.grid(row=0, column=1, sticky="w", pady=8)
+        for value, label in (("codex", "Codex"), ("claude", "Claude")):
+            button = _FlatButton(
+                agent_row,
+                text=label,
+                command=lambda selected=value: self._choose_settings_agent(selected),
+                bg=PANEL,
+                fg=TEXT,
+                activebackground=BORDER,
+                activeforeground=TEXT,
+                padx=16,
+                pady=4,
+                font=(family, 10, "bold"),
+            )
+            button.pack(side="left", padx=(0, 8))
+            self._settings_agent_buttons[value] = button
+        self._paint_settings_agents()
+
+        tk.Label(
+            form,
+            text="模型",
+            bg=BG,
+            fg=MUTED,
+            font=(family, 11),
+        ).grid(row=1, column=0, sticky="w", padx=(0, 14), pady=8)
+        self._settings_model_entry = self._make_settings_entry(
+            form, current.get("brain_model", "")
+        )
+        self._settings_model_entry.grid(row=1, column=1, sticky="ew", pady=8, ipady=5)
+
+        tk.Label(
+            form,
+            text="工作区",
+            bg=BG,
+            fg=MUTED,
+            font=(family, 11),
+        ).grid(row=2, column=0, sticky="w", padx=(0, 14), pady=8)
+        self._settings_workspace_entry = self._build_settings_directory_row(
+            form, row=2, value=workspace, target="workspace"
+        )
+
+        tk.Label(
+            form,
+            text="项目",
+            bg=BG,
+            fg=MUTED,
+            font=(family, 11),
+        ).grid(row=3, column=0, sticky="w", padx=(0, 14), pady=8)
+        self._settings_project_entry = self._build_settings_directory_row(
+            form, row=3, value=project, target="project"
+        )
+        try:
+            window.focus_set()
+        except tk.TclError:
+            pass
+
+    def _make_settings_entry(self, parent: tk.Misc, value: str) -> tk.Entry:
+        entry = tk.Entry(
+            parent,
+            bg=PANEL,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=START,
+            font=(self._family, 11),
+        )
+        if value:
+            entry.insert(0, value)
+        return entry
+
+    def _build_settings_directory_row(
+        self, form: tk.Frame, *, row: int, value: str, target: str
+    ) -> tk.Entry:
+        wrapper = tk.Frame(form, bg=BG)
+        wrapper.grid(row=row, column=1, sticky="ew", pady=8)
+        entry = self._make_settings_entry(wrapper, value)
+        entry.pack(side="left", fill="x", expand=True, ipady=5)
+        _FlatButton(
+            wrapper,
+            text="选择…",
+            command=lambda: self._browse_settings_directory(target),
+            bg=PANEL,
+            fg=TEXT,
+            activebackground=BORDER,
+            activeforeground=TEXT,
+            padx=10,
+            pady=4,
+            font=(self._family, 10),
+        ).pack(side="left", padx=(6, 0))
+        return entry
+
+    def _paint_settings_agents(self) -> None:
+        for name, button in self._settings_agent_buttons.items():
+            selected = name == self._settings_agent
+            button.set_colors(
+                START if selected else PANEL,
+                START_HOVER if selected else BORDER,
+            )
+
+    def _choose_settings_agent(self, agent: str) -> None:
+        if agent not in ("codex", "claude") or agent == self._settings_agent:
+            return
+        if agent != self._settings_agent_initial and self._settings_model_entry is not None:
+            self._settings_model_entry.delete(0, "end")
+        self._settings_agent = agent
+        self._paint_settings_agents()
+
+    def _browse_settings_directory(self, target: str) -> None:
+        entry = (
+            self._settings_workspace_entry
+            if target == "workspace"
+            else self._settings_project_entry
+        )
+        if entry is None:
+            return
+        workspace_entry = self._settings_workspace_entry
+        initial = entry.get().strip()
+        if not initial and workspace_entry is not None:
+            initial = workspace_entry.get().strip()
+        if not initial or not Path(initial).expanduser().is_dir():
+            initial = str(Path.home())
+        title = "选择工作区" if target == "workspace" else "选择项目目录"
+        try:
+            chosen = filedialog.askdirectory(
+                parent=self._settings_window, initialdir=initial, title=title
+            )
+        except tk.TclError:
+            return
+        if chosen:
+            entry.delete(0, "end")
+            entry.insert(0, chosen)
+
+    def _close_settings(self) -> None:
+        window = self._settings_window
+        self._settings_window = None
+        self._settings_agent_buttons = {}
+        self._settings_model_entry = None
+        self._settings_workspace_entry = None
+        self._settings_project_entry = None
+        self._settings_error = None
+        if window is not None:
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+
+    def _save_settings(self) -> dict[str, Any] | None:
+        apply_settings = getattr(self.hub, "apply_settings", None)
+        if not callable(apply_settings):
+            if self._settings_error is not None:
+                self._settings_error.configure(text="当前大脑不支持修改设置。")
+            return None
+        workspace_entry = self._settings_workspace_entry
+        if workspace_entry is None:
+            return None
+        workspace = workspace_entry.get().strip()
+        if not workspace:
+            if self._settings_error is not None:
+                self._settings_error.configure(text="请填写工作区路径。")
+            workspace_entry.focus_set()
+            return None
+        brain_model = self._settings_model_entry.get().strip() if self._settings_model_entry else ""
+        project = self._settings_project_entry.get().strip() if self._settings_project_entry else ""
+        kwargs = {
+            "agent": self._settings_agent,
+            "brain_model": brain_model,
+            "workspace": workspace,
+            "project": project,
+        }
+        try:
+            result = apply_settings(**kwargs)
+        except Exception as exc:  # noqa: BLE001 - 设置失败展示给用户
+            result = {"ok": False, "message": str(exc)}
+        if not isinstance(result, dict) or not result.get("ok"):
+            message = ""
+            if isinstance(result, dict):
+                message = str(result.get("message") or result.get("error") or "")
+            if self._settings_error is not None:
+                self._settings_error.configure(text=message or "保存设置失败。")
+            return result if isinstance(result, dict) else None
+        saved = result.get("settings")
+        settings = dict(saved) if isinstance(saved, dict) else dict(kwargs)
+        new_session = bool(result.get("new_session"))
+        self._close_settings()
+        self._refresh_header(settings)
+        if new_session:
+            self._set_transcript("你：—")
+            self._set_answer("大脑：—")
+            self._answer_streaming = False
+        try:
+            self._status.configure(
+                text="设置已保存，重启后仍生效 · 已开启新会话" if new_session else "设置已保存，重启后仍生效"
+            )
+        except tk.TclError:
+            pass
+        return result
 
     def _open_history(self) -> None:
         window = self._history_window
@@ -1132,6 +1527,7 @@ class HubWidget:
 
     def _close(self) -> None:
         self._close_history()
+        self._close_settings()
         loop = self._loop
         if loop is not None:
             loop.stop()

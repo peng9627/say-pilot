@@ -15,6 +15,7 @@ from . import approvals
 from .appserver import _stop_process, _truncate, _Transport
 from .backends import (
     AgentRunResult,
+    CLAUDE_BRAIN_TOOLS,
     CLAUDE_DESKTOP_TOOLS,
     CLAUDE_HUB_TOOLS,
     child_env,
@@ -59,7 +60,7 @@ def build_claude_appserver_command(
         args += ["--mcp-config", claude_desktop_mcp_json()]
     if allowed_tools is None:
         allowed_tools = (
-            (*CLAUDE_HUB_TOOLS, *CLAUDE_DESKTOP_TOOLS)
+            (*CLAUDE_HUB_TOOLS, *CLAUDE_BRAIN_TOOLS, *CLAUDE_DESKTOP_TOOLS)
             if brain
             else CLAUDE_DESKTOP_TOOLS
         )

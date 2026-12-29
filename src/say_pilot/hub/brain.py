@@ -23,6 +23,7 @@ from .backends import (
 from .cloud import sync_exchange
 from .config import HUB_AGENTS, HubConfig
 from .state import brain_state_path, now, read_json, write_json
+from ..plugin_config import ConfigError, update_config
 
 BRAIN_INSTRUCTIONS = """你是 say-pilot hub 的协调大脑，负责理解用户需求，并把工作分配给 Codex / Claude。
 
@@ -35,6 +36,16 @@ BRAIN_INSTRUCTIONS = """你是 say-pilot hub 的协调大脑，负责理解用�
 - hub_cancel_task：取消正在运行的任务
 - hub_task_output：查看任务结果与日志尾部
 
+你还有一套只有大脑能用的 say_pilot_brain 专用工具，worker 没有这些工具：
+- brain_computer_status：查看本机 CPU、负载、内存、磁盘、运行时间、hub 当前配置、活跃任务和待审批数量；用户问电脑状态或排查环境时先查这里
+- brain_list_projects：列出工作区项目，包含 Git 分支、更新时间和正在运行的任务数
+- brain_create_project：在工作区新建项目目录，可初始化 Git；只有用户明确要求新建项目时才调用
+- brain_list_sessions：列出 Codex / Claude 的历史会话，可按 engine、project、query 筛选
+- brain_session_status：查看某个会话的状态、消息数、token 用量、最近活动和关联任务，也支持传 hub 任务 id
+- brain_token_usage：按日期范围、engine、project 统计 token 用量，返回总量、每日趋势、分引擎与分项目统计
+- brain_create_session：用当前默认的 agent 和项目为 worker 新建会话并下发任务；适合用户说“在当前项目新开一个会话做 xx”时省去重复参数，也可显式指定 agent、project、permission
+- brain_list_approvals：查看当前等待用户处理的审批
+
 你还可以直接调用 say_pilot 提供的桌面与手机控制工具（list_windows、get_ui_tree、quick、act、act_sequence、screenshot、open_target、phone_* 等）操作本机电脑和手机；用户要求直接操作界面或设备时直接使用，不必再开任务。你派出的 worker 同样具备这些工具，可处理独立的项目或写代码任务。
 
 工作方式：
@@ -46,6 +57,7 @@ BRAIN_INSTRUCTIONS = """你是 say-pilot hub 的协调大脑，负责理解用�
 6. 不确定项目名时先查询，不要猜测路径；任务失败时说明原因并给出下一步建议。
 7. 如果 say_pilot 工具返回 PERMISSION_DENIED，或 permissions 显示缺少辅助功能/屏幕录制权限，直接告诉用户缺哪项权限以及去「系统设置 → 隐私与安全性」哪里授权，等用户处理后再继续；不要改用 osascript、open 或直接启动应用二进制等方式绕过权限，也不要反复重试同一个失败调用。
 8. 需要打开应用、文件或网页时，调用 say_pilot 的 open_target 工具（可用 app 参数指定 Chrome 等应用）；不要用 shell 的 open、osascript 或直接运行应用二进制——大脑的 shell 受权限档位沙箱限制（默认 request 档只允许在工作区内操作），访问不了 LaunchServices，直接运行 GUI 二进制还可能让应用崩溃。
+9. 用户问电脑状态、项目列表、会话列表或 token 用量时，优先用 brain_* 工具查询，不要凭记忆猜测；需要新建项目或新开 worker 会话时分别用 brain_create_project / brain_create_session，并把返回的路径或任务 id 告诉用户。
 """
 
 _SESSION_LOST_MARKERS = (
@@ -292,6 +304,18 @@ class HubBrain:
                 "workspace": str(updated.workspace),
                 "project": str(updated.project),
             }
+            try:
+                written = update_config({
+                    "SAY_PILOT_HUB_AGENT": updated.agent,
+                    "SAY_PILOT_HUB_BRAIN_MODEL": updated.brain_model,
+                    "SAY_PILOT_HUB_WORKSPACE": str(updated.workspace),
+                    "SAY_PILOT_HUB_PROJECT": str(updated.project),
+                })
+            except ConfigError as exc:
+                message = str(exc)
+                if exc.hint:
+                    message = f"{message}。{exc.hint}"
+                return {"ok": False, "error": "CONFIG_WRITE_FAILED", "message": message}
             write_json(self._settings_path(), saved)
             if new_session:
                 state = read_json(self._state_path())
@@ -306,7 +330,12 @@ class HubBrain:
                 write_json(self._state_path(), state)
                 conversations.clear_active(updated.state_dir)
             self.cfg = updated
-            return {"ok": True, "settings": saved, "new_session": new_session}
+            return {
+                "ok": True,
+                "settings": saved,
+                "new_session": new_session,
+                "config_path": str(written),
+            }
 
     def reset_session(self) -> dict[str, Any]:
         with self._settings_lock:

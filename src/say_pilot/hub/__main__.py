@@ -10,6 +10,7 @@
 * ``check``  —— 检查配置、CLI、语音与入口是否就绪（不显示密钥）。
 * ``start`` / ``tasks`` / ``task`` / ``cancel`` / ``message`` —— 任务管理。
 * ``mcp`` / ``runner`` —— 供大脑 agent 与任务 worker 内部调用。
+* ``brain-mcp`` —— 以 MCP stdio 运行大脑专用工具（电脑状态、项目、会话与 token 统计，仅注入大脑）。
 * ``desktop-mcp`` —— 以 MCP stdio 运行 say-pilot 桌面与手机工具，供大脑与 worker 调用。
 """
 
@@ -473,6 +474,7 @@ def _build_parser() -> argparse.ArgumentParser:
     message.add_argument("text", nargs="+")
 
     sub.add_parser("mcp", help="以 MCP stdio 服务运行（供大脑 agent 调用）")
+    sub.add_parser("brain-mcp", help="以 MCP stdio 服务运行大脑专用工具（仅注入大脑）")
     sub.add_parser("desktop-mcp", help="以 MCP stdio 服务运行 say-pilot 桌面与手机工具（供大脑与 worker 调用）")
     runner = sub.add_parser("runner", help="内部任务 worker")
     runner.add_argument("task_id")
@@ -516,6 +518,11 @@ def main(argv: list[str] | None = None) -> int:
             from .mcp_server import main as mcp_main
 
             mcp_main()
+            return 0
+        elif args.command == "brain-mcp":
+            from .brain_mcp import main as brain_mcp_main
+
+            brain_mcp_main()
             return 0
         elif args.command == "desktop-mcp":
             from .. import mcp_server as desktop_mcp

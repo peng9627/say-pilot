@@ -1,6 +1,6 @@
 # 独立 Hub 模式
 
-say-pilot hub 是一个独立桌面入口：本机悬浮窗语音、命令行、网页和 Telegram 都连接到同一个配置好的默认「大脑」agent（Codex 或 Claude），由它通过 MCP 工具把任务分配给不同项目里的 Codex / Claude 并行执行。正式网页和 Telegram webhook 发布在 Cloudflare Worker 上，本机 App 通过 `CloudRelay` 轮询任务并回传结果；接入时不需要在 Codex 或 Claude 会话里安装 say-pilot 技能或插件：大脑和 worker 启动时都会自动注入 say-pilot 的 35 个桌面与手机控制工具，`skills/say-pilot/SKILL.md` 只是给宿主模型的使用指引。项目和任务不需要单独的列表界面，直接问大脑即可；网页只保留与大脑的聊天记录列表（带来源，可回看历史会话）。多台电脑同时启动时，网页和 Telegram 都可以选择目标电脑，并切换该电脑的大脑 agent、模型、工作区和项目。
+say-pilot hub 是一个独立桌面入口：本机悬浮窗语音、命令行、网页和 Telegram 都连接到同一个配置好的默认「大脑」agent（Codex 或 Claude），由它通过 MCP 工具把任务分配给不同项目里的 Codex / Claude 并行执行。正式网页和 Telegram webhook 发布在 Cloudflare Worker 上，本机 App 通过 `CloudRelay` 轮询任务并回传结果；接入时不需要在 Codex 或 Claude 会话里安装 say-pilot 技能或插件：大脑和 worker 启动时都会自动注入 say-pilot 的 35 个桌面与手机控制工具，大脑还会额外获得 8 个 `say_pilot_brain` 专用工具来查看电脑、项目、会话和 token 用量，以及新建项目或 worker 会话；worker 不会加载这 8 个工具。`skills/say-pilot/SKILL.md` 只是给宿主模型的使用指引。项目和任务不需要单独的列表界面，直接问大脑即可；网页只保留与大脑的聊天记录列表（带来源，可回看历史会话）。多台电脑同时启动时，网页和 Telegram 都可以选择目标电脑，并切换该电脑的大脑 agent、模型、工作区和项目。
 
 ## 工作方式
 
@@ -10,7 +10,7 @@ say-pilot hub 是一个独立桌面入口：本机悬浮窗语音、命令行、
 Cloudflare Worker（登录、网页、Telegram webhook、会话历史、任务队列）
         ↕ /agent/poll、/agent/result
 本机 say-pilot-hub App（CloudRelay + HubBrain）
-        ↓ MCP stdio（9 个 hub_* 协调工具 + 35 个 say_pilot 桌面/手机工具）
+        ↓ MCP stdio（大脑：9 个 hub_* + 8 个 brain_* + 35 个 say_pilot；worker：35 个 say_pilot）
                  任务状态与 runner 进程
                     ↙              ↘
               Codex CLI         Claude CLI（应用内置）
@@ -20,9 +20,9 @@ Cloudflare Worker（登录、网页、Telegram webhook、会话历史、任务�
 本机悬浮窗语音 / 命令行 ask ──→ HubBrain，并通过 /agent/exchange 同步聊天记录
 ```
 
-大脑每次启动时通过命令行参数注入 `say_pilot_hub`（9 个协调工具）和 `say_pilot`（35 个桌面与手机工具）两个 MCP 服务，会话记录保存在状态目录的 `brain.json` 里，按「agent + 项目」续聊；续聊发现旧会话丢失时会自动新建一次。大脑自己的权限由配置文件里的 `SAY_PILOT_HUB_BRAIN_PERMISSION` 决定，三档对齐 Codex 桌面端：`request`（请求批准，默认）、`auto-review`（帮我批准，仅 Codex）、`full-access`（完全访问）。Codex 大脑的三档都通过 `codex app-server` 交互式运行，因此大脑工作期间可以继续发送消息并直接 steer 当前轮次。`request` 档使用 `workspace-write` 沙箱和 `on-request` 审批，`auto-review` 档使用 `workspace-write` 沙箱和自动评审，`full-access` 档使用 `danger-full-access` 沙箱和 `approval_policy="never"`。需要审批的操作会生成审批卡片，推送到桌面悬浮窗、本地网页与 Telegram，云模式下同时推送到 Cloudflare 网页与 Telegram，任一端点击「允许」或「拒绝」后回传给 Codex，超时（`SAY_PILOT_HUB_APPROVAL_TIMEOUT`，默认 600 秒）视为拒绝。三个档位都会把 say-pilot 自己的 `say_pilot_hub`、`say_pilot` 两个 MCP 服务设成 `default_tools_approval_mode="approve"`，保证协调工具与桌面/手机工具无需逐个确认。Claude 不需要单独安装 CLI：启动时自动探测 Claude 桌面应用内置的 Claude Code 二进制，并复用桌面登录凭据；Claude 大脑的 `request` 档通过该内置 CLI 的 `--input-format stream-json --output-format stream-json --permission-mode manual --permission-prompt-tool stdio` 交互运行，用 `can_use_tool` 控制请求把需要审批的工具调用转成同一套审批卡片，推送到桌面悬浮窗、本地网页与 Telegram（云模式下为 Cloudflare 网页与 Telegram），由用户点击允许或拒绝，超时视为拒绝；`say_pilot_hub` 与 `say_pilot` 的 MCP 工具通过 `--allowedTools` 预先放行；`full-access` 档用 `--dangerously-skip-permissions`，`auto-review` 档不支持（Claude CLI 没有自动评审子代理，会返回 `BRAIN_PERMISSION_UNSUPPORTED`）。两者都可以直接操作本机界面或手机，也可以把独立任务分配给 worker。
+大脑每次启动时通过命令行参数注入 `say_pilot_hub`（9 个协调工具）、`say_pilot_brain`（8 个状态与会话专用工具）和 `say_pilot`（35 个桌面与手机工具）三个 MCP 服务，会话记录保存在状态目录的 `brain.json` 里，按「agent + 项目」续聊；续聊发现旧会话丢失时会自动新建一次。大脑自己的权限由配置文件里的 `SAY_PILOT_HUB_BRAIN_PERMISSION` 决定，三档对齐 Codex 桌面端：`request`（请求批准，默认）、`auto-review`（帮我批准，仅 Codex）、`full-access`（完全访问）。Codex 大脑的三档都通过 `codex app-server` 交互式运行，因此大脑工作期间可以继续发送消息并直接 steer 当前轮次。`request` 档使用 `workspace-write` 沙箱和 `on-request` 审批，`auto-review` 档使用 `workspace-write` 沙箱和自动评审，`full-access` 档使用 `danger-full-access` 沙箱和 `approval_policy="never"`。需要审批的操作会生成审批卡片，推送到桌面悬浮窗、本地网页与 Telegram，云模式下同时推送到 Cloudflare 网页与 Telegram，任一端点击「允许」或「拒绝」后回传给 Codex，超时（`SAY_PILOT_HUB_APPROVAL_TIMEOUT`，默认 600 秒）视为拒绝。三个档位都会把 say-pilot 自己的 `say_pilot_hub`、`say_pilot_brain`、`say_pilot` 三个 MCP 服务设成 `default_tools_approval_mode="approve"`，保证协调工具、状态工具与桌面/手机工具无需逐个确认。Claude 不需要单独安装 CLI：启动时自动探测 Claude 桌面应用内置的 Claude Code 二进制，并复用桌面登录凭据；Claude 大脑的 `request` 档通过该内置 CLI 的 `--input-format stream-json --output-format stream-json --permission-mode manual --permission-prompt-tool stdio` 交互运行，用 `can_use_tool` 控制请求把需要审批的工具调用转成同一套审批卡片，推送到桌面悬浮窗、本地网页与 Telegram（云模式下为 Cloudflare 网页与 Telegram），由用户点击允许或拒绝，超时视为拒绝；`say_pilot_hub`、`say_pilot_brain` 与 `say_pilot` 的 MCP 工具通过 `--allowedTools` 预先放行；`full-access` 档用 `--dangerously-skip-permissions`，`auto-review` 档不支持（Claude CLI 没有自动评审子代理，会返回 `BRAIN_PERMISSION_UNSUPPORTED`）。两者都可以直接操作本机界面或手机，也可以把独立任务分配给 worker。
 
-真正动手的是 runner 进程拉起的 worker CLI：每个任务的权限档位由大脑在 `hub_start_task(permission=...)` 里按任务指定，不写时默认 `request`。Codex 的三个权限档位全部通过 `codex app-server` 交互式运行，`request` 使用 `workspace-write` 沙箱和 `on-request` 审批，`auto-review` 使用 `workspace-write` 沙箱和自动评审，`full-access` 使用 `danger-full-access` 沙箱和 `approval_policy="never"`。需要审批的操作会推送到桌面悬浮窗、本地网页与 Telegram（云模式下为 Cloudflare 网页与 Telegram），由用户点击允许或拒绝，超时视为拒绝；三个档位都会把 `say_pilot` MCP 服务设成 `default_tools_approval_mode="approve"`，保证 worker 的桌面与手机工具调用不会被审批拦住。Claude 的 `request` 档通过同一套 stream-json 交互协议运行，用 `--permission-mode manual --permission-prompt-tool stdio` 将需要审批的工具调用推送到审批中心，`say_pilot` 的 35 个 MCP 工具通过 `--allowedTools` 预先放行，`full-access` 档用 `--dangerously-skip-permissions`，同样不支持 `auto-review`。续聊同一任务会沿用该任务创建时的档位，并重新声明沙箱与审批策略。无论大脑还是 worker、新会话还是续聊，启动时都会注入 `say_pilot` MCP 服务（35 个桌面与手机工具），所以 worker 不需要另外安装技能或插件也能控制电脑和手机。启动任务不会阻塞大脑，多个任务可以同时运行，数量受 `SAY_PILOT_HUB_MAX_CONCURRENT` 限制。
+真正动手的是 runner 进程拉起的 worker CLI：每个任务的权限档位由大脑在 `hub_start_task(permission=...)` 里按任务指定，不写时默认 `request`。Codex 的三个权限档位全部通过 `codex app-server` 交互式运行，`request` 使用 `workspace-write` 沙箱和 `on-request` 审批，`auto-review` 使用 `workspace-write` 沙箱和自动评审，`full-access` 使用 `danger-full-access` 沙箱和 `approval_policy="never"`。需要审批的操作会推送到桌面悬浮窗、本地网页与 Telegram（云模式下为 Cloudflare 网页与 Telegram），由用户点击允许或拒绝，超时视为拒绝；三个档位都会把 `say_pilot` MCP 服务设成 `default_tools_approval_mode="approve"`，保证 worker 的桌面与手机工具调用不会被审批拦住。Claude 的 `request` 档通过同一套 stream-json 交互协议运行，用 `--permission-mode manual --permission-prompt-tool stdio` 将需要审批的工具调用推送到审批中心，`say_pilot` 的 35 个 MCP 工具通过 `--allowedTools` 预先放行，`full-access` 档用 `--dangerously-skip-permissions`，同样不支持 `auto-review`。续聊同一任务会沿用该任务创建时的档位，并重新声明沙箱与审批策略。无论大脑还是 worker、新会话还是续聊，启动时都会注入 `say_pilot` MCP 服务（35 个桌面与手机工具），所以 worker 不需要另外安装技能或插件也能控制电脑和手机。`say_pilot_brain` 只注入大脑；worker 的 Codex、Claude 以及续聊命令都不包含这个服务，也不会获得 `brain_*` 工具。启动任务不会阻塞大脑，多个任务可以同时运行，数量受 `SAY_PILOT_HUB_MAX_CONCURRENT` 限制。
 
 ## 配置
 
@@ -84,7 +84,7 @@ SAY_PILOT_HUB_CLOUD_TOKEN = "和 Worker 的 CENTER_AGENT_TOKEN 相同"
 say-pilot-hub            # 等价于 say-pilot-hub widget
 ```
 
-悬浮窗支持开始 / 暂停连续语音聆听并显示转写与回复，默认朗读回复；来自网页、Telegram 和命令行的新往来也会实时显示在悬浮窗里。点底部“历史”会打开本地历史会话窗口，可按来源查看全部会话并删除（删除会同时同步到云端）。悬浮窗内的“本地网页”区域可以随时打开或关闭本地网页服务；打开后会显示实际访问地址，并可点“打开浏览器”直接访问，关闭后立即停止监听。未配置 `SAY_PILOT_HUB_WEB_USERS` 时会提示缺少网页登录账号。
+悬浮窗支持开始 / 暂停连续语音聆听并显示转写与回复，默认朗读回复；来自网页、Telegram 和命令行的新往来也会实时显示在悬浮窗里。点底部“历史”会打开本地历史会话窗口，可按来源查看全部会话并删除（删除会同时同步到云端）。悬浮窗底部的操作区分成两行并固定在窗口底部；转写和回复在窗口内的滚动区域显示，长文本不会改变窗口高度或把底部按钮挤出可视范围。点“设置”可修改大脑、模型、工作区与项目，保存时同步写入 `say-pilot.conf`，下次启动继续使用；切换大脑或工作区会开启新会话。悬浮窗内的“本地网页”区域可以随时打开或关闭本地网页服务；打开后会显示实际访问地址，并可点“打开浏览器”直接访问，关闭后立即停止监听。未配置 `SAY_PILOT_HUB_WEB_USERS` 时会提示缺少网页登录账号。
 
 没有配置云端入口且已配置网页账号时，`widget` 会像以前一样自动启动本地网页；配置了云端入口时，本地网页默认关闭，可随时从悬浮窗打开，云端入口仍由底部“云端网页”按钮打开。`--no-web`、`--no-telegram` 可分别隐藏本地网页控制区并关闭本地 Telegram 入口，也可用 `--agent`、`--project` 临时覆盖默认大脑与项目。
 
@@ -112,6 +112,8 @@ Telegram 只有白名单用户的私聊消息会被处理（群聊消息直接�
 桌面悬浮窗、命令行和语音的大脑对话会通过 `HubBrain` 同步到 Worker 的 `conversations`，因此网页聊天列表能看到全部来源：本地语音 / 网页 / Telegram / 命令行。三端共用同一个大脑上下文：无论从哪一端发送，后续在另一端继续发消息都会沿用它；桌面端、网页和 Telegram 里的新往来也会实时出现在另外两端。网络异常时本机会把未送达的往来和删除请求写入状态目录，恢复连接后自动重试。
 
 本机的 `say-pilot-hub web`、`say-pilot-hub telegram`、`say-pilot-hub serve` 仍保留作为调试入口；当配置了 `SAY_PILOT_HUB_CLOUD_URL` 和 `SAY_PILOT_HUB_CLOUD_TOKEN` 时，`widget`/`serve` 会优先启动 CloudRelay，不再启动本机 Telegram 长轮询，避免和 Cloudflare webhook 冲突。此时仍可在 `widget` 悬浮窗按需打开本地网页；`serve` 不提供悬浮窗开关。
+
+`CloudRelay` 把同一个云端任务在 2 秒窗口内产生的流式片段合并后上报 `/agent/result`；大脑轮次完成或停止时，尚未发送的缓冲会直接丢弃，由最终结果消息提交全文。空闲时每 2 秒轮询一次，worker 运行期间仍保持 1 秒心跳。这样减少发布到 Cloudflare Durable Object 的中间写入，同时保留运行中进度和在线状态。
 
 ### Cloudflare Worker 部署
 
@@ -154,6 +156,9 @@ say-pilot-hub cancel t1a2b3c4
 
 # 以 MCP stdio 运行 say-pilot 桌面与手机工具（Hub 会自动注入，也可单独给其他 MCP 客户端注册）
 say-pilot-hub desktop-mcp
+
+# 以 MCP stdio 运行仅大脑使用的状态与会话工具
+say-pilot-hub brain-mcp
 ```
 
 `start` 的 `--agent` 是执行任务的 worker，默认跟随配置里的默认大脑；`--permission` 按任务指定 worker 权限档位（`request` / `auto-review` / `full-access`，缺省 `request`，`auto-review` 仅 Codex 支持）。`message` 只对已经结束且有会话 id 的任务续聊，会沿用原会话和该任务的权限档位重新启动一轮。
@@ -184,6 +189,23 @@ say-pilot-hub desktop-mcp
 
 项目参数为相对路径时必须在工作区内；绝对路径必须存在。任务状态包括 `queued`、`running`、`done`、`failed`、`cancelled`。
 
+### say_pilot_brain 大脑专用工具
+
+以下 8 个工具只注入大脑（服务名 `say_pilot_brain`），worker 不加载：
+
+| 工具 | 作用 |
+|---|---|
+| `brain_computer_status` | 查看 CPU、负载、内存、磁盘、运行时间、hub 当前配置、活跃任务数与待审批数量 |
+| `brain_list_projects` | 列出工作区里的项目，包含 Git 分支、更新时间与活跃任务数，可选查看未提交变更 |
+| `brain_create_project` | 在工作区下新建项目目录，可按需执行 `git init` |
+| `brain_list_sessions` | 按最近活动列出 Codex / Claude 会话，可按 engine、project、关键词筛选并查看状态 |
+| `brain_session_status` | 查看指定会话或 hub 任务的状态、项目、消息数、token 用量、最近活动和关联任务 |
+| `brain_token_usage` | 按最近几天或日期范围统计 token，返回总量、每日趋势、分引擎与分项目统计，可按 engine、project 筛选 |
+| `brain_create_session` | 为 worker 新建会话并下发任务，默认沿用当前配置的 agent 与项目，可覆盖 agent、project、name、permission，返回任务 id |
+| `brain_list_approvals` | 列出当前等待用户处理的审批请求 |
+
+大脑在需要查询电脑、项目、会话或 token 用量时使用这些工具；新建项目和新建 worker 会话也由大脑统一调用。`brain_create_session` 返回的任务继续用 `hub_task_status` 或 `hub_wait_task` 跟踪。
+
 ### say_pilot 桌面与手机工具
 
 大脑和 worker 都会自动获得以下 35 个工具（服务名 `say_pilot`），不需要执行安装脚本：
@@ -203,7 +225,7 @@ say-pilot-hub desktop-mcp
 - `tasks/<id>.json`：任务状态与结果；同目录的 `.log` 保存原始输出，`.last.txt` 为 Codex 最后一条回复
 - `conversations.json`：聊天会话与消息（含每条消息的来源：`desktop` / `web` / `telegram` / `cli`），最多保留 200 个会话、每个会话最近 1000 条消息
 - `web-chat.json`：旧版网页历史；首次读取时会自动迁移为 `conversations.json` 里一个来源为网页的历史会话，原文件保留不删
-- `brain-settings.json`：从网页或 Telegram 切换后的大脑设置（agent、模型、工作区、项目），启动时自动恢复
+- `brain-settings.json`：从悬浮窗、网页或 Telegram 切换后的大脑设置缓存（agent、模型、工作区、项目），与 `say-pilot.conf` 同步写入并在启动时恢复
 - `cloud-outbox.json`：云端同步失败的往来，带稳定 `exchange_id`，重连后按顺序重试
 - `cloud-deletes.json`：云端删除失败的会话 id，重连后自动重试删除
 
@@ -229,7 +251,7 @@ Cloudflare Worker 的 Durable Object 保存云端会话历史，本机启动时�
 
 之后运行 `scripts/build_app.py` 会自动使用该证书签名。证书和受保护的钥匙串口令保存在 `~/Library/Application Support/say-pilot-hub/signing/`；同一证书签名的后续构建会保持相同的 macOS 权限身份。首次从临时签名切换到该证书时需要重新授权一次，删除该目录后重新生成证书也会重置权限。临时需要恢复旧行为时可给打包脚本传 `--ad-hoc`。
 
-打包产物已内置 `say_pilot.mcp_server`，冻结程序里的 `say-pilot-hub desktop-mcp` 同样可完成 MCP 握手并列出 35 个工具。
+打包产物已内置 `say_pilot.mcp_server` 与 `say_pilot.hub.brain_mcp`，冻结程序里的 `say-pilot-hub desktop-mcp` 和 `say-pilot-hub brain-mcp` 同样可以完成 MCP 握手并列出对应工具。
 
 ## 与旧 tgbot-codex 的关系
 

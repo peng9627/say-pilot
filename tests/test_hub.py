@@ -21,6 +21,7 @@ from say_pilot.hub import __main__ as hub_cli
 from say_pilot.hub import approvals, conversations
 from say_pilot.hub import tasks
 from say_pilot.hub.backends import (
+    BRAIN_TOOL_NAMES,
     DESKTOP_TOOL_NAMES,
     HUB_TOOL_NAMES,
     build_claude_command,
@@ -467,10 +468,13 @@ def test_brain_codex_uses_mcp_and_resumes_session(tmp_path, monkeypatch, fake_cl
     assert any("SAY_PILOT_HUB_BRAIN_PERMISSION" in str(part) for part in argv)
     assert any(str(part).startswith("mcp_servers.say_pilot_hub.command=") for part in argv)
     assert any(str(part).startswith("mcp_servers.say_pilot_hub.args=") for part in argv)
+    assert any(str(part).startswith("mcp_servers.say_pilot_brain.command=") for part in argv)
+    assert any(str(part).startswith("mcp_servers.say_pilot_brain.args=") for part in argv)
     assert any(str(part).startswith("mcp_servers.say_pilot.command=") for part in argv)
     assert any(str(part).startswith("mcp_servers.say_pilot.args=") for part in argv)
     assert any("SAY_PILOT_HUB_APPROVAL_TIMEOUT" in str(part) for part in argv)
     assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in argv
+    assert 'mcp_servers.say_pilot_brain.default_tools_approval_mode="approve"' in argv
     assert 'mcp_servers.say_pilot.default_tools_approval_mode="approve"' in argv
     assert "用户消息" in records[0]["prompt"]
     assert records[0]["cwd"] == str(cfg.project)
@@ -574,6 +578,9 @@ def test_brain_claude_uses_mcp_json_and_allowed_tools(tmp_path, monkeypatch, fak
     assert server["args"] == ["-m", "say_pilot.hub", "mcp"]
     assert server["env"]["SAY_PILOT_HUB_STATE_DIR"] == str(cfg.state_dir)
     assert not any("WEB" in key or "TELEGRAM" in key for key in server["env"])
+    brain_server = mcp["mcpServers"]["say_pilot_brain"]
+    assert brain_server["args"] == ["-m", "say_pilot.hub", "brain-mcp"]
+    assert brain_server["env"]["SAY_PILOT_HUB_STATE_DIR"] == str(cfg.state_dir)
     desktop = mcp["mcpServers"]["say_pilot"]
     assert desktop["args"] == ["-m", "say_pilot.mcp_server"]
     assert argv[argv.index("--permission-mode") + 1] == "manual"
@@ -583,6 +590,7 @@ def test_brain_claude_uses_mcp_json_and_allowed_tools(tmp_path, monkeypatch, fak
     allowed = argv[argv.index("--allowedTools") + 1:]
     short_names = {name.rsplit("__", 1)[-1] for name in allowed}
     assert set(HUB_TOOL_NAMES).issubset(short_names)
+    assert set(BRAIN_TOOL_NAMES).issubset(short_names)
     assert set(DESKTOP_TOOL_NAMES).issubset(short_names)
 
     resumed = brain.ask("again")
@@ -631,6 +639,7 @@ def test_brain_codex_permission_tiers(
         assert first["params"]["approvalsReviewer"] == "user"
     if tier in ("request", "auto-review", "full-access"):
         assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in argv
+        assert 'mcp_servers.say_pilot_brain.default_tools_approval_mode="approve"' in argv
         assert 'mcp_servers.say_pilot.default_tools_approval_mode="approve"' in argv
 
     assert brain.ask("第二句")["ok"] is True
@@ -642,6 +651,7 @@ def test_brain_codex_permission_tiers(
         assert second["params"]["approvalPolicy"] == ("never" if tier == "full-access" else "on-request")
         assert second["params"]["approvalsReviewer"] == ("auto_review" if tier == "auto-review" else "user")
         assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in second["argv"]
+        assert 'mcp_servers.say_pilot_brain.default_tools_approval_mode="approve"' in second["argv"]
     else:
         resumed = second["argv"]
         assert "resume" in resumed
@@ -651,6 +661,7 @@ def test_brain_codex_permission_tiers(
             assert resumed[resumed.index("--approvals-reviewer") + 1] == resume_reviewer
             assert "--approve-for-me" not in resumed
             assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in resumed
+            assert 'mcp_servers.say_pilot_brain.default_tools_approval_mode="approve"' in resumed
         else:
             assert 'approval_policy="never"' in resumed
             assert "--approvals-reviewer" not in resumed
@@ -673,7 +684,7 @@ def test_brain_claude_permission_tiers(tmp_path, monkeypatch, fake_clis):
     assert "--permission-mode" not in argv
     assert "--allowedTools" not in argv
     payload = json.loads(argv[argv.index("--mcp-config") + 1])
-    assert set(payload["mcpServers"]) == {"say_pilot_hub", "say_pilot"}
+    assert set(payload["mcpServers"]) == {"say_pilot_hub", "say_pilot_brain", "say_pilot"}
 
     (tmp_path / "blocked").mkdir()
     blocked = HubBrain(
@@ -716,6 +727,7 @@ def test_worker_commands_include_desktop_mcp(tmp_path, monkeypatch):
     assert any(str(part).startswith("mcp_servers.say_pilot.command=") for part in codex)
     assert any(str(part).startswith("mcp_servers.say_pilot.args=") for part in codex)
     assert not any("say_pilot_hub" in str(part) for part in codex)
+    assert not any("say_pilot_brain" in str(part) for part in codex)
 
     resumed = build_codex_command("codex-cli", project=tmp_path, session_id="sid-1")
     assert "--approvals-reviewer" in resumed
@@ -757,6 +769,7 @@ def test_build_commands_apply_explicit_permission(tmp_path):
         "codex-cli", project=tmp_path, brain=True, permission="request", mcp_env={}
     )
     assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in brain_request
+    assert 'mcp_servers.say_pilot_brain.default_tools_approval_mode="approve"' in brain_request
     assert 'mcp_servers.say_pilot.default_tools_approval_mode="approve"' in brain_request
 
     request_resume = build_codex_command(
@@ -793,7 +806,7 @@ def test_build_commands_apply_explicit_permission(tmp_path):
     )
     assert "--dangerously-skip-permissions" in claude_brain_full
     payload = json.loads(claude_brain_full[claude_brain_full.index("--mcp-config") + 1])
-    assert set(payload["mcpServers"]) == {"say_pilot_hub", "say_pilot"}
+    assert set(payload["mcpServers"]) == {"say_pilot_hub", "say_pilot_brain", "say_pilot"}
     with pytest.raises(ValueError):
         build_claude_command("claude-cli", permission="auto-review")
     with pytest.raises(ValueError):
@@ -1572,6 +1585,136 @@ def test_cloud_relay_handles_ask_and_reset(tmp_path):
     }
 
 
+def test_cloud_relay_batches_stream_deltas_and_drops_finished_turns(tmp_path):
+    import threading
+
+    from say_pilot.hub.cloud import CloudRelay
+
+    class FakeHub:
+        busy = False
+
+        def __init__(self):
+            self.listeners = []
+
+        def add_listener(self, listener):
+            self.listeners.append(listener)
+
+        def emit(self, event):
+            for listener in list(self.listeners):
+                listener(event)
+
+    class FakeClient:
+        def __init__(self):
+            self.results = []
+            self.polls = []
+            self.condition = threading.Condition()
+
+        def poll(self, status):
+            self.polls.append(status)
+            return {"ok": True, "job": None}
+
+        def result(self, payload):
+            with self.condition:
+                self.results.append(payload)
+                self.condition.notify_all()
+            return {"ok": True}
+
+        def wait_for(self, predicate, timeout=2.0):
+            deadline = time.monotonic() + timeout
+            with self.condition:
+                while not predicate():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise AssertionError("等待流式聚合结果超时")
+                    self.condition.wait(timeout=remaining)
+
+    cfg = HubConfig(
+        agent="codex",
+        project=tmp_path,
+        workspace=tmp_path,
+        state_dir=tmp_path / "state",
+        cloud_url="https://cloud.example",
+        cloud_token="test-token",
+    )
+    hub = FakeHub()
+    relay = CloudRelay(cfg, hub)
+    relay.client = FakeClient()
+    relay._imported = True
+    relay._progress_interval = 0.05
+    relay.start()
+    try:
+        for text in ("第一段", "第二段", "第三段"):
+            hub.emit(
+                {
+                    "type": "brain.text.delta",
+                    "client_id": "job-1",
+                    "turn_id": "turn-1",
+                    "text": text,
+                }
+            )
+        hub.emit(
+            {
+                "type": "brain.text.delta",
+                "client_id": "job-2",
+                "turn_id": "turn-2",
+                "text": "完成后不应再发送",
+            }
+        )
+        hub.emit(
+            {
+                "type": "brain.turn.completed",
+                "client_id": "job-2",
+                "turn_id": "turn-2",
+                "answer": "最终答复",
+            }
+        )
+        hub.emit(
+            {
+                "type": "brain.text.delta",
+                "client_id": "job-3",
+                "turn_id": "turn-3",
+                "text": "旧轮次",
+            }
+        )
+        hub.emit(
+            {
+                "type": "brain.text.delta",
+                "client_id": "job-3",
+                "turn_id": "turn-4",
+                "text": "新轮次",
+            }
+        )
+        hub.emit(
+            {
+                "type": "brain.text.delta",
+                "client_id": "job-4",
+                "turn_id": "turn-5",
+                "text": "另一个任务",
+            }
+        )
+
+        relay.client.wait_for(
+            lambda: len({item["job_id"] for item in relay.client.results}) >= 3
+        )
+        time.sleep(0.1)
+
+        results = list(relay.client.results)
+        job_one = [item for item in results if item["job_id"] == "job-1"]
+        job_two = [item for item in results if item["job_id"] == "job-2"]
+        job_three = [item for item in results if item["job_id"] == "job-3"]
+        job_four = [item for item in results if item["job_id"] == "job-4"]
+        assert len(job_one) == 1
+        assert job_one[0]["progress"]["text"] == "第一段第二段第三段"
+        assert job_one[0]["progress"]["turn_id"] == "turn-1"
+        assert job_two == []
+        assert len(job_three) == 1
+        assert job_three[0]["progress"]["text"] == "新轮次"
+        assert len(job_four) == 1
+        assert job_four[0]["progress"]["text"] == "另一个任务"
+    finally:
+        relay.stop()
+
+
 def test_cloud_relay_keeps_heartbeat_while_ask_runs(tmp_path):
     import threading
 
@@ -1872,6 +2015,15 @@ def test_brain_settings_switch_agent_workspace_model_and_persist(
     (workspace_b / "app").mkdir(parents=True)
     workspace_c = tmp_path / "ws-c"
     workspace_c.mkdir()
+    cfg_path = tmp_path / "say-pilot.conf"
+    cfg_path.write_text(
+        "# 保留注释\n"
+        "SAY_PILOT_HUB_STATE_DIR = " + _toml_string(tmp_path / "state") + "\n"
+        "SAY_PILOT_HUB_CODEX_BIN = " + _toml_string(fake_clis["codex"]) + "\n"
+        "SAY_PILOT_HUB_CLAUDE_BIN = " + _toml_string(fake_clis["claude"]) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(cfg_path))
     cfg = _make_cfg(
         tmp_path,
         fake_clis,
@@ -1934,6 +2086,15 @@ def test_brain_settings_switch_agent_workspace_model_and_persist(
     assert workspace_only["ok"] is True and workspace_only["new_session"] is True
     assert workspace_only["settings"]["project"] == str(workspace_c.resolve())
     assert brain.cfg.project == workspace_c.resolve()
+    assert workspace_only["config_path"] == str(cfg_path)
+    from say_pilot.plugin_config import load_config
+
+    written = load_config(cfg_path)
+    assert written.values["SAY_PILOT_HUB_AGENT"] == "claude"
+    assert written.values["SAY_PILOT_HUB_BRAIN_MODEL"] == "claude-opus-4-1"
+    assert written.values["SAY_PILOT_HUB_WORKSPACE"] == str(workspace_c.resolve())
+    assert written.values["SAY_PILOT_HUB_PROJECT"] == str(workspace_c.resolve())
+    assert "# 保留注释" in cfg_path.read_text(encoding="utf-8")
 
     before = brain.settings()
     bad_agent = brain.apply_settings(agent="gemini")
@@ -1946,7 +2107,11 @@ def test_brain_settings_switch_agent_workspace_model_and_persist(
     assert missing_project["ok"] is False and missing_project["error"] == "PROJECT_NOT_FOUND"
     assert brain.settings() == before
 
-    restored = HubBrain(cfg)
+    (cfg.state_dir / "brain-settings.json").unlink()
+    from_config = HubBrain(HubConfig.load())
+    assert from_config.settings() == before
+
+    restored = HubBrain(HubConfig.load())
     assert restored.settings() == before
     result = restored.ask("重启后", source="cli")
     assert result["ok"] is True and result["agent"] == "claude"

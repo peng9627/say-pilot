@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from say_pilot import plugin_config
-from say_pilot.plugin_config import ConfigError, config_path, load_config
+from say_pilot.plugin_config import ConfigError, config_path, load_config, update_config
 from say_pilot.voice import __main__ as voice_cli
 from say_pilot.voice import tts as tts_mod
 from say_pilot.voice.stt import DEFAULT_BASE_URL, SttConfig
@@ -95,6 +95,40 @@ def test_missing_file_keeps_defaults(monkeypatch, tmp_path):
     assert cfg.provider == "auto"
     assert cfg.base_url == DEFAULT_BASE_URL
     assert TtsConfig.from_env().voice == ""
+
+
+def test_update_config_preserves_comments_and_other_keys(monkeypatch, tmp_path):
+    path = tmp_path / "say-pilot.conf"
+    path.write_text(
+        "# 用户注释\n"
+        'SAY_PILOT_HUB_AGENT = "codex"\n'
+        'SAY_PILOT_STT_MODEL = "whisper"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
+
+    written = update_config({
+        "SAY_PILOT_HUB_AGENT": "claude",
+        "SAY_PILOT_HUB_BRAIN_MODEL": 'model "quoted"',
+    })
+
+    assert written == path
+    text = path.read_text(encoding="utf-8")
+    assert text.count("SAY_PILOT_HUB_AGENT") == 1
+    assert "# 用户注释" in text
+    assert load_config(path).values["SAY_PILOT_STT_MODEL"] == "whisper"
+    assert load_config(path).values["SAY_PILOT_HUB_AGENT"] == "claude"
+    assert load_config(path).values["SAY_PILOT_HUB_BRAIN_MODEL"] == 'model "quoted"'
+
+
+def test_update_config_rejects_unknown_keys_without_changing_file(tmp_path):
+    path = tmp_path / "say-pilot.conf"
+    path.write_text('SAY_PILOT_HUB_AGENT = "codex"\n', encoding="utf-8")
+
+    with pytest.raises(ConfigError):
+        update_config({"SAY_PILOT_LLM_API_KEY": "secret"}, path=path)
+
+    assert path.read_text(encoding="utf-8") == 'SAY_PILOT_HUB_AGENT = "codex"\n'
 
 
 def test_invalid_stt_provider_is_rejected_without_leaking_value(monkeypatch, tmp_path):

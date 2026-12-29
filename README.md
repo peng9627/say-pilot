@@ -6,7 +6,7 @@
 
 后续优化路线见 [docs/optimization-roadmap.md](./docs/optimization-roadmap.md)。
 
-独立桌面入口（Hub 模式）：悬浮语音窗、Cloudflare Worker 网页与 Telegram 都连接配置好的默认「大脑」agent，由它通过 MCP 把任务分配给不同项目的 Codex / Claude 并行执行；网页和 Telegram webhook 发布在 Cloudflare Worker 上，本机 App 通过 CloudRelay 拉取任务并回传结果。大脑与 worker 启动时都会自动注入 say-pilot 的 35 个桌面与手机工具，不需要在 agent 会话里安装技能或插件，也不需要项目 / 任务会话列表；网页只保留与大脑的聊天记录列表（带来源，可回看、删除），网页和 Telegram 可选择多台电脑并切换大脑 agent、模型、工作区与项目。配置、用法与打包见 [docs/hub.md](./docs/hub.md)。
+独立桌面入口（Hub 模式）：悬浮语音窗、Cloudflare Worker 网页与 Telegram 都连接配置好的默认「大脑」agent，由它通过 MCP 把任务分配给不同项目的 Codex / Claude 并行执行；网页和 Telegram webhook 发布在 Cloudflare Worker 上，本机 App 通过 CloudRelay 拉取任务并回传结果。大脑与 worker 启动时都会自动注入 say-pilot 的 35 个桌面与手机工具，大脑另有 8 个 `say_pilot_brain` 工具用于查看电脑、项目、会话和 token 用量以及新建项目或 worker 会话，worker 不会加载这些大脑专用工具。不需要在 agent 会话里安装技能或插件，也不需要项目 / 任务会话列表；网页只保留与大脑的聊天记录列表（带来源，可回看、删除），悬浮窗、网页和 Telegram 都可切换大脑 agent、模型、工作区与项目，并把设置写回本地配置。配置、用法与打包见 [docs/hub.md](./docs/hub.md)。
 
 ## 当前状态
 

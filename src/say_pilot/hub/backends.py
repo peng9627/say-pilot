@@ -28,6 +28,20 @@ HUB_TOOL_NAMES = (
     "hub_task_output",
 )
 CLAUDE_HUB_TOOLS = tuple(f"mcp__{MCP_SERVER_NAME}__{name}" for name in HUB_TOOL_NAMES)
+BRAIN_MCP_SERVER_NAME = "say_pilot_brain"
+BRAIN_TOOL_NAMES = (
+    "brain_computer_status",
+    "brain_list_projects",
+    "brain_create_project",
+    "brain_list_sessions",
+    "brain_session_status",
+    "brain_token_usage",
+    "brain_create_session",
+    "brain_list_approvals",
+)
+CLAUDE_BRAIN_TOOLS = tuple(
+    f"mcp__{BRAIN_MCP_SERVER_NAME}__{name}" for name in BRAIN_TOOL_NAMES
+)
 DESKTOP_MCP_SERVER_NAME = "say_pilot"
 DESKTOP_TOOL_NAMES = (
     "permissions",
@@ -222,6 +236,12 @@ def hub_mcp_command() -> list[str]:
     return [sys.executable, "-m", "say_pilot.hub", "mcp"]
 
 
+def brain_mcp_command() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "brain-mcp"]
+    return [sys.executable, "-m", "say_pilot.hub", "brain-mcp"]
+
+
 def desktop_mcp_command() -> list[str]:
     if getattr(sys, "frozen", False):
         return [sys.executable, "desktop-mcp"]
@@ -270,6 +290,10 @@ def codex_mcp_args(env_extra: dict[str, str]) -> list[str]:
     return _codex_server_args(MCP_SERVER_NAME, hub_mcp_command(), env_extra)
 
 
+def brain_codex_mcp_args(env_extra: dict[str, str]) -> list[str]:
+    return _codex_server_args(BRAIN_MCP_SERVER_NAME, brain_mcp_command(), env_extra)
+
+
 def desktop_codex_mcp_args() -> list[str]:
     return _codex_server_args(
         DESKTOP_MCP_SERVER_NAME, desktop_mcp_command(), desktop_mcp_env()
@@ -292,6 +316,7 @@ def _claude_server_entry(
 def claude_mcp_json(env_extra: dict[str, str], *, include_desktop: bool = True) -> str:
     servers: dict[str, Any] = {
         MCP_SERVER_NAME: _claude_server_entry(hub_mcp_command(), env_extra),
+        BRAIN_MCP_SERVER_NAME: _claude_server_entry(brain_mcp_command(), env_extra),
     }
     if include_desktop:
         servers[DESKTOP_MCP_SERVER_NAME] = _claude_server_entry(
@@ -340,7 +365,7 @@ def _codex_mcp_approval_args(include_hub: bool) -> list[str]:
     # codex exec 没有交互审批界面，MCP 工具调用默认会被直接拒绝；这里放行 say-pilot 自己的 MCP 服务。
     servers = [DESKTOP_MCP_SERVER_NAME]
     if include_hub:
-        servers.insert(0, MCP_SERVER_NAME)
+        servers = [MCP_SERVER_NAME, BRAIN_MCP_SERVER_NAME, DESKTOP_MCP_SERVER_NAME]
     args: list[str] = []
     for name in servers:
         args += ["-c", f'mcp_servers.{name}.default_tools_approval_mode="approve"']
@@ -396,6 +421,7 @@ def build_codex_command(
         args += _codex_mcp_approval_args(include_hub=brain and mcp_env is not None)
     if brain and mcp_env is not None:
         args += codex_mcp_args(mcp_env)
+        args += brain_codex_mcp_args(mcp_env)
     args += desktop_codex_mcp_args()
     if last_message_file is not None:
         args += ["-o", str(last_message_file)]
@@ -431,7 +457,12 @@ def build_claude_command(
             args += ["--dangerously-skip-permissions"]
         else:
             args += ["--permission-mode", "dontAsk", "--permission-prompts", "none"]
-            args += ["--allowedTools", *CLAUDE_HUB_TOOLS, *CLAUDE_DESKTOP_TOOLS]
+            args += [
+                "--allowedTools",
+                *CLAUDE_HUB_TOOLS,
+                *CLAUDE_BRAIN_TOOLS,
+                *CLAUDE_DESKTOP_TOOLS,
+            ]
     else:
         args += ["--mcp-config", claude_desktop_mcp_json()]
         if mode == "full-access" or (not mode and permission_mode == "auto"):
@@ -701,15 +732,20 @@ def run_once(
 __all__ = [
     "AgentRunResult",
     "CLAUDE_HUB_TOOLS",
+    "CLAUDE_BRAIN_TOOLS",
     "CLAUDE_DESKTOP_TOOLS",
     "CODEX_PERMISSION_SANDBOX",
     "DESKTOP_MCP_SERVER_NAME",
     "DESKTOP_TOOL_NAMES",
+    "BRAIN_MCP_SERVER_NAME",
+    "BRAIN_TOOL_NAMES",
     "HUB_TOOL_NAMES",
     "MCP_SERVER_NAME",
     "ParsedOutput",
     "build_claude_command",
     "build_codex_command",
+    "brain_codex_mcp_args",
+    "brain_mcp_command",
     "child_env",
     "claude_desktop_mcp_json",
     "claude_mcp_json",

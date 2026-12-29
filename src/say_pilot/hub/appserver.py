@@ -15,8 +15,10 @@ from typing import Any, Callable
 from . import approvals
 from .backends import (
     AgentRunResult,
+    BRAIN_MCP_SERVER_NAME,
     DESKTOP_MCP_SERVER_NAME,
     MCP_SERVER_NAME,
+    brain_codex_mcp_args,
     cli_argv,
     codex_mcp_args,
     desktop_codex_mcp_args,
@@ -38,11 +40,12 @@ def build_appserver_command(
     args: list[str] = ["app-server"]
     servers = [DESKTOP_MCP_SERVER_NAME]
     if brain and mcp_env is not None:
-        servers.insert(0, MCP_SERVER_NAME)
+        servers = [MCP_SERVER_NAME, BRAIN_MCP_SERVER_NAME, DESKTOP_MCP_SERVER_NAME]
     for name in servers:
         args += ["-c", f'mcp_servers.{name}.default_tools_approval_mode="approve"']
     if brain and mcp_env is not None:
         args += codex_mcp_args(mcp_env)
+        args += brain_codex_mcp_args(mcp_env)
     args += desktop_codex_mcp_args()
     return cli_argv(cli, args)
 
