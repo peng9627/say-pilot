@@ -620,29 +620,27 @@ def test_brain_codex_permission_tiers(
         assert first["params"]["approvalsReviewer"] == "user"
         assert "--approve-for-me" not in argv
     elif tier == "auto-review":
-        assert "--approve-for-me" in argv
-        assert "-s" not in argv
-        assert "--approvals-reviewer" not in argv
+        assert argv[0] == "app-server"
+        assert first["params"]["sandbox"] == sandbox
+        assert first["params"]["approvalPolicy"] == "on-request"
+        assert first["params"]["approvalsReviewer"] == "auto_review"
     else:
-        assert argv[argv.index("-s") + 1] == sandbox
-        assert 'approval_policy="never"' in argv
-        assert "--approvals-reviewer" not in argv
-        assert "--approve-for-me" not in argv
-    if tier in ("request", "auto-review"):
+        assert argv[0] == "app-server"
+        assert first["params"]["sandbox"] == sandbox
+        assert first["params"]["approvalPolicy"] == "never"
+        assert first["params"]["approvalsReviewer"] == "user"
+    if tier in ("request", "auto-review", "full-access"):
         assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in argv
         assert 'mcp_servers.say_pilot.default_tools_approval_mode="approve"' in argv
-    else:
-        assert not any("default_tools_approval_mode" in str(part) for part in argv)
 
     assert brain.ask("第二句")["ok"] is True
     second = _read_log(log_path)[1]
-    if tier == "request":
+    if tier in ("request", "auto-review", "full-access"):
         assert second["resumed"] is True
         assert second["params"]["threadId"] == "sid-codex"
         assert second["params"]["sandbox"] == sandbox
-        assert second["params"]["approvalPolicy"] == "on-request"
-        assert second["params"]["approvalsReviewer"] == "user"
-        assert "--approve-for-me" not in second["argv"]
+        assert second["params"]["approvalPolicy"] == ("never" if tier == "full-access" else "on-request")
+        assert second["params"]["approvalsReviewer"] == ("auto_review" if tier == "auto-review" else "user")
         assert 'mcp_servers.say_pilot_hub.default_tools_approval_mode="approve"' in second["argv"]
     else:
         resumed = second["argv"]
@@ -922,9 +920,12 @@ def test_task_permission_is_chosen_per_task(tmp_path, monkeypatch, fake_clis):
     waited = tasks.wait_task(cfg, started["task"]["id"], timeout_seconds=20)
     assert waited["task"]["status"] == "done"
     assert waited["task"]["permission"] == "full-access"
-    argv = _read_log(log_path)[0]["argv"]
-    assert argv[argv.index("-s") + 1] == "danger-full-access"
-    assert 'approval_policy="never"' in argv
+    record = _read_log(log_path)[0]
+    assert record["app_server"] is True
+    assert record["argv"][0] == "app-server"
+    assert record["params"]["sandbox"] == "danger-full-access"
+    assert record["params"]["approvalPolicy"] == "never"
+    assert record["params"]["approvalsReviewer"] == "user"
 
     default = tasks.start_task(cfg, agent="claude", project="proj", prompt="plain")
     assert default["ok"] is True
@@ -934,6 +935,36 @@ def test_task_permission_is_chosen_per_task(tmp_path, monkeypatch, fake_clis):
     claude_argv = _read_log(log_path)[1]["argv"]
     assert claude_argv[claude_argv.index("--permission-mode") + 1] == "manual"
     assert "--dangerously-skip-permissions" not in claude_argv
+
+
+@pytest.mark.parametrize(
+    ("permission", "sandbox", "approval_policy", "reviewer"),
+    [
+        ("request", "workspace-write", "on-request", "user"),
+        ("auto-review", "workspace-write", "on-request", "auto_review"),
+        ("full-access", "danger-full-access", "never", "user"),
+    ],
+)
+def test_task_codex_permission_tiers_use_appserver(
+    tmp_path, monkeypatch, fake_clis, permission, sandbox, approval_policy, reviewer
+):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    log_path = tmp_path / "agent.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.delenv("FAKE_AGENT_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    started = tasks.start_task(
+        cfg, agent="codex", project="proj", prompt="run", permission=permission
+    )
+    assert started["ok"] is True
+    waited = tasks.wait_task(cfg, started["task"]["id"], timeout_seconds=20)
+    assert waited["task"]["status"] == "done"
+    record = _read_log(log_path)[0]
+    assert record["app_server"] is True
+    assert record["argv"][0] == "app-server"
+    assert record["params"]["sandbox"] == sandbox
+    assert record["params"]["approvalPolicy"] == approval_policy
+    assert record["params"]["approvalsReviewer"] == reviewer
 
 
 def test_tasks_run_in_parallel_and_enforce_concurrency(tmp_path, monkeypatch, fake_clis):

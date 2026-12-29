@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import secrets
 import threading
 import time
@@ -15,7 +14,6 @@ from .appserver import run_codex_appserver
 from .claude_appserver import run_claude_appserver
 from .backends import (
     build_claude_command,
-    build_codex_command,
     child_env,
     find_claude_cli,
     find_codex_cli,
@@ -397,53 +395,35 @@ class HubBrain:
                     "message": "找不到 codex 命令行",
                     "elapsed_ms": 0,
                 }
-            if self.cfg.brain_permission == "request":
-                run = run_codex_appserver(
-                    cli,
-                    prompt=prompt,
-                    cwd=self.cfg.project,
-                    session_id=session_id,
-                    model=self.cfg.brain_model,
-                    timeout=self.cfg.brain_timeout,
-                    approval_timeout=self.cfg.approval_timeout,
-                    state_dir=self.cfg.state_dir,
-                    context={
-                        "source": "brain",
-                        "agent": "codex",
-                        "project": self.cfg.project.name,
-                        "project_path": str(self.cfg.project),
-                    },
-                    env=child_env("codex"),
-                    own_session=True,
-                    brain=True,
-                    mcp_env=mcp_env,
-                    on_event=on_event,
-                    on_run=on_run,
-                )
-            else:
-                last_file = (
-                    self.cfg.state_dir
-                    / f"brain-last-{os.getpid()}-{secrets.token_hex(4)}.txt"
-                )
-                command = build_codex_command(
-                    cli,
-                    project=self.cfg.project,
-                    session_id=session_id,
-                    brain=True,
-                    permission=self.cfg.brain_permission,
-                    model=self.cfg.brain_model,
-                    mcp_env=mcp_env,
-                    last_message_file=last_file,
-                )
-                run = run_once(
-                    command,
-                    prompt=prompt,
-                    cwd=self.cfg.project,
-                    agent="codex",
-                    timeout=self.cfg.brain_timeout,
-                    codex_last_file=last_file,
-                    env=child_env("codex"),
-                )
+            permission = self.cfg.brain_permission
+            approval_policy = "never" if permission == "full-access" else "on-request"
+            approvals_reviewer = "auto_review" if permission == "auto-review" else "user"
+            sandbox = "danger-full-access" if permission == "full-access" else "workspace-write"
+            run = run_codex_appserver(
+                cli,
+                prompt=prompt,
+                cwd=self.cfg.project,
+                session_id=session_id,
+                model=self.cfg.brain_model,
+                timeout=self.cfg.brain_timeout,
+                approval_timeout=self.cfg.approval_timeout,
+                state_dir=self.cfg.state_dir,
+                context={
+                    "source": "brain",
+                    "agent": "codex",
+                    "project": self.cfg.project.name,
+                    "project_path": str(self.cfg.project),
+                },
+                env=child_env("codex"),
+                own_session=True,
+                brain=True,
+                mcp_env=mcp_env,
+                approval_policy=approval_policy,
+                approvals_reviewer=approvals_reviewer,
+                sandbox=sandbox,
+                on_event=on_event,
+                on_run=on_run,
+            )
         else:
             cli = find_claude_cli(self.cfg.claude_bin)
             if not cli:

@@ -16,6 +16,7 @@ hiddenimports = [
     "say_pilot.hub.brain",
     "say_pilot.hub.cloud",
     "say_pilot.hub.config",
+    "say_pilot.hub.local_web",
     "say_pilot.hub.mcp_server",
     "say_pilot.hub.runner",
     "say_pilot.hub.state",

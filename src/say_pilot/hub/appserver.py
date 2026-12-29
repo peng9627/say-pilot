@@ -167,6 +167,9 @@ class _CodexRun:
         approval_timeout: float,
         context: dict[str, Any],
         own_session: bool,
+        approval_policy: str,
+        approvals_reviewer: str,
+        sandbox: str,
         on_event: Callable[[dict[str, Any]], None] | None,
         on_session: Callable[[str], None] | None,
     ) -> None:
@@ -182,6 +185,9 @@ class _CodexRun:
         self.approval_timeout = approval_timeout
         self.context = context
         self.own_session = own_session
+        self.approval_policy = approval_policy
+        self.approvals_reviewer = approvals_reviewer
+        self.sandbox = sandbox
         self.on_event = on_event
         self.on_session = on_session
         self._next_id = 1
@@ -599,9 +605,9 @@ class _CodexRun:
         self.transport.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
         base_params: dict[str, Any] = {
             "cwd": self.cwd,
-            "approvalPolicy": APPROVAL_POLICY,
-            "approvalsReviewer": APPROVALS_REVIEWER,
-            "sandbox": APPROVAL_SANDBOX,
+            "approvalPolicy": self.approval_policy,
+            "approvalsReviewer": self.approvals_reviewer,
+            "sandbox": self.sandbox,
         }
         if self.model:
             base_params["model"] = self.model
@@ -748,6 +754,9 @@ def run_codex_appserver(
     own_session: bool = True,
     brain: bool = False,
     mcp_env: dict[str, str] | None = None,
+    approval_policy: str = APPROVAL_POLICY,
+    approvals_reviewer: str = APPROVALS_REVIEWER,
+    sandbox: str = APPROVAL_SANDBOX,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_session: Callable[[str], None] | None = None,
     on_run: Callable[[_CodexRun], None] | None = None,
@@ -791,6 +800,9 @@ def run_codex_appserver(
         approval_timeout=float(approval_timeout or approvals.DEFAULT_APPROVAL_TIMEOUT),
         context=dict(context or {}),
         own_session=own_session,
+        approval_policy=approval_policy,
+        approvals_reviewer=approvals_reviewer,
+        sandbox=sandbox,
         on_event=on_event,
         on_session=on_session,
     )

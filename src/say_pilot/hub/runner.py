@@ -16,8 +16,8 @@ from typing import Any
 from ..plugin_config import ConfigError
 from .appserver import run_codex_appserver
 from .backends import (
+    CODEX_PERMISSION_SANDBOX,
     build_claude_command,
-    build_codex_command,
     child_env,
     parse_agent_output,
 )
@@ -26,7 +26,6 @@ from .config import DEFAULT_APPROVAL_TIMEOUT, HubConfig
 from .state import (
     now,
     read_json,
-    task_last_path,
     task_log_path,
     task_path,
     valid_task_id,
@@ -92,8 +91,9 @@ def run_task(task_id: str) -> int:
     session_id = str(task.get("session_id") or "")
     options = task.get("options") if isinstance(task.get("options"), dict) else {}
     cli = str(options.get("cli") or "")
-    permission = str(options.get("permission") or "")
-    use_appserver = agent in ("codex", "claude") and permission == "request"
+    permission_value = str(options.get("permission") or "")
+    permission = permission_value or "request"
+    use_appserver = agent == "codex" or (agent == "claude" and permission == "request")
     timestamp = now()
     task.update({
         "status": "running",
@@ -106,7 +106,6 @@ def run_task(task_id: str) -> int:
 
     log_path = task_log_path(state_dir, task_id)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    last_file = task_last_path(state_dir, task_id)
     if use_appserver:
         command = []
     elif agent == "claude":
@@ -116,16 +115,6 @@ def run_task(task_id: str) -> int:
             brain=False,
             permission_mode=str(options.get("permission_mode") or "auto"),
             permission=permission,
-        )
-    else:
-        command = build_codex_command(
-            cli,
-            project=project,
-            session_id=session_id,
-            sandbox=str(options.get("sandbox") or "workspace-write"),
-            brain=False,
-            permission=permission,
-            last_message_file=last_file,
         )
 
     capture: list[str] = []
@@ -156,29 +145,49 @@ def run_task(task_id: str) -> int:
                     write_json(path, task)
 
             runner = run_claude_appserver if agent == "claude" else run_codex_appserver
-            run = runner(
-                cli,
-                prompt=prompt,
-                cwd=project,
-                session_id=session_id,
-                model=str(options.get("model") or ""),
-                timeout=float(options.get("timeout") or 86400.0),
-                approval_timeout=float(
+            runner_kwargs: dict[str, Any] = {
+                "prompt": prompt,
+                "cwd": project,
+                "session_id": session_id,
+                "model": str(options.get("model") or ""),
+                "timeout": float(options.get("timeout") or 86400.0),
+                "approval_timeout": float(
                     options.get("approval_timeout") or DEFAULT_APPROVAL_TIMEOUT
                 ),
-                state_dir=state_dir,
-                context={
+                "state_dir": state_dir,
+                "context": {
                     "source": "task",
                     "agent": agent,
                     "project": Path(project).name,
                     "task_id": task_id,
                     "task_name": str(task.get("name") or ""),
                 },
-                env=child_env(agent, include_src=True),
-                own_session=False,
-                on_event=_on_event,
-                on_session=_on_session,
-            )
+                "env": child_env(agent, include_src=True),
+                "own_session": False,
+                "on_event": _on_event,
+                "on_session": _on_session,
+            }
+            if agent == "codex":
+                codex_permission = (
+                    permission_value if permission_value in CODEX_PERMISSION_SANDBOX else "request"
+                )
+                sandbox = CODEX_PERMISSION_SANDBOX[codex_permission]
+                if not permission_value:
+                    legacy_sandbox = str(options.get("sandbox") or "")
+                    if legacy_sandbox in {"read-only", "workspace-write", "danger-full-access"}:
+                        sandbox = legacy_sandbox
+                runner_kwargs.update(
+                    {
+                        "approval_policy": (
+                            "never" if codex_permission == "full-access" else "on-request"
+                        ),
+                        "approvals_reviewer": (
+                            "auto_review" if codex_permission == "auto-review" else "user"
+                        ),
+                        "sandbox": sandbox,
+                    }
+                )
+            run = runner(cli, **runner_kwargs)
             answer = (run.answer or "").strip()
             return_code = run.exit_code
             session_id = run.session_id or session_id
@@ -238,15 +247,6 @@ def run_task(task_id: str) -> int:
 
             output_text = "".join(capture)
             parsed = parse_agent_output(agent, output_text)
-            if agent == "codex":
-                try:
-                    if last_file.is_file():
-                        content = last_file.read_text(encoding="utf-8", errors="replace").strip()
-                        if content:
-                            parsed.answer = content
-                        last_file.unlink(missing_ok=True)
-                except OSError:
-                    pass
             if parsed.session_id:
                 session_id = parsed.session_id
             answer = (parsed.answer or "").strip()
