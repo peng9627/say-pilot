@@ -259,9 +259,29 @@ CHAT_HTML = r"""<!doctype html>
   }
   .samples button:hover { border-color: #2563eb; color: #f3f4f6; }
   footer { border-top: 1px solid #1f2937; background: #111827; padding: 14px 20px; }
-  .composer { width: min(860px, 100%); margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }
+  .composer { width: min(860px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+  .composer-row { display: flex; gap: 10px; align-items: flex-end; }
+  .attach-button { flex: none; min-height: 44px; display: inline-flex; align-items: center; padding: 0 12px; border: 1px solid #374151; border-radius: 12px; color: #d1d5db; cursor: pointer; font-size: 13px; }
+  .attach-button:hover { border-color: #6b7280; color: #f3f4f6; }
+  .attach-button input { display: none; }
+  .attachment-list { display: flex; flex-wrap: wrap; gap: 6px; min-height: 0; }
+  .attachment-list[hidden] { display: none; }
+  .attachment-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 8px; border: 1px solid #374151; border-radius: 8px; color: #d1d5db; background: #0b1220; font-size: 12px; }
+  .attachment-chip span { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .attachment-chip button { border: 0; background: transparent; color: #fca5a5; cursor: pointer; padding: 0 2px; font-size: 14px; line-height: 1; }
+  .message-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .message-attachment { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 8px; border-radius: 8px; background: rgba(148,163,184,.12); color: #dbeafe; font-size: 12px; }
+  .message-attachment span { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .activity-list { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; }
+  .activity-item { padding: 7px 9px; border: 1px solid #374151; border-radius: 8px; background: rgba(11,18,32,.65); color: #cbd5e1; font-size: 12px; }
+  .activity-head { display: flex; align-items: center; gap: 6px; }
+  .activity-status { width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; flex: none; }
+  .activity-status.completed { background: #34d399; }
+  .activity-status.failed { background: #f87171; }
+  .activity-title { font-weight: 600; color: #e5e7eb; }
+  .activity-summary { margin-top: 3px; color: #9ca3af; white-space: pre-wrap; overflow-wrap: anywhere; }
   textarea {
-    flex: 1; resize: none; min-height: 44px; max-height: 180px; padding: 10px 12px;
+    flex: 1; resize: none; min-height: 86px; max-height: 260px; padding: 10px 12px;
     border-radius: 12px; border: 1px solid #374151; background: #0b1220; color: #f3f4f6;
     font-family: inherit; font-size: 14px; line-height: 1.45; outline: none;
   }
@@ -291,6 +311,10 @@ CHAT_HTML = r"""<!doctype html>
     main { padding: 14px; }
     footer { padding: 12px 14px; }
     .bubble { max-width: 92%; }
+    .composer-row { flex-wrap: wrap; }
+    .attach-button { order: 3; }
+    .composer-row textarea { flex-basis: calc(100% - 10px); order: 1; }
+    .composer-row .send, .composer-row .stop-brain { order: 2; }
     .meta { display: none; }
   }
 </style>
@@ -322,11 +346,15 @@ CHAT_HTML = r"""<!doctype html>
     <main id="main"><div class="wrap" id="messages"></div></main>
     <footer>
       <div class="composer">
-        <textarea id="input" rows="1" placeholder="告诉大脑要做什么，例如：让 codex 检查 say-pilot 的测试…"></textarea>
-        <button class="send" id="send" type="button">发送</button>
-        <button class="stop-brain" id="stopBrain" type="button" hidden>停止大脑</button>
+        <div class="composer-row">
+          <label class="attach-button" for="fileInput">添加附件<input id="fileInput" type="file" multiple></label>
+          <textarea id="input" rows="3" placeholder="告诉大脑要做什么，例如：让 codex 检查 say-pilot 的测试…"></textarea>
+          <button class="send" id="send" type="button">发送</button>
+          <button class="stop-brain" id="stopBrain" type="button" hidden>停止大脑</button>
+        </div>
+        <div class="attachment-list" id="attachmentList" hidden></div>
       </div>
-      <div class="hint">Enter 发送 · Shift+Enter 换行 · 大脑与工作区配置：~/.config/say-pilot/say-pilot.conf</div>
+      <div class="hint">Enter 发送 · Shift+Enter 换行 · 可添加图片或文件 · 大脑与工作区配置：~/.config/say-pilot/say-pilot.conf</div>
     </footer>
   </div>
 </div>
@@ -344,6 +372,8 @@ CHAT_HTML = r"""<!doctype html>
   const historyBanner = document.getElementById('historyBanner');
   const backButton = document.getElementById('backToActive');
   const approvalsBox = document.getElementById('approvals');
+  const fileInput = document.getElementById('fileInput');
+  const attachmentList = document.getElementById('attachmentList');
 
   const SOURCE_LABELS = { desktop: '桌面版', web: '网页', telegram: 'Telegram', cli: '命令行' };
 
@@ -355,7 +385,11 @@ CHAT_HTML = r"""<!doctype html>
   let activeTurnId = '';
   let streamBubble = null;
   let streamText = '';
+  let streamActivities = [];
   let streamTyping = null;
+  let selectedAttachments = [];
+  const pendingInputCounts = new Map();
+  const visibleInputKeys = new Set();
 
   function setStatus(text, isBusy) {
     statusText.textContent = text;
@@ -381,6 +415,40 @@ CHAT_HTML = r"""<!doctype html>
     const day = (date.getMonth() + 1) + '月' + date.getDate() + '日 ' + clock;
     if (date.getFullYear() === current.getFullYear()) return day;
     return date.getFullYear() + '年' + day;
+  }
+
+  function attachmentKind(item) {
+    const name = String(item && item.name || '').toLowerCase();
+    const mime = String(item && item.mime || '').toLowerCase();
+    if (mime.startsWith('image/') || /\.(bmp|gif|heic|jpe?g|png|webp)$/.test(name)) return '图片';
+    if (mime === 'application/pdf' || name.endsWith('.pdf')) return 'PDF';
+    return '文件';
+  }
+
+  function attachmentNames(items) {
+    return (Array.isArray(items) ? items : []).map((item) => String(item && item.name || '')).filter(Boolean).join('|');
+  }
+
+  function inputKey(text, attachments, at) {
+    return String(text || '') + '|' + attachmentNames(attachments) + '|' + (Number(at || 0) ? String(Math.round(Number(at) * 1000)) : '');
+  }
+
+  function pendingInputKey(text, attachments) {
+    return String(text || '') + '|' + attachmentNames(attachments);
+  }
+
+  function rememberPendingInput(text, attachments) {
+    const key = pendingInputKey(text, attachments);
+    pendingInputCounts.set(key, Number(pendingInputCounts.get(key) || 0) + 1);
+  }
+
+  function consumePendingInput(text, attachments) {
+    const key = pendingInputKey(text, attachments);
+    const count = Number(pendingInputCounts.get(key) || 0);
+    if (!count) return false;
+    if (count <= 1) pendingInputCounts.delete(key);
+    else pendingInputCounts.set(key, count - 1);
+    return true;
   }
 
   function makeBadge(source) {
@@ -1021,6 +1089,11 @@ CHAT_HTML = r"""<!doctype html>
     if (empty) empty.remove();
     const bubble = document.createElement('div');
     bubble.className = 'bubble ' + role;
+    const messageInfo = info && typeof info === 'object' ? info : {};
+    if (messageInfo.inputKey) {
+      bubble.dataset.inputKey = messageInfo.inputKey;
+      visibleInputKeys.add(messageInfo.inputKey);
+    }
     const body = document.createElement('div');
     body.className = 'bubble-text';
     if (role === 'assistant') {
@@ -1030,11 +1103,28 @@ CHAT_HTML = r"""<!doctype html>
       body.textContent = text;
     }
     bubble.appendChild(body);
-    if (info && (info.source || info.at)) {
+    const attachments = Array.isArray(messageInfo.attachments) ? messageInfo.attachments : [];
+    if (attachments.length) {
+      const attachmentBox = document.createElement('div');
+      attachmentBox.className = 'message-attachments';
+      for (const item of attachments) {
+        const chip = document.createElement('div');
+        chip.className = 'message-attachment';
+        const label = document.createElement('span');
+        label.textContent = attachmentKind(item) + ' · ' + String(item.name || '附件');
+        chip.appendChild(label);
+        attachmentBox.appendChild(chip);
+      }
+      bubble.appendChild(attachmentBox);
+    }
+    if (Array.isArray(messageInfo.activities) && messageInfo.activities.length) {
+      updateActivityList(bubble, messageInfo.activities);
+    }
+    if (messageInfo.source || messageInfo.at) {
       const footer = document.createElement('div');
       footer.className = 'bubble-meta';
-      if (info.source) footer.appendChild(makeBadge(info.source));
-      const time = formatTime(info.at);
+      if (messageInfo.source) footer.appendChild(makeBadge(messageInfo.source));
+      const time = formatTime(messageInfo.at);
       if (time) {
         const stamp = document.createElement('span');
         stamp.textContent = time;
@@ -1045,6 +1135,59 @@ CHAT_HTML = r"""<!doctype html>
     messages.appendChild(bubble);
     scrollToBottom();
     return bubble;
+  }
+
+  function updateBubbleTime(bubble, info) {
+    if (!bubble || !info) return;
+    let footer = bubble.querySelector('.bubble-meta');
+    if (!footer) {
+      footer = document.createElement('div');
+      footer.className = 'bubble-meta';
+      bubble.appendChild(footer);
+    }
+    footer.textContent = '';
+    if (info.source) footer.appendChild(makeBadge(info.source));
+    const time = formatTime(info.at);
+    if (time) {
+      const stamp = document.createElement('span');
+      stamp.textContent = time;
+      footer.appendChild(stamp);
+    }
+    if (!footer.childNodes.length) footer.remove();
+  }
+
+  function updateActivityList(bubble, activities) {
+    if (!bubble) return;
+    const previous = bubble.querySelector('.activity-list');
+    if (previous) previous.remove();
+    const items = Array.isArray(activities) ? activities : [];
+    if (!items.length) return;
+    const list = document.createElement('div');
+    list.className = 'activity-list';
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'activity-item';
+      const head = document.createElement('div');
+      head.className = 'activity-head';
+      const status = document.createElement('span');
+      status.className = 'activity-status ' + String(item.status || 'running');
+      const title = document.createElement('span');
+      title.className = 'activity-title';
+      title.textContent = String(item.title || item.kind || '处理中');
+      head.appendChild(status);
+      head.appendChild(title);
+      row.appendChild(head);
+      if (item.summary) {
+        const summary = document.createElement('div');
+        summary.className = 'activity-summary';
+        summary.textContent = String(item.summary);
+        row.appendChild(summary);
+      }
+      list.appendChild(row);
+    }
+    const footer = bubble.querySelector('.bubble-meta');
+    if (footer) bubble.insertBefore(list, footer);
+    else bubble.appendChild(list);
   }
 
   function renderEmpty() {
@@ -1081,10 +1224,17 @@ CHAT_HTML = r"""<!doctype html>
 
   function renderMessages(items) {
     messages.textContent = '';
+    visibleInputKeys.clear();
     for (const item of items || []) {
-      if (!item || !item.text) continue;
+      if (!item || (!item.text && !(Array.isArray(item.attachments) && item.attachments.length))) continue;
       const role = item.role === 'user' ? 'user' : (item.role === 'error' ? 'error' : 'assistant');
-      appendMessage(role, item.text, { source: item.source, at: item.at });
+      appendMessage(role, item.text, {
+        source: item.source,
+        at: item.at,
+        attachments: item.attachments,
+        activities: item.activities,
+        inputKey: role === 'user' ? inputKey(item.text, item.attachments, item.at) : '',
+      });
     }
     renderEmpty();
     scrollToBottom();
@@ -1142,6 +1292,7 @@ CHAT_HTML = r"""<!doctype html>
     historyBanner.hidden = !readonly;
     input.disabled = readonly;
     sendButton.disabled = readonly;
+    fileInput.disabled = readonly;
     stopBrainButton.hidden = !busy;
     input.placeholder = readonly
       ? '正在查看历史会话，点击“回到当前对话”后可继续输入'
@@ -1150,7 +1301,64 @@ CHAT_HTML = r"""<!doctype html>
 
   function autoGrow() {
     input.style.height = 'auto';
-    input.style.height = Math.min(input.scrollHeight, 180) + 'px';
+    input.style.height = Math.min(input.scrollHeight, 260) + 'px';
+  }
+
+  function renderAttachmentList() {
+    attachmentList.textContent = '';
+    attachmentList.hidden = !selectedAttachments.length;
+    for (const [index, item] of selectedAttachments.entries()) {
+      const chip = document.createElement('div');
+      chip.className = 'attachment-chip';
+      const label = document.createElement('span');
+      label.textContent = attachmentKind(item) + ' · ' + item.name;
+      chip.appendChild(label);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = '×';
+      remove.setAttribute('aria-label', '移除 ' + item.name);
+      remove.addEventListener('click', () => {
+        selectedAttachments.splice(index, 1);
+        renderAttachmentList();
+      });
+      chip.appendChild(remove);
+      attachmentList.appendChild(chip);
+    }
+  }
+
+  function readAttachment(file) {
+    return new Promise((resolve, reject) => {
+      if (file.size > 8 * 1024 * 1024) {
+        reject(new Error(file.name + ' 超过 8 MB'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => resolve({
+        name: file.name,
+        mime: file.type || 'application/octet-stream',
+        size: file.size,
+        data: String(reader.result || ''),
+      });
+      reader.onerror = () => reject(new Error('读取附件失败：' + file.name));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function chooseAttachments(event) {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (!files.length) return;
+    if (selectedAttachments.length + files.length > 10) {
+      setStatus('最多添加 10 个附件', false);
+      return;
+    }
+    try {
+      const items = await Promise.all(files.map(readAttachment));
+      selectedAttachments.push(...items);
+      renderAttachmentList();
+    } catch (err) {
+      setStatus(err.message || '读取附件失败', false);
+    }
   }
 
   async function api(path, options) {
@@ -1277,11 +1485,27 @@ CHAT_HTML = r"""<!doctype html>
     } catch (err) { /* 未登录时 api 已跳转 */ }
   }
 
-  function updateStream(text) {
-    if (!streamBubble) streamBubble = appendMessage('assistant', '', { source: 'web', at: Date.now() / 1000 });
+  function appendInputEvent(event) {
+    const text = String(event.text || '');
+    const attachments = Array.isArray(event.attachments) ? event.attachments : [];
+    if (!text && !attachments.length) return;
+    if (consumePendingInput(text, attachments)) return;
+    const key = inputKey(text, attachments, event.at);
+    if (visibleInputKeys.has(key)) return;
+    appendMessage('user', text, {
+      source: event.source || 'web',
+      at: event.at || Date.now() / 1000,
+      attachments,
+      inputKey: key,
+    });
+  }
+
+  function updateStream(text, activities) {
+    if (!streamBubble) streamBubble = appendMessage('assistant', '', { source: 'web', at: Date.now() / 1000, activities: activities || [] });
     const body = streamBubble.querySelector('.bubble-text');
     body.classList.add('markdown');
     body.innerHTML = renderMarkdown(text || '');
+    if (activities !== undefined) updateActivityList(streamBubble, activities);
     scrollToBottom();
   }
 
@@ -1292,8 +1516,10 @@ CHAT_HTML = r"""<!doctype html>
       if (active.turn_id && (!active.source || active.source === 'web')) {
         activeTurnId = String(active.turn_id);
         busy = true;
+        for (const item of Array.isArray(active.inputs) ? active.inputs : []) appendInputEvent({ ...item, source: active.source || 'web' });
         streamText = String(active.stream_text || '');
-        if (streamText) updateStream(streamText);
+        streamActivities = Array.isArray(active.activities) ? active.activities : [];
+        if (streamText || streamActivities.length) updateStream(streamText, streamActivities);
         setStatus('思考中', true);
         applyComposerState();
       }
@@ -1304,10 +1530,17 @@ CHAT_HTML = r"""<!doctype html>
       activeTurnId = turnId;
       busy = true;
       streamText = '';
+      streamActivities = [];
       streamBubble = null;
       if (streamTyping) { streamTyping.remove(); streamTyping = null; }
+      appendInputEvent(event);
       setStatus('思考中', true);
       applyComposerState();
+      return;
+    }
+    if (event.type === 'brain.steer') {
+      if (event.source && event.source !== 'web') return;
+      appendInputEvent(event);
       return;
     }
     if (activeTurnId && turnId && turnId !== activeTurnId) return;
@@ -1319,17 +1552,34 @@ CHAT_HTML = r"""<!doctype html>
       applyComposerState();
       return;
     }
+    if (event.type === 'brain.activity') {
+      const activity = event && typeof event === 'object' ? event : {};
+      const id = String(activity.activity_id || activity.id || '');
+      const next = streamActivities.filter((item) => String(item.activity_id || '') !== id);
+      next.push(activity);
+      streamActivities = next.slice(-60);
+      updateStream(streamText, streamActivities);
+      busy = true;
+      setStatus('处理中', true);
+      applyComposerState();
+      return;
+    }
     if (event.type === 'brain.turn.completed') {
-      const answer = String(event.answer || streamText || '');
-      if (answer) updateStream(answer);
+      const answer = String(event.answer || '');
+      const finalText = answer.length >= streamText.length ? answer : streamText;
+      if (Array.isArray(event.activities)) streamActivities = event.activities.slice(-60);
+      if (finalText || streamActivities.length) {
+        streamText = finalText;
+        updateStream(finalText, streamActivities);
+        updateBubbleTime(streamBubble, { source: event.source || 'web', at: event.answer_at || event.at });
+      }
       if (streamTyping) { streamTyping.remove(); streamTyping = null; }
       busy = false;
       activeTurnId = '';
       const stopped = String(event.error || '') === '已停止当前大脑轮次';
       setStatus(stopped ? '已停止' : (event.ok ? '在线' : '出错'), false);
       applyComposerState();
-      loadConversations();
-      loadActiveMessages();
+      loadConversations().then(() => loadActiveMessages());
       return;
     }
     if (event.type === 'brain.stopped') {
@@ -1432,24 +1682,35 @@ CHAT_HTML = r"""<!doctype html>
 
   async function send() {
     const text = input.value.trim();
-    if (!text || viewingId) return;
+    const attachments = selectedAttachments.slice();
+    if ((!text && !attachments.length) || viewingId) return;
+    const at = Date.now() / 1000;
+    rememberPendingInput(text, attachments);
     busy = true;
     input.value = '';
+    selectedAttachments = [];
+    renderAttachmentList();
     autoGrow();
     applyComposerState();
-    appendMessage('user', text, { source: 'web', at: Date.now() / 1000 });
+    appendMessage('user', text, {
+      source: 'web',
+      at,
+      attachments,
+      inputKey: inputKey(text, attachments, at),
+    });
     if (!streamBubble && !streamTyping) streamTyping = appendMessage('typing', '大脑思考中…');
     setStatus('思考中', true);
     try {
       const data = await api('/api/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: text }),
+        body: JSON.stringify({ text: text, attachments: attachments }),
       });
       if (!data.ok) throw new Error(data.message || data.error || '提交失败');
       activeTurnId = String(data.turn_id || activeTurnId || '');
       if (data.steered && streamTyping) { streamTyping.remove(); streamTyping = null; }
     } catch (err) {
+      consumePendingInput(text, attachments);
       if (streamTyping) { streamTyping.remove(); streamTyping = null; }
       if (err.message !== 'unauthorized') {
         appendMessage('error', '请求失败：' + err.message, { source: 'web', at: Date.now() / 1000 });
@@ -1463,6 +1724,7 @@ CHAT_HTML = r"""<!doctype html>
 
   sendButton.addEventListener('click', send);
   stopBrainButton.addEventListener('click', stopBrain);
+  fileInput.addEventListener('change', chooseAttachments);
   input.addEventListener('input', autoGrow);
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {

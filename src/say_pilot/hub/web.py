@@ -18,12 +18,14 @@ from urllib.parse import urlparse
 
 from ..plugin_config import ConfigError
 from . import approvals, conversations
+from . import attachments as attachment_store
 from .config import HubConfig
 from .web_ui import CHAT_HTML, LOGIN_HTML
 
 COOKIE_NAME = "say_pilot_session"
 SESSION_TTL = 7 * 24 * 3600
 MAX_BODY_BYTES = 1024 * 1024
+MAX_ASK_BODY_BYTES = 30 * 1024 * 1024
 MAX_ASK_CHARS = 20000
 LOGIN_FAIL_LIMIT = 10
 LOGIN_FAIL_WINDOW = 300.0
@@ -205,13 +207,15 @@ class HubWebServer:
                 self._send(status, html.encode("utf-8"), "text/html; charset=utf-8")
 
             def _read_json(self) -> dict[str, Any] | None:
+                path = urlparse(self.path).path
+                limit = MAX_ASK_BODY_BYTES if path == "/api/ask" else MAX_BODY_BYTES
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                 except ValueError:
                     return {}
                 if length <= 0:
                     return {}
-                if length > MAX_BODY_BYTES:
+                if length > limit:
                     self.close_connection = True
                     return None
                 raw = self.rfile.read(length)
@@ -424,14 +428,22 @@ class HubWebServer:
                     self._send_json(401, {"ok": False, "error": "UNAUTHORIZED", "message": "请先登录"})
                     return
                 text = str(payload.get("text") or "").strip()
-                if not text:
+                raw_attachments = payload.get("attachments")
+                saved = attachment_store.decode_and_save(owner.cfg.state_dir, raw_attachments)
+                if not saved.get("ok"):
+                    code = str(saved.get("error") or "INVALID_ATTACHMENT")
+                    status = 413 if code in {"ATTACHMENT_TOO_LARGE", "ATTACHMENTS_TOO_LARGE", "TOO_MANY_ATTACHMENTS"} else 400
+                    self._send_json(status, saved)
+                    return
+                local_attachments = list(saved.get("attachments") or [])
+                if not text and not local_attachments:
                     self._send_json(400, {"ok": False, "error": "EMPTY_TEXT", "message": "消息不能为空"})
                     return
                 if len(text) > MAX_ASK_CHARS:
                     self._send_json(400, {"ok": False, "error": "TEXT_TOO_LONG", "message": f"消息超过 {MAX_ASK_CHARS} 字符"})
                     return
                 try:
-                    result = owner.hub.ask(text, source="web", async_mode=True, client_id="web")
+                    result = owner.hub.ask(text, source="web", async_mode=True, client_id="web", attachments=local_attachments)
                 except TypeError:
                     result = owner.hub.ask(text, source="web")
                 self._send_json(200, result)

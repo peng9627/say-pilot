@@ -114,6 +114,7 @@ class _ClaudeRun:
         self.on_event = on_event
         self.on_session = on_session
         self.answer = ""
+        self._tool_activities: dict[str, dict[str, Any]] = {}
         self.completed = False
         self.is_error = False
         self.result_error = ""
@@ -338,21 +339,87 @@ class _ClaudeRun:
                         text = str(block.get("text") or "").strip()
                         if text:
                             pieces.append(text)
+                    elif isinstance(block, dict) and block.get("type") == "tool_use":
+                        tool_id = str(block.get("id") or "")
+                        tool_name = str(block.get("name") or "").strip()
+                        tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+                        info = self._approval_info({
+                            "tool_name": tool_name,
+                            "input": tool_input,
+                            "tool_use_id": tool_id,
+                        })
+                        activity = {
+                            "type": "brain.activity",
+                            "activity_id": tool_id or f"tool-{len(self._tool_activities) + 1}",
+                            "kind": str(info.get("kind") or "tool"),
+                            "title": str(info.get("title") or "调用工具"),
+                            "summary": str(info.get("summary") or ""),
+                            "status": "running",
+                            "detail": info.get("detail") if isinstance(info.get("detail"), dict) else {},
+                            "at": time.time(),
+                        }
+                        self._tool_activities[activity["activity_id"]] = activity
+                        self._emit(activity)
             if pieces:
                 current = "\n".join(pieces).strip()
                 if current.startswith(self.answer):
                     delta = current[len(self.answer):]
+                    self.answer = current
+                elif self.answer.startswith(current):
+                    delta = ""
                 else:
-                    delta = current
-                self.answer = current
+                    delta = ("\n\n" if self.answer.strip() else "") + current
+                    self.answer = (self.answer.rstrip() + "\n\n" + current) if self.answer.strip() else current
                 if delta:
                     self._emit({"type": "brain.text.delta", "text": delta})
+            return
+        if kind == "user":
+            payload = message.get("message")
+            content = payload.get("content") if isinstance(payload, dict) else None
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        continue
+                    tool_id = str(block.get("tool_use_id") or "")
+                    previous = self._tool_activities.get(tool_id)
+                    raw_result = block.get("content")
+                    if isinstance(raw_result, str):
+                        result_text = raw_result
+                    else:
+                        result_text = _json_text(raw_result, 1400)
+                    failed = bool(block.get("is_error"))
+                    activity = dict(previous or {
+                        "type": "brain.activity",
+                        "activity_id": tool_id or f"tool-result-{len(self._tool_activities) + 1}",
+                        "kind": "tool",
+                        "title": "工具结果",
+                        "summary": _truncate(result_text, 400),
+                        "detail": {},
+                    })
+                    activity["status"] = "failed" if failed else "completed"
+                    activity["at"] = time.time()
+                    detail = dict(activity.get("detail") or {}) if isinstance(activity.get("detail"), dict) else {}
+                    detail["error" if failed else "result"] = result_text[:1500]
+                    activity["detail"] = detail
+                    if tool_id:
+                        self._tool_activities[tool_id] = activity
+                    self._emit(activity)
             return
         if kind == "result":
             self._set_session(str(message.get("session_id") or ""))
             result_text = message.get("result")
             if isinstance(result_text, str) and result_text.strip():
-                self.answer = result_text.strip()
+                final_text = result_text.strip()
+                current = self.answer.strip()
+                if not current:
+                    self.answer = final_text
+                    self._emit({"type": "brain.text.delta", "text": final_text})
+                elif final_text.startswith(current) and len(final_text) > len(current):
+                    suffix = final_text[len(current):]
+                    self.answer = final_text
+                    self._emit({"type": "brain.text.delta", "text": suffix})
+                elif len(final_text) > len(current) and current in final_text:
+                    self.answer = final_text
             self.completed = True
             if message.get("is_error"):
                 self.is_error = True

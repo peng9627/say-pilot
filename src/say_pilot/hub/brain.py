@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
+from . import attachments as attachment_store
 from . import conversations
 from .appserver import run_codex_appserver
 from .claude_appserver import run_claude_appserver
@@ -80,6 +81,75 @@ def _session_lost(result: dict[str, Any]) -> bool:
     return any(marker in text for marker in _SESSION_LOST_MARKERS)
 
 
+def _normalize_input(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        record = dict(value)
+    else:
+        record = {"text": str(value or "")}
+    record["text"] = str(record.get("text") or "")
+    try:
+        record["at"] = float(record.get("at") or 0.0)
+    except (TypeError, ValueError):
+        record["at"] = 0.0
+    record["attachments"] = list(record.get("attachments") or [])
+    return record
+
+
+def _public_input(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "text": str(record.get("text") or ""),
+        "at": float(record.get("at") or 0.0),
+        "attachments": attachment_store.public_metadata(record.get("attachments")),
+    }
+
+
+def _with_attachments(text: str, items: Any) -> str:
+    detail = attachment_store.describe_for_prompt(items)
+    if not detail:
+        return text
+    return f"{text}\n\n{detail}" if text else detail
+
+
+def _clamp_detail(value: Any, depth: int = 0) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:1500]
+    if depth >= 3:
+        return "…"
+    if isinstance(value, list):
+        return [_clamp_detail(item, depth + 1) for item in value[:20]]
+    if isinstance(value, dict):
+        return {
+            str(key)[:60]: _clamp_detail(item, depth + 1)
+            for key, item in list(value.items())[:20]
+        }
+    return str(value)[:200]
+
+
+def _activity_entry(payload: dict[str, Any], previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    old = previous or {}
+    status = str(payload.get("status") or "running").strip().lower()
+    if status not in ("running", "completed", "failed"):
+        status = "completed" if status in ("complete", "done", "success") else "running"
+    try:
+        stamp = float(payload.get("at") or time.time())
+    except (TypeError, ValueError):
+        stamp = time.time()
+    entry = {
+        "activity_id": str(payload.get("activity_id") or payload.get("id") or old.get("activity_id") or "")[:80],
+        "kind": str(payload.get("kind") or old.get("kind") or "tool")[:24],
+        "title": str(payload.get("title") or old.get("title") or "处理中")[:120],
+        "summary": str(payload.get("summary") or old.get("summary") or "")[:800],
+        "status": status,
+        "detail": _clamp_detail(payload.get("detail") if payload.get("detail") is not None else old.get("detail") or {}),
+        "at": stamp,
+    }
+    return entry
+
+
 class HubBrain:
     def __init__(
         self,
@@ -103,12 +173,21 @@ class HubBrain:
 
     def active_snapshot(self) -> dict[str, Any]:
         with self._active_lock:
-            active = dict(self._active or {})
-            active.pop("run", None)
-            active.pop("done", None)
-            active.pop("result", None)
-            active.pop("thread", None)
-            return active
+            current = self._active
+            if not current:
+                return {}
+            snapshot = {
+                key: value
+                for key, value in current.items()
+                if key not in ("run", "done", "result", "thread", "pending_steers", "fallback_steers")
+            }
+        snapshot["inputs"] = [
+            _public_input(item)
+            for item in (_normalize_input(raw) for raw in (snapshot.get("inputs") or []))
+        ]
+        snapshot["stream_text"] = str(snapshot.get("stream_text") or "")
+        snapshot["activities"] = [dict(item) for item in (snapshot.get("activities") or [])]
+        return snapshot
 
     def wait_turn(self, turn_id: str, timeout: float | None = None) -> dict[str, Any]:
         with self._active_lock:
@@ -154,7 +233,12 @@ class HubBrain:
                         stopped = True
                     except Exception:  # noqa: BLE001
                         pass
-        self._notify({"type": "brain.stopped", "turn_id": active.get("turn_id", ""), "source": active.get("source", "")})
+        self._notify({
+            "type": "brain.stopped",
+            "turn_id": active.get("turn_id", ""),
+            "source": active.get("source", ""),
+            "at": now(),
+        })
         if run is not None and stopped:
             def force_stop() -> None:
                 time.sleep(0.8)
@@ -404,6 +488,7 @@ class HubBrain:
         *,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         on_run: Callable[[Any], None] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
         if self.cfg.agent == "claude" and self.cfg.brain_permission == "auto-review":
@@ -414,7 +499,8 @@ class HubBrain:
                 "elapsed_ms": 0,
             }
         mcp_env = self._mcp_env()
-        prompt = text if session_id else f"{BRAIN_INSTRUCTIONS}\n\n用户消息：\n{text}"
+        content = _with_attachments(text, attachments)
+        prompt = content if session_id else f"{BRAIN_INSTRUCTIONS}\n\n用户消息：\n{content}"
         if self.cfg.agent == "codex":
             cli = find_codex_cli(self.cfg.codex_bin)
             if not cli:
@@ -527,6 +613,10 @@ class HubBrain:
         *,
         answer: str = "",
         error: str = "",
+        user_at: float | None = None,
+        answer_at: float | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        activities: list[dict[str, Any]] | None = None,
     ) -> None:
         if not (self.cfg.cloud_url and self.cfg.cloud_token):
             return
@@ -538,28 +628,55 @@ class HubBrain:
                 user_text=user_text,
                 answer=answer,
                 error=error,
+                user_at=user_at,
+                answer_at=answer_at,
+                attachments=attachments,
+                activities=activities,
             )
         except Exception:  # noqa: BLE001 - 云端同步是尽力而为，不影响本地大脑结果
             return
 
     def _complete_active(self, active: dict[str, Any], result: dict[str, Any], session_reset: bool = False) -> dict[str, Any]:
-        content_items = list(active.get("inputs") or [])
+        content_items = [_normalize_input(item) for item in (active.get("inputs") or [])]
         source = str(active.get("source") or "desktop")
         session_id = str(active.get("session_id") or "")
         turns = int(active.get("turns") or 0)
         conversation_id = "" if session_reset else str(active.get("conversation_id") or "")
-        answer = str(result.get("answer") or "")
+        backend_answer = str(result.get("answer") or "").strip()
+        streamed_answer = str(active.get("stream_text") or "").strip()
+        if streamed_answer and backend_answer:
+            if streamed_answer in backend_answer:
+                answer = backend_answer
+            elif backend_answer in streamed_answer:
+                answer = streamed_answer
+            else:
+                answer = f"{streamed_answer}\n\n{backend_answer}".strip()
+        else:
+            answer = streamed_answer or backend_answer
+        activities = [dict(item) for item in (active.get("activities") or [])][-60:]
         message = str(result.get("message") or result.get("error") or "处理失败")
+        completed_at = now()
+        first_at = next((float(item.get("at") or 0.0) for item in content_items if float(item.get("at") or 0.0) > 0), completed_at)
+        all_attachments: list[dict[str, Any]] = []
+        for item in content_items:
+            for attachment in attachment_store.public_metadata(item.get("attachments")):
+                if not any(existing.get("id") == attachment.get("id") for existing in all_attachments):
+                    all_attachments.append(attachment)
+        combined_text = "\n".join(str(item.get("text") or "") for item in content_items).strip()
         if result.get("ok"):
             new_session = str(result.get("session_id") or session_id)
             new_turns = 1 if session_reset or not session_id else turns + 1
-            for index, user_text in enumerate(content_items):
+            for index, item in enumerate(content_items):
                 conversation_id = conversations.record_exchange(
                     self.cfg.state_dir,
                     conversation_id,
                     source=source,
-                    user_text=user_text,
+                    user_text=str(item.get("text") or ""),
                     answer=answer if index == len(content_items) - 1 else "",
+                    user_at=float(item.get("at") or 0.0) or first_at,
+                    answer_at=completed_at,
+                    attachments=attachment_store.public_metadata(item.get("attachments")),
+                    activities=activities if index == len(content_items) - 1 else None,
                 )
             self._save_session(new_session, new_turns, conversation_id)
             out: dict[str, Any] = {
@@ -572,31 +689,45 @@ class HubBrain:
                 "conversation_id": conversation_id,
                 "session_reset": session_reset,
                 "elapsed_ms": result.get("elapsed_ms", 0),
+                "user_at": first_at,
+                "answer_at": completed_at,
+                "activities": activities,
             }
             sync_payload = {
                 "conversation_id": conversation_id,
                 "source": source,
-                "user_text": "\n".join(content_items),
+                "user_text": combined_text,
                 "answer": answer,
+                "user_at": first_at,
+                "answer_at": completed_at,
+                "attachments": all_attachments,
+                "activities": activities,
             }
             event_payload = {
                 "type": "exchange",
                 "source": source,
-                "user_text": "\n".join(content_items),
+                "user_text": combined_text,
                 "answer": answer,
                 "error": "",
                 "conversation_id": conversation_id,
-                "at": now(),
+                "at": completed_at,
+                "user_at": first_at,
+                "answer_at": completed_at,
+                "attachments": all_attachments,
             }
         else:
             recorded_id = ""
-            for index, user_text in enumerate(content_items):
+            for index, item in enumerate(content_items):
                 recorded_id = conversations.record_exchange(
                     self.cfg.state_dir,
                     conversation_id,
                     source=source,
-                    user_text=user_text,
+                    user_text=str(item.get("text") or ""),
                     error=message if index == len(content_items) - 1 else "",
+                    user_at=float(item.get("at") or 0.0) or first_at,
+                    answer_at=completed_at,
+                    attachments=attachment_store.public_metadata(item.get("attachments")),
+                    activities=activities if index == len(content_items) - 1 else None,
                 )
                 conversation_id = recorded_id or conversation_id
             if recorded_id:
@@ -610,6 +741,9 @@ class HubBrain:
                 "conversation_id": conversation_id,
                 "session_reset": session_reset,
                 "elapsed_ms": result.get("elapsed_ms", 0),
+                "user_at": first_at,
+                "answer_at": completed_at,
+                "activities": activities,
             }
             for key in ("exit_code", "stderr_tail"):
                 if result.get(key) not in (None, ""):
@@ -617,17 +751,24 @@ class HubBrain:
             sync_payload = {
                 "conversation_id": conversation_id,
                 "source": source,
-                "user_text": "\n".join(content_items),
+                "user_text": combined_text,
                 "error": message,
+                "user_at": first_at,
+                "answer_at": completed_at,
+                "attachments": all_attachments,
+                "activities": activities,
             }
             event_payload = {
                 "type": "exchange",
                 "source": source,
-                "user_text": "\n".join(content_items),
+                "user_text": combined_text,
                 "answer": "",
                 "error": message,
                 "conversation_id": conversation_id,
-                "at": now(),
+                "at": completed_at,
+                "user_at": first_at,
+                "answer_at": completed_at,
+                "attachments": all_attachments,
             }
         self._notify({
             "type": "brain.turn.completed",
@@ -638,6 +779,10 @@ class HubBrain:
             "answer": answer,
             "error": out.get("message", "") if not out.get("ok") else "",
             "conversation_id": conversation_id,
+            "at": completed_at,
+            "user_at": first_at,
+            "answer_at": completed_at,
+            "activities": activities,
         })
         self._notify(event_payload)
         with self._active_lock:
@@ -660,13 +805,34 @@ class HubBrain:
 
         def emit(event: dict[str, Any]) -> None:
             payload = dict(event)
-            payload.setdefault("turn_id", active.get("turn_id", ""))
+            backend_turn_id = str(payload.get("turn_id") or "")
+            if backend_turn_id and backend_turn_id != active.get("turn_id", ""):
+                payload["backend_turn_id"] = backend_turn_id
+            payload["turn_id"] = active.get("turn_id", "")
             payload.setdefault("source", active.get("source", ""))
             payload.setdefault("client_id", active.get("client_id", ""))
-            if payload.get("type") == "brain.text.delta":
+            event_type = payload.get("type")
+            if event_type == "brain.text.delta":
                 with self._active_lock:
                     if self._active is active:
                         active["stream_text"] = str(active.get("stream_text") or "") + str(payload.get("text") or "")
+            elif event_type == "brain.activity":
+                with self._active_lock:
+                    if self._active is active:
+                        activities = [dict(item) for item in (active.get("activities") or [])]
+                        activity = _activity_entry(payload)
+                        if not activity["activity_id"]:
+                            activity["activity_id"] = f"activity-{len(activities) + 1}"
+                        replaced = False
+                        for index, existing in enumerate(activities):
+                            if existing.get("activity_id") == activity["activity_id"]:
+                                activities[index] = activity
+                                replaced = True
+                                break
+                        if not replaced:
+                            activities.append(activity)
+                        active["activities"] = activities[-60:]
+                        payload.update(activity)
             self._notify(payload)
 
         def on_run(run: Any) -> None:
@@ -675,37 +841,44 @@ class HubBrain:
                 pending = list(active.get("pending_steers") or [])
                 active["pending_steers"] = []
             for item in pending:
+                record = _normalize_input(item)
                 try:
-                    if not run.steer(item):
+                    if not run.steer(_with_attachments(record["text"], record.get("attachments"))):
                         with self._active_lock:
-                            active.setdefault("fallback_steers", []).append(item)
+                            active.setdefault("fallback_steers", []).append(record)
                 except Exception:  # noqa: BLE001
                     with self._active_lock:
-                        active.setdefault("fallback_steers", []).append(item)
+                        active.setdefault("fallback_steers", []).append(record)
 
-        result = self._run(str(active["inputs"][0]), session_id, on_event=emit, on_run=on_run)
+        first = _normalize_input(active["inputs"][0])
+        run_options: dict[str, Any] = {"on_event": emit, "on_run": on_run}
+        if first.get("attachments"):
+            run_options["attachments"] = first["attachments"]
+        result = self._run(first["text"], session_id, **run_options)
         session_reset = False
         if not result.get("ok") and session_id and _session_lost(result):
             session_reset = True
-            result = self._run(str(active["inputs"][0]), "", on_event=emit, on_run=on_run)
+            result = self._run(first["text"], "", **run_options)
         if active.get("stop_requested"):
             result = dict(result)
             result["ok"] = False
             result["error"] = "BRAIN_STOPPED"
             result["message"] = "已停止当前大脑轮次"
         self._complete_active(active, result, session_reset)
-        fallback = [
-            str(item).strip()
-            for item in active.get("fallback_steers") or []
-            if str(item).strip()
-        ]
+        fallback = [_normalize_input(item) for item in (active.get("fallback_steers") or [])]
+        fallback = [item for item in fallback if item["text"].strip() or item.get("attachments")]
         if fallback and not active.get("stop_requested"):
             self.ask(
-                "\n".join(fallback),
+                "\n".join(item["text"] for item in fallback if item["text"].strip()),
                 source=str(active.get("source") or "desktop"),
                 sync=bool(active.get("sync", True)),
                 async_mode=True,
                 client_id=str(active.get("client_id") or ""),
+                attachments=[
+                    attachment
+                    for item in fallback
+                    for attachment in item.get("attachments") or []
+                ],
             )
 
     def ask(
@@ -716,10 +889,15 @@ class HubBrain:
         sync: bool = True,
         async_mode: bool = False,
         client_id: str = "",
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         content = str(text or "").strip()
-        if not content:
+        items = [dict(item) for item in (attachments or []) if isinstance(item, dict)]
+        if not content and not items:
             return {"ok": False, "error": "EMPTY_TEXT", "message": "内容不能为空"}
+        stamp = now()
+        record = {"text": content, "at": stamp, "attachments": items}
+        public_items = attachment_store.public_metadata(items)
         with self._active_lock:
             active = self._active
             if active is not None:
@@ -727,21 +905,23 @@ class HubBrain:
                 steered = False
                 if run is not None:
                     try:
-                        steered = bool(run.steer(content))
+                        steered = bool(run.steer(_with_attachments(content, items)))
                     except Exception:  # noqa: BLE001
                         steered = False
                 else:
-                    active.setdefault("pending_steers", []).append(content)
+                    active.setdefault("pending_steers", []).append(record)
                     steered = True
                 if steered:
-                    active.setdefault("inputs", []).append(content)
+                    active.setdefault("inputs", []).append(record)
                 else:
-                    active.setdefault("fallback_steers", []).append(content)
+                    active.setdefault("fallback_steers", []).append(record)
                 self._notify({
                     "type": "brain.steer",
                     "turn_id": active.get("turn_id", ""),
                     "source": source,
                     "text": content,
+                    "at": stamp,
+                    "attachments": public_items,
                     "client_id": client_id or active.get("client_id", ""),
                     "accepted": True,
                     "sent": steered,
@@ -760,7 +940,7 @@ class HubBrain:
                 "turn_id": turn_id,
                 "source": source,
                 "client_id": client_id,
-                "inputs": [content],
+                "inputs": [record],
                 "session_id": session_id,
                 "turns": turns,
                 "conversation_id": conversation_id,
@@ -768,8 +948,9 @@ class HubBrain:
                 "pending_steers": [],
                 "fallback_steers": [],
                 "stream_text": "",
+                "activities": [],
                 "done": threading.Event(),
-                "started_at": time.time(),
+                "started_at": stamp,
             }
             self._active = active
             self._finished = getattr(self, "_finished", {})
@@ -779,6 +960,8 @@ class HubBrain:
                 "source": source,
                 "client_id": client_id,
                 "text": content,
+                "at": stamp,
+                "attachments": public_items,
             })
         thread = threading.Thread(target=self._execute_active, args=(active,), daemon=True, name="say-pilot-brain-turn")
         active["thread"] = thread

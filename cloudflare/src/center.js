@@ -1,13 +1,17 @@
 const MAX_CONVERSATIONS = 200;
 const MAX_MESSAGES = 1000;
-const MAX_MESSAGE_CHARS = 20000;
+const MAX_MESSAGE_CHARS = 200000;
+const MESSAGE_CHUNK_CHARS = 20000;
+const JOB_TEXT_CHUNK_CHARS = 20000;
 const MAX_JOBS = 200;
 const MAX_TELEGRAM_UPDATES = 200;
 const MAX_EXCHANGE_IDS = 500;
 const MAX_HOSTS = 50;
 const MAX_DELETED_IDS = 500;
 const MAX_HISTORY_MESSAGES = 30;
+import { publicMetadata, validateAttachments } from "./attachments.js";
 const ONLINE_WINDOW_SECONDS = 45;
+const MAX_ACTIVITY_ITEMS = 60;
 const SOURCES = new Set(["desktop", "web", "telegram", "cli"]);
 const SOURCE_LABELS = Object.freeze({
   desktop: "本地语音",
@@ -143,8 +147,41 @@ function msgKey(id, seq) {
   return `msg:${id}:${String(seq).padStart(8, "0")}`;
 }
 
+function msgPartKey(id, seq, index) {
+  return `msgpart:${id}:${String(seq).padStart(8, "0")}:${String(index).padStart(4, "0")}`;
+}
+
+function clampActivityDetail(value, depth = 0) {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") return value;
+  if (typeof value === "string") return value.slice(0, 1500);
+  if (depth >= 3) return "…";
+  if (Array.isArray(value)) return value.slice(0, 20).map((item) => clampActivityDetail(item, depth + 1));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).slice(0, 20).map(([key, item]) => [String(key).slice(0, 60), clampActivityDetail(item, depth + 1)]));
+  }
+  return String(value || "").slice(0, 200);
+}
+
+function cleanActivities(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(-MAX_ACTIVITY_ITEMS).map((item, index) => ({
+    activity_id: String(item?.activity_id || item?.id || `activity-${index + 1}`).slice(0, 80),
+    kind: String(item?.kind || "tool").slice(0, 24),
+    title: String(item?.title || "处理中").slice(0, 120),
+    summary: String(item?.summary || "").slice(0, 800),
+    status: ["running", "completed", "failed"].includes(String(item?.status || "")) ? String(item.status) : "running",
+    detail: clampActivityDetail(item?.detail || {}),
+    at: Number(item?.at || nowSeconds()),
+  }));
+}
+
 function jobKey(id) {
   return `job:${id}`;
+}
+
+function jobPartKey(id, field, index) {
+  return `jobpart:${id}:${field}:${String(index).padStart(4, "0")}`;
 }
 
 export class HubCenterDurableObject {
@@ -174,6 +211,8 @@ export class HubCenterDurableObject {
     if (path === "/internal/poll") return json(await this.poll(body));
     if (path === "/internal/result") return json(await this.result(body));
     if (path === "/internal/exchange") return json(await this.exchange(body));
+    if (path === "/internal/upload") return json(await this.upload(body));
+    if (path === "/internal/attachment") return json(await this.attachment(body));
     if (path === "/internal/import") return json(await this.importConversations(body));
     if (path === "/internal/delete") return json(await this.deleteConversation(body));
     if (path === "/internal/settings") return json(await this.settings(body));
@@ -351,8 +390,71 @@ export class HubCenterDurableObject {
     const record = await this.storage.get(convKey(id));
     if (!record || typeof record !== "object") return null;
     const listed = await this.storage.list({ prefix: "msg:" + id + ":", limit: MAX_MESSAGES });
-    const messages = [...listed.values()].sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0));
+    const messages = [];
+    for (const value of [...listed.values()].sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0))) {
+      const record = { ...value };
+      if (Number(record.chunks || 0) > 0) {
+        const parts = await this.storage.list({ prefix: `msgpart:${id}:${String(record.seq).padStart(8, "0")}:`, limit: 20 });
+        record.text = [...parts.values()].sort((a, b) => Number(a.index || 0) - Number(b.index || 0)).map((part) => String(part.text || "")).join("");
+        delete record.chunks;
+      }
+      messages.push(record);
+    }
     return { ...record, messages };
+  }
+
+  async _putMessage(id, message) {
+    const record = { ...message };
+    const text = String(record.text || "").slice(0, MAX_MESSAGE_CHARS);
+    const chunks = [];
+    for (let offset = 0; offset < text.length; offset += MESSAGE_CHUNK_CHARS) {
+      chunks.push(text.slice(offset, offset + MESSAGE_CHUNK_CHARS));
+    }
+    record.text = chunks.length > 1 ? "" : text;
+    if (chunks.length > 1) record.chunks = chunks.length;
+    await this.storage.put(msgKey(id, record.seq), record);
+    if (chunks.length > 1) {
+      for (let index = 0; index < chunks.length; index += 1) {
+        await this.storage.put(msgPartKey(id, record.seq, index), { index, text: chunks[index] });
+      }
+    }
+  }
+
+  async upload(body = {}) {
+    const raw = body.attachment && typeof body.attachment === "object" ? body.attachment : body;
+    const checked = validateAttachments([raw]);
+    if (!checked.ok) return checked;
+    const item = checked.attachments[0];
+    const token = newId("u");
+    const data = String(item.data || "");
+    const chunkSize = 60000;
+    const chunks = [];
+    for (let offset = 0; offset < data.length; offset += chunkSize) chunks.push(data.slice(offset, offset + chunkSize));
+    await this.storage.put(`upload:${token}`, {
+      token,
+      name: item.name,
+      mime: item.mime,
+      size: item.size,
+      kind: item.kind,
+      chunks: chunks.length,
+      created_at: nowSeconds(),
+    });
+    for (let index = 0; index < chunks.length; index += 1) {
+      await this.storage.put(`upload:${token}:${index}`, chunks[index]);
+    }
+    return { ok: true, attachment: { id: token, token, name: item.name, mime: item.mime, size: item.size, kind: item.kind } };
+  }
+
+  async attachment(body = {}) {
+    const token = String(body.token || "");
+    if (!/^u[A-Za-z0-9_-]{8,48}$/.test(token)) return { ok: false, error: "NOT_FOUND", message: "没有找到这个附件" };
+    const meta = await this.storage.get(`upload:${token}`);
+    if (!meta || typeof meta !== "object") return { ok: false, error: "NOT_FOUND", message: "没有找到这个附件" };
+    const parts = [];
+    for (let index = 0; index < Number(meta.chunks || 0); index += 1) {
+      parts.push(String(await this.storage.get(`upload:${token}:${index}`) || ""));
+    }
+    return { ok: true, attachment: { ...meta, data: parts.join("") } };
   }
 
   _rememberHostIdentity(meta, hostId, hostName) {
@@ -411,18 +513,62 @@ export class HubCenterDurableObject {
     }
     for (const jobId of meta.jobs) {
       if (!validId(jobId)) continue;
-      const job = await this.storage.get(jobKey(jobId));
+      const job = await this._getJob(jobId);
       if (job && typeof job === "object" && !job.host_id) {
         job.host_id = hostId;
-        await this.storage.put(jobKey(jobId), job);
+        await this._putJob(job);
       }
     }
   }
 
-  async _appendExchange(meta, hostId, conversationId, source, userText, answer, error, atUser, atReply) {
+  async _getJob(id) {
+    const job = await this.storage.get(jobKey(id));
+    if (!job || typeof job !== "object") return job;
+    const result = { ...job };
+    for (const [field, property] of [["result", "answer"], ["progress", "text"]]) {
+      const chunkMeta = result[`${field}_chunks`];
+      if (!chunkMeta || !result[field] || typeof result[field] !== "object") continue;
+      const count = Math.max(0, Number(chunkMeta.count || 0));
+      const parts = [];
+      for (let index = 0; index < count; index += 1) {
+        parts.push(String(await this.storage.get(jobPartKey(id, field, index)) || ""));
+      }
+      result[field] = { ...result[field], [property]: parts.join("") };
+      delete result[`${field}_chunks`];
+    }
+    return result;
+  }
+
+  async _putJob(job) {
+    const result = { ...job };
+    for (const [field, property] of [["result", "answer"], ["progress", "text"]]) {
+      const value = result[field];
+      const prefix = `jobpart:${result.id}:${field}:`;
+      const previous = await this.storage.list({ prefix, limit: 100 });
+      if (previous && previous.keys && previous.keys.size) await this.storage.delete([...previous.keys]);
+      delete result[`${field}_chunks`];
+      if (!value || typeof value !== "object" || typeof value[property] !== "string") continue;
+      const text = value[property];
+      const chunks = [];
+      for (let offset = 0; offset < text.length; offset += JOB_TEXT_CHUNK_CHARS) {
+        chunks.push(text.slice(offset, offset + JOB_TEXT_CHUNK_CHARS));
+      }
+      if (chunks.length > 1) {
+        result[field] = { ...value, [property]: "" };
+        result[`${field}_chunks`] = { count: chunks.length };
+        for (let index = 0; index < chunks.length; index += 1) {
+          await this.storage.put(jobPartKey(result.id, field, index), chunks[index]);
+        }
+      }
+    }
+    await this.storage.put(jobKey(result.id), result);
+  }
+
+  async _appendExchange(meta, hostId, conversationId, source, userText, answer, error, atUser, atReply, attachments = [], activities = []) {
     const normalizedSource = normalizeSource(source);
     const content = clampText(userText);
-    if (!content) return conversationId;
+    const publicAttachments = publicMetadata(attachments);
+    if (!content && !publicAttachments.length) return conversationId;
     let id = validId(conversationId) ? String(conversationId) : newId("c");
     let record = await this.storage.get(convKey(id));
     let ownerId = "";
@@ -434,7 +580,7 @@ export class HubCenterDurableObject {
       record = {
         id,
         host_id: ownerId,
-        title: titleFrom(content),
+        title: titleFrom(content || publicAttachments.map((item) => item.name).join("、")),
         sources: [],
         created_at: Number(atUser || now),
         updated_at: Number(atReply || atUser || now),
@@ -445,12 +591,13 @@ export class HubCenterDurableObject {
       record.host_id = ownerId;
     }
     const sequence = Number(record.next_seq || 0);
-    await this.storage.put(msgKey(id, sequence), {
+    await this._putMessage(id, {
       seq: sequence,
       role: "user",
       text: content,
       at: Number(atUser || now),
       source: normalizedSource,
+      ...(publicAttachments.length ? { attachments: publicAttachments } : {}),
     });
     record.next_seq = sequence + 1;
     record.message_count = Number(record.message_count || 0) + 1;
@@ -458,29 +605,31 @@ export class HubCenterDurableObject {
     const reply = clampText(answer);
     const failure = clampText(error);
     if (reply) {
-      await this.storage.put(msgKey(id, replySeq), {
+      await this._putMessage(id, {
         seq: replySeq,
         role: "assistant",
         text: reply,
         at: Number(atReply || now),
         source: normalizedSource,
+        ...(cleanActivities(activities).length ? { activities: cleanActivities(activities) } : {}),
       });
       record.next_seq += 1;
       record.message_count += 1;
     } else if (failure) {
-      await this.storage.put(msgKey(id, replySeq), {
+      await this._putMessage(id, {
         seq: replySeq,
         role: "error",
         text: failure,
         at: Number(atReply || now),
         source: normalizedSource,
+        ...(cleanActivities(activities).length ? { activities: cleanActivities(activities) } : {}),
       });
       record.next_seq += 1;
       record.message_count += 1;
     }
     if (!Array.isArray(record.sources)) record.sources = [];
     if (!record.sources.includes(normalizedSource)) record.sources.push(normalizedSource);
-    if (!record.title) record.title = titleFrom(content);
+    if (!record.title) record.title = titleFrom(content || publicAttachments.map((item) => item.name).join("、"));
     record.updated_at = Number(atReply || atUser || now);
     await this.storage.put(convKey(id), record);
 
@@ -509,7 +658,7 @@ export class HubCenterDurableObject {
       created_at: nowSeconds(),
       ...payload,
     };
-    await this.storage.put(jobKey(job.id), job);
+    await this._putJob(job);
     meta.jobs.push(job.id);
     this._pruneMeta(meta);
     return job;
@@ -597,7 +746,12 @@ export class HubCenterDurableObject {
 
   async ask(body) {
     const text = clampText(body.text);
-    if (!text) return { ok: false, error: "EMPTY_TEXT", message: "消息不能为空" };
+    const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
+    const checked = rawAttachments.length && rawAttachments.every((item) => item && item.token)
+      ? { ok: true, attachments: rawAttachments }
+      : validateAttachments(rawAttachments);
+    if (!checked.ok) return checked;
+    if (!text && !checked.attachments.length) return { ok: false, error: "EMPTY_TEXT", message: "消息不能为空" };
     const source = normalizeSource(body.source);
     const updateId = Number(body.update_id || 0);
     return this._mutate(async (meta) => {
@@ -620,6 +774,14 @@ export class HubCenterDurableObject {
         text,
         source,
         host_id: hostId,
+        attachments: checked.attachments.map((item) => ({
+          id: item.id || "",
+          token: String(item.token || ""),
+          name: item.name,
+          mime: item.mime,
+          size: item.size,
+          kind: item.kind,
+        })),
         telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
       });
       return {
@@ -650,7 +812,7 @@ export class HubCenterDurableObject {
   async job(body) {
     const id = String(body.id || "");
     if (!validId(id)) return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
-    const job = await this.storage.get(jobKey(id));
+    const job = await this._getJob(id);
     if (!job || typeof job !== "object") {
       return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
     }
@@ -699,7 +861,7 @@ export class HubCenterDurableObject {
       for (const id of meta.jobs) {
         if (!validId(id)) continue;
         if (held.has(id)) continue;
-        const job = await this.storage.get(jobKey(id));
+        const job = await this._getJob(id);
         if (!job || typeof job !== "object") continue;
         if (job.host_id && job.host_id !== host.id) continue;
         const stale = job.status === "running" && nowSeconds() - Number(job.started_at || 0) > 180;
@@ -707,7 +869,7 @@ export class HubCenterDurableObject {
           if (!job.host_id) job.host_id = host.id;
           job.status = "running";
           job.started_at = nowSeconds();
-          await this.storage.put(jobKey(id), job);
+          await this._putJob(job);
           selected = job;
           break;
         }
@@ -854,7 +1016,7 @@ export class HubCenterDurableObject {
     };
     const out = await this._mutate(async (meta) => {
       if (!validId(jobId)) return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
-      const job = await this.storage.get(jobKey(jobId));
+      const job = await this._getJob(jobId);
       if (!job || typeof job !== "object") {
         return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
       }
@@ -864,13 +1026,17 @@ export class HubCenterDurableObject {
         }
         const previous = job.progress && typeof job.progress === "object" ? job.progress : {};
         const delta = clampText(body.progress.text, 20000);
+        const snapshot = body.progress.snapshot === true;
         job.progress = {
+          snapshot: true,
           turn_id: String(body.progress.turn_id || previous.turn_id || ""),
-          text: String(previous.text || "") + delta,
+          text: snapshot ? delta : String(previous.text || "") + delta,
+          activities: cleanActivities(snapshot ? body.progress.activities : (previous.activities || body.progress.activities)),
+          truncated: !!body.progress.truncated,
           updated_at: nowSeconds(),
         };
         job.status = "running";
-        await this.storage.put(jobKey(jobId), job);
+        await this._putJob(job);
         if (job.telegram && job.telegram.chat_id && job.telegram.message_id) {
           sends.push({
             chatId: String(job.telegram.chat_id),
@@ -889,7 +1055,7 @@ export class HubCenterDurableObject {
           steered: true,
           turn_id: String(body.turn_id || ""),
         };
-        await this.storage.put(jobKey(jobId), job);
+        await this._putJob(job);
         if (job.telegram && job.telegram.chat_id) {
           const text = "已补充到当前大脑轮次，继续思考中…";
           if (job.telegram.message_id) {
@@ -910,7 +1076,7 @@ export class HubCenterDurableObject {
         job.status = "done";
         job.finished_at = finished;
         job.result = { ok: true };
-        await this.storage.put(jobKey(jobId), job);
+        await this._putJob(job);
         if (job.telegram && job.telegram.chat_id) send(job.telegram.chat_id, "已开启新对话。");
         return { ok: true, result: job.result };
       }
@@ -928,7 +1094,7 @@ export class HubCenterDurableObject {
         job.status = "done";
         job.finished_at = finished;
         job.result = result;
-        await this.storage.put(jobKey(jobId), job);
+        await this._putJob(job);
         if (job.telegram && job.telegram.chat_id) {
           if (job.telegram.message_id) {
             sends.push({
@@ -963,7 +1129,7 @@ export class HubCenterDurableObject {
         job.status = "done";
         job.finished_at = finished;
         job.result = result;
-        await this.storage.put(jobKey(jobId), job);
+        await this._putJob(job);
         if (job.telegram && job.telegram.chat_id) {
           send(job.telegram.chat_id, ok ? result.message : "操作失败：" + (result.message || result.error));
         }
@@ -972,6 +1138,7 @@ export class HubCenterDurableObject {
       const ok = body.ok !== false;
       const answer = ok ? clampText(body.answer) : "";
       const error = ok ? "" : clampText(body.error || body.message || "处理失败");
+      const activities = cleanActivities(body.activities);
       const hostId = job.host_id || meta.hosts[0]?.id || "default";
       const conversationId = await this._appendExchange(
         meta,
@@ -983,6 +1150,8 @@ export class HubCenterDurableObject {
         error,
         job.created_at,
         finished,
+        job.attachments,
+        activities,
       );
       const result = {
         ok,
@@ -990,11 +1159,14 @@ export class HubCenterDurableObject {
         error: ok ? "" : String(body.error || "BRAIN_FAILED"),
         message: ok ? "" : String(body.message || error),
         conversation_id: conversationId,
+        user_at: Number(body.user_at || job.created_at || finished),
+        answer_at: Number(body.answer_at || finished),
+        activities,
       };
       job.status = "done";
       job.finished_at = finished;
       job.result = result;
-      await this.storage.put(jobKey(jobId), job);
+      await this._putJob(job);
       if (job.telegram && job.telegram.chat_id) {
         const text = ok ? answer : "处理失败：" + error;
         if (job.telegram.message_id) {
@@ -1020,7 +1192,8 @@ export class HubCenterDurableObject {
   async exchange(body) {
     const exchangeId = String(body.exchange_id || "").slice(0, 80);
     const text = clampText(body.user_text);
-    if (!text) return { ok: false, error: "EMPTY_TEXT" };
+    const publicAttachments = publicMetadata(body.attachments);
+    if (!text && !publicAttachments.length) return { ok: false, error: "EMPTY_TEXT" };
     const out = await this._mutate(async (meta) => {
       const requested = this._normalizeHostId(body.host_id || body.host || "");
       let hostId = requested
@@ -1050,8 +1223,10 @@ export class HubCenterDurableObject {
         text,
         answer,
         error,
-        Number(body.at || nowSeconds()),
-        Number(body.at || nowSeconds()),
+        Number(body.user_at || body.at || nowSeconds()),
+        Number(body.answer_at || body.at || nowSeconds()),
+        publicAttachments,
+        body.activities,
       );
       const broadcast =
         normalizedSource === "telegram"
@@ -1094,14 +1269,16 @@ export class HubCenterDurableObject {
         };
         for (const message of Array.isArray(item.messages) ? item.messages.slice(-MAX_MESSAGES) : []) {
           const text = clampText(message?.text);
-          if (!text) continue;
+          const messageAttachments = publicMetadata(message?.attachments);
+          if (!text && !messageAttachments.length) continue;
           const seq = record.next_seq;
-          await this.storage.put(msgKey(record.id, seq), {
+          await this._putMessage(record.id, {
             seq,
             role: ["user", "assistant", "error"].includes(message.role) ? message.role : "assistant",
             text,
             at: Number(message.at || record.updated_at),
             source: normalizeSource(message.source),
+            ...(messageAttachments.length ? { attachments: messageAttachments } : {}),
           });
           record.next_seq += 1;
           record.message_count += 1;
@@ -1149,6 +1326,8 @@ export class HubCenterDurableObject {
       const keys = [convKey(id)];
       const listed = await this.storage.list({ prefix: "msg:" + id + ":", limit: MAX_MESSAGES });
       for (const key of listed.keys()) keys.push(key);
+      const parts = await this.storage.list({ prefix: "msgpart:" + id + ":", limit: MAX_MESSAGES * 20 });
+      for (const key of parts.keys()) keys.push(key);
       await this.storage.delete(keys);
       meta.conversations = meta.conversations.filter((item) => !item || item.id !== id);
       for (const [owner, conversationId] of Object.entries(meta.active_by_host || {})) {

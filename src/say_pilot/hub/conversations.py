@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..voice._state import updating, write_atomic
+from .attachments import normalize_metadata
 from .state import now, read_json
 
 SOURCES = ("desktop", "web", "telegram", "cli")
@@ -20,6 +21,7 @@ SOURCE_LABELS = {
 MAX_CONVERSATIONS = 200
 MAX_MESSAGES = 1000
 MAX_MESSAGE_CHARS = 20000
+MAX_ACTIVITY_ITEMS = 60
 TITLE_CHARS = 40
 _ROLES = ("user", "assistant", "error")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
@@ -53,19 +55,75 @@ def _title_from(text: str) -> str:
     return value or "新对话"
 
 
+def _valid_stamp(value: Any) -> float:
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return stamp if stamp > 0 else 0.0
+
+
+def _clean_activity_detail(value: Any, depth: int = 0) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:1500]
+    if depth >= 3:
+        return "…"
+    if isinstance(value, list):
+        return [_clean_activity_detail(item, depth + 1) for item in value[:20]]
+    if isinstance(value, dict):
+        return {
+            str(key)[:60]: _clean_activity_detail(item, depth + 1)
+            for key, item in list(value.items())[:20]
+        }
+    return str(value)[:200]
+
+
+def _clean_activities(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    items: list[dict[str, Any]] = []
+    for index, raw in enumerate(value[-MAX_ACTIVITY_ITEMS:]):
+        if not isinstance(raw, dict):
+            continue
+        status = str(raw.get("status") or "running").lower()
+        if status not in ("running", "completed", "failed"):
+            status = "running"
+        items.append({
+            "activity_id": str(raw.get("activity_id") or raw.get("id") or f"activity-{index + 1}")[:80],
+            "kind": str(raw.get("kind") or "tool")[:24],
+            "title": str(raw.get("title") or "处理中")[:120],
+            "summary": str(raw.get("summary") or "")[:800],
+            "status": status,
+            "detail": _clean_activity_detail(raw.get("detail") or {}),
+            "at": _valid_stamp(raw.get("at")) or now(),
+        })
+    return items
+
+
 def _clean_message(item: Any, default_source: str = "desktop") -> dict[str, Any] | None:
     if not isinstance(item, dict):
         return None
     role = str(item.get("role") or "")
     text = str(item.get("text") or "")
-    if role not in _ROLES or not text:
+    attachments = normalize_metadata(item.get("attachments"))
+    if role not in _ROLES or (not text and not attachments):
         return None
-    return {
+    message = {
         "role": role,
         "text": text[:MAX_MESSAGE_CHARS],
         "at": float(item.get("at") or 0),
         "source": normalize_source(str(item.get("source") or default_source)),
     }
+    if attachments:
+        message["attachments"] = attachments
+    activities = _clean_activities(item.get("activities"))
+    if activities:
+        message["activities"] = activities
+    return message
 
 
 def _clean_conversation(item: Any) -> dict[str, Any] | None:
@@ -97,7 +155,11 @@ def _clean_conversation(item: Any) -> dict[str, Any] | None:
     updated = float(item.get("updated_at") or (messages[-1]["at"] if messages else created))
     title = str(item.get("title") or "")
     if not title:
-        first_user = next((message["text"] for message in messages if message["role"] == "user"), "")
+        first_user = next(
+            (message["text"] or "、".join(part.get("name", "") for part in message.get("attachments", []))
+             for message in messages if message["role"] == "user"),
+            "",
+        )
         title = _title_from(first_user)
     return {
         "id": conversation_id,
@@ -251,11 +313,19 @@ def record_exchange(
     user_text: str,
     answer: str = "",
     error: str = "",
+    user_at: float | None = None,
+    answer_at: float | None = None,
+    attachments: list[dict[str, Any]] | None = None,
+    activities: list[dict[str, Any]] | None = None,
 ) -> str:
     content = str(user_text or "").strip()[:MAX_MESSAGE_CHARS]
-    if not content:
+    cleaned_attachments = normalize_metadata(attachments)
+    if not content and not cleaned_attachments:
         return str(conversation_id or "")
+    title_text = content or "、".join(part["name"] for part in cleaned_attachments)
     normalized_source = normalize_source(source)
+    user_stamp = _valid_stamp(user_at) or now()
+    reply_stamp = _valid_stamp(answer_at) or now()
     path = conversations_path(state_dir)
     with updating(path):
         raw = read_json(path)
@@ -266,41 +336,52 @@ def record_exchange(
         if target is None:
             target = {
                 "id": new_conversation_id(),
-                "title": _title_from(content),
+                "title": _title_from(title_text),
                 "sources": [normalized_source],
-                "created_at": now(),
+                "created_at": user_stamp,
                 "updated_at": 0.0,
                 "messages": [],
             }
             items.append(target)
         if not target["messages"]:
-            target["title"] = _title_from(content)
-        target["messages"].append({
+            target["title"] = _title_from(title_text)
+        user_message = {
             "role": "user",
             "text": content,
-            "at": now(),
+            "at": user_stamp,
             "source": normalized_source,
-        })
+        }
+        if cleaned_attachments:
+            user_message["attachments"] = cleaned_attachments
+        target["messages"].append(user_message)
         reply = str(answer or "").strip()[:MAX_MESSAGE_CHARS]
         failure = str(error or "").strip()[:MAX_MESSAGE_CHARS]
         if reply:
-            target["messages"].append({
+            assistant_message = {
                 "role": "assistant",
                 "text": reply,
-                "at": now(),
+                "at": reply_stamp,
                 "source": normalized_source,
-            })
+            }
+            cleaned_activities = _clean_activities(activities)
+            if cleaned_activities:
+                assistant_message["activities"] = cleaned_activities
+            target["messages"].append(assistant_message)
         elif failure:
-            target["messages"].append({
+            error_message = {
                 "role": "error",
                 "text": failure,
-                "at": now(),
+                "at": reply_stamp,
                 "source": normalized_source,
-            })
+            }
+            cleaned_activities = _clean_activities(activities)
+            if cleaned_activities:
+                error_message["activities"] = cleaned_activities
+            target["messages"].append(error_message)
         if normalized_source not in target["sources"]:
             target["sources"].append(normalized_source)
         target["messages"] = target["messages"][-MAX_MESSAGES:]
-        target["updated_at"] = now()
+        target["updated_at"] = reply_stamp if (reply or failure) else user_stamp
         state["active_id"] = target["id"]
         if len(items) > MAX_CONVERSATIONS:
             keep = sorted(

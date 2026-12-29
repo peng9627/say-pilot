@@ -140,6 +140,90 @@ def _truncate(value: Any, limit: int = 300) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
+def _codex_activity(item: dict[str, Any], completed: bool) -> dict[str, Any] | None:
+    item_type = str(item.get("type") or "")
+    if item_type not in {
+        "commandExecution",
+        "fileChange",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "webSearch",
+        "reasoning",
+        "plan",
+    }:
+        return None
+    raw_status = str(item.get("status") or "").strip().lower()
+    if raw_status in {"failed", "error", "declined", "aborted", "cancelled"}:
+        status = "failed"
+    elif raw_status in {"completed", "complete", "done", "success"} or completed:
+        status = "completed"
+    else:
+        status = "running"
+    item_id = str(item.get("id") or item.get("callId") or item.get("call_id") or "")
+    detail: dict[str, Any] = {}
+    if item_type == "commandExecution":
+        command = str(item.get("command") or "").strip()
+        kind, title, summary = "command", "执行命令", _truncate(command, 400) or "（空命令）"
+        output = item.get("aggregatedOutput") or item.get("output") or item.get("stdout") or ""
+        detail = {
+            "command": command,
+            "cwd": str(item.get("cwd") or ""),
+            "exit_code": item.get("exitCode"),
+            "output": str(output)[-1400:],
+        }
+    elif item_type == "fileChange":
+        paths: list[str] = []
+        changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+        for change in changes[:30]:
+            if isinstance(change, dict):
+                path = str(change.get("path") or change.get("file") or "").strip()
+                if path:
+                    paths.append(path)
+        kind, title = "file_change", "修改文件"
+        summary = _truncate("、".join(paths), 400) or "更新工作区文件"
+        detail = {"paths": paths, "changes": changes[:20]}
+    elif item_type in {"mcpToolCall", "dynamicToolCall"}:
+        server = str(item.get("server") or "").strip()
+        tool = str(item.get("tool") or item.get("name") or "").strip()
+        arguments = item.get("arguments") if item.get("arguments") is not None else item.get("input")
+        try:
+            arguments_text = json.dumps(arguments, ensure_ascii=False)
+        except (TypeError, ValueError):
+            arguments_text = str(arguments or "")
+        kind = "tool"
+        title = "调用工具" + (f" {tool}" if tool else "")
+        summary = _truncate(arguments_text, 400)
+        detail = {"server": server, "tool": tool, "arguments": arguments}
+        result = item.get("result") if item.get("result") is not None else item.get("output")
+        if result is not None:
+            detail["result"] = result
+        error = item.get("error")
+        if error is not None:
+            detail["error"] = error
+    elif item_type == "webSearch":
+        query = str(item.get("query") or "").strip()
+        kind, title, summary = "web_search", "搜索网页", _truncate(query, 400)
+        detail = {"query": query}
+    elif item_type == "reasoning":
+        text = str(item.get("text") or item.get("summary") or "").strip()
+        kind, title, summary = "reasoning", "分析问题", _truncate(text, 400)
+        detail = {"text": text}
+    else:
+        text = str(item.get("text") or item.get("summary") or "").strip()
+        kind, title, summary = "plan", "制定计划", _truncate(text, 400)
+        detail = {"text": text}
+    return {
+        "type": "brain.activity",
+        "activity_id": item_id,
+        "kind": kind,
+        "title": title,
+        "summary": summary,
+        "status": status,
+        "detail": detail,
+        "at": time.time(),
+    }
+
+
 def _extract_error(response: dict[str, Any]) -> str:
     error = response.get("error")
     if isinstance(error, dict):
@@ -200,6 +284,9 @@ class _CodexRun:
         self.turn_error = ""
         self.notice_error = ""
         self.answer = ""
+        self._agent_messages: dict[str, str] = {}
+        self._item_deltas: dict[str, str] = {}
+        self._saw_delta = False
         self.completed = False
         self.timed_out = False
         self.items: dict[str, dict[str, Any]] = {}
@@ -237,6 +324,10 @@ class _CodexRun:
         if method == "item/agentMessage/delta":
             delta = str(params.get("delta") or params.get("text") or "")
             if delta:
+                item_id = str(params.get("itemId") or params.get("item_id") or "")
+                if item_id:
+                    self._item_deltas[item_id] = self._item_deltas.get(item_id, "") + delta
+                self._saw_delta = True
                 self.answer += delta
                 self._emit({"type": "brain.text.delta", "text": delta, "turn_id": self.turn_id})
             return
@@ -246,10 +337,15 @@ class _CodexRun:
                 item_id = str(item.get("id") or "")
                 if item_id:
                     self.items[item_id] = item
-                if method == "item/completed" and item.get("type") == "agentMessage":
-                    text = str(item.get("text") or "").strip()
-                    if text:
-                        self.answer = text
+                completed = method == "item/completed"
+                if item.get("type") == "agentMessage":
+                    if completed:
+                        self._merge_agent_message(item_id, str(item.get("text") or ""))
+                else:
+                    activity = _codex_activity(item, completed)
+                    if activity is not None:
+                        activity["turn_id"] = self.turn_id
+                        self._emit(activity)
             return
         if method == "turn/completed":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
@@ -271,15 +367,34 @@ class _CodexRun:
                     if item_id:
                         self.items[item_id] = item
                     if item.get("type") == "agentMessage":
-                        text = str(item.get("text") or "").strip()
-                        if text:
-                            self.answer = text
+                        self._merge_agent_message(item_id, str(item.get("text") or ""))
             return
         if method == "error":
             error = params.get("error") if isinstance(params.get("error"), dict) else {}
             detail = str(error.get("message") or params.get("message") or "").strip()
             if detail and not params.get("willRetry"):
                 self.notice_error = detail
+
+    def _merge_agent_message(self, item_id: str, text: str) -> None:
+        text = text.strip()
+        if not text:
+            return
+        key = item_id or f"anonymous-{len(self._agent_messages) + 1}"
+        previous = self._agent_messages.get(key)
+        if previous is not None:
+            if text.startswith(previous) and len(text) > len(previous):
+                self.answer += text[len(previous):]
+                self._agent_messages[key] = text
+            return
+        prior = self._item_deltas.get(item_id, "") if item_id else ""
+        if prior:
+            if text.startswith(prior):
+                self.answer += text[len(prior):]
+            elif text not in self.answer and text not in prior:
+                self.answer = f"{self.answer.rstrip()}\n\n{text}".strip()
+        elif not (self._saw_delta and text in self.answer):
+            self.answer = text if not self.answer.strip() else f"{self.answer.rstrip()}\n\n{text}"
+        self._agent_messages[key] = text
 
     def _route_response(self, message: dict[str, Any]) -> None:
         request_id = message.get("id")

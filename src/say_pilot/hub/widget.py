@@ -177,6 +177,8 @@ class HubWidget:
         self._answer_text = "大脑：—"
         self._transcript_text = "你：—"
         self._answer_streaming = False
+        self._stream_text = ""
+        self._stream_activities: list[dict[str, Any]] = []
         self._base_width = 460 if local_web is not None else 420
         self._base_height = 400 if local_web is not None else 330
         self._queue: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -680,6 +682,58 @@ class HubWidget:
         else:
             self._status.configure(text="当前没有运行中的大脑轮次")
 
+    @staticmethod
+    def _format_message_time(value: Any) -> str:
+        try:
+            stamp = float(value or 0.0)
+        except (TypeError, ValueError):
+            stamp = 0.0
+        if stamp <= 0:
+            return ""
+        return time.strftime("%H:%M", time.localtime(stamp))
+
+    @staticmethod
+    def _attachments_text(items: Any) -> str:
+        if not isinstance(items, list):
+            return ""
+        names = [
+            str(item.get("name") or "").strip()
+            for item in items
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+        return "附件：" + "、".join(names) if names else ""
+
+    def _set_transcript_message(self, text: str, at: Any = 0.0, attachments: Any = None, label: str = "你") -> None:
+        value = f"{label}：{text}"
+        attachment_text = self._attachments_text(attachments)
+        if attachment_text:
+            value += f"\n{attachment_text}"
+        stamp = self._format_message_time(at)
+        if stamp:
+            value += f"\n时间：{stamp}"
+        self._set_transcript(value)
+
+    def _render_stream_answer(self, text: str, *, at: Any = 0.0, include_time: bool = False) -> None:
+        lines = [f"大脑：{text or '…'}"]
+        if self._stream_activities:
+            lines.append("")
+            lines.append("处理中：")
+            for item in self._stream_activities:
+                title = str(item.get("title") or item.get("kind") or "工具调用")
+                status = str(item.get("status") or "running")
+                status_label = {
+                    "running": "进行中",
+                    "completed": "已完成",
+                    "failed": "失败",
+                }.get(status, status)
+                summary = str(item.get("summary") or "").strip()
+                detail = f" · {summary}" if summary else ""
+                lines.append(f"- {title}（{status_label}）{detail}")
+        stamp = self._format_message_time(at)
+        if include_time and stamp:
+            lines.append(f"时间：{stamp}")
+        self._set_answer("\n".join(lines), scroll_end=self._answer_streaming)
+
     def _poll(self) -> None:
         changed = False
         while True:
@@ -763,32 +817,67 @@ class HubWidget:
         kind = event.get("type")
         if kind == "brain.turn.started":
             self._answer_streaming = True
-            self._set_answer("大脑：…")
+            self._stream_text = ""
+            self._stream_activities = []
+            if event.get("text") or event.get("attachments"):
+                self._set_transcript_message(
+                    str(event.get("text") or ""),
+                    event.get("at"),
+                    event.get("attachments"),
+                )
+            self._render_stream_answer("")
             self._status.configure(text="思考中…")
             return
         if kind == "brain.text.delta":
-            prefix = "大脑："
-            current = self._answer_text if self._answer_streaming else ""
-            if current.startswith(prefix):
-                current = current[len(prefix):]
-            if current == "…":
-                current = ""
             self._answer_streaming = True
-            text = current + str(event.get("text") or "")
-            self._set_answer(f"大脑：{text}", scroll_end=True)
+            self._stream_text += str(event.get("text") or "")
+            self._render_stream_answer(self._stream_text)
             self._status.configure(text="思考中…")
+            return
+        if kind == "brain.activity":
+            activity = dict(event)
+            activity_id = str(activity.get("activity_id") or activity.get("id") or "")
+            updated = [
+                item
+                for item in self._stream_activities
+                if str(item.get("activity_id") or item.get("id") or "") != activity_id
+            ]
+            updated.append(activity)
+            self._stream_activities = updated[-60:]
+            self._answer_streaming = True
+            self._render_stream_answer(self._stream_text)
+            self._status.configure(text="处理中…")
+            return
+        if kind == "brain.steer":
+            if event.get("source") and event.get("source") != "desktop":
+                self._set_transcript_message(
+                    str(event.get("text") or ""),
+                    event.get("at"),
+                    event.get("attachments"),
+                    label=f"{conversations.SOURCE_LABELS.get(str(event.get('source')), str(event.get('source')))} · 你",
+                )
             return
         if kind == "brain.turn.completed":
             self._answer_streaming = False
             answer = str(event.get("answer") or "")
-            if answer:
-                self._set_answer(f"大脑：{answer}")
+            self._stream_text = answer if len(answer) >= len(self._stream_text) else self._stream_text
+            if self._stream_text or self._stream_activities:
+                answer_stamp = event.get("answer_at") or event.get("at")
+                self._render_stream_answer(
+                    self._stream_text,
+                    at=answer_stamp,
+                    include_time=bool(answer_stamp),
+                )
             stopped = str(event.get("error") or "") == "已停止当前大脑轮次"
             if stopped:
                 self._status.configure(text="已停止大脑轮次")
             elif event.get("ok"):
                 self._status.configure(text="已回复")
             else:
+                if event.get("error") and not self._stream_text:
+                    self._set_answer(
+                        f"大脑出错：{str(event.get('error') or '处理失败')}\n时间：{self._format_message_time(event.get('at'))}"
+                    )
                 self._status.configure(text=f"出错：{str(event.get('error') or '处理失败')[:70]}")
             return
         if kind == "brain.stopped":
@@ -796,14 +885,16 @@ class HubWidget:
             return
         if kind == "transcript":
             text = str(event.get("text") or "")
-            self._set_transcript(f"你：{text}")
+            self._set_transcript_message(text, event.get("at"))
             self._status.configure(text="思考中…")
         elif kind == "thinking":
             self._status.configure(text="思考中…")
         elif kind == "answer":
             self._answer_streaming = False
             text = str(event.get("text") or "")
-            self._set_answer(f"大脑：{text}")
+            self._stream_text = text
+            self._stream_activities = []
+            self._render_stream_answer(text, at=event.get("at"), include_time=True)
             seconds = float(event.get("elapsed_ms") or 0) / 1000.0
             self._status.configure(text=f"已回复 · {seconds:.1f}s" if seconds else "已回复")
         elif kind == "error":
@@ -821,14 +912,27 @@ class HubWidget:
                 user_text = str(event.get("user_text") or "")
                 answer = str(event.get("answer") or "")
                 error = str(event.get("error") or "")
-                if user_text:
-                    self._set_transcript(f"{label} · 你：{user_text}")
+                if user_text or event.get("attachments"):
+                    self._set_transcript_message(
+                        user_text,
+                        event.get("user_at") or event.get("at"),
+                        event.get("attachments"),
+                        label=f"{label} · 你",
+                    )
                 if error:
                     self._answer_streaming = False
-                    self._set_answer(f"大脑出错：{error}")
+                    self._stream_text = ""
+                    self._stream_activities = []
+                    self._set_answer(f"大脑出错：{error}\n时间：{self._format_message_time(event.get('answer_at') or event.get('at'))}")
                 elif answer:
                     self._answer_streaming = False
-                    self._set_answer(f"大脑：{answer}")
+                    if answer not in self._stream_text:
+                        self._stream_text = answer if len(answer) >= len(self._stream_text) else self._stream_text
+                    self._render_stream_answer(
+                        self._stream_text,
+                        at=event.get("answer_at") or event.get("at"),
+                        include_time=True,
+                    )
                 self._status.configure(text="正在聆听…" if self._listening else f"来自{label} · 已更新")
         elif kind == "history_delete_result":
             self._history_deleting = False
@@ -1173,6 +1277,8 @@ class HubWidget:
             self._set_transcript("你：—")
             self._set_answer("大脑：—")
             self._answer_streaming = False
+            self._stream_text = ""
+            self._stream_activities = []
         try:
             self._status.configure(
                 text="设置已保存，重启后仍生效 · 已开启新会话" if new_session else "设置已保存，重启后仍生效"

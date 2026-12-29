@@ -1,11 +1,13 @@
 import { HubCenterDurableObject } from "./center.js";
 import { APP_HTML, LOGIN_HTML } from "./ui.js";
+import { validateAttachments } from "./attachments.js";
 
 export { HubCenterDurableObject };
 
 const COOKIE_NAME = "say_pilot_session";
 const SESSION_TTL = 7 * 24 * 3600;
 const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_ASK_BODY_BYTES = 30 * 1024 * 1024;
 const MAX_ASK_CHARS = 20000;
 const TEXT_ENCODER = new TextEncoder();
 const SOURCE_LABELS = Object.freeze({
@@ -151,9 +153,9 @@ function isTelegramSecretValid(request, env) {
   return constantTimeEqual(supplied, expected);
 }
 
-async function readJson(request) {
+async function readJson(request, maxBytes = MAX_BODY_BYTES) {
   const raw = await request.text();
-  if (TEXT_ENCODER.encode(raw).length > MAX_BODY_BYTES) return null;
+  if (TEXT_ENCODER.encode(raw).length > maxBytes) return null;
   if (!raw.trim()) return {};
   try {
     const value = JSON.parse(raw);
@@ -177,6 +179,18 @@ async function callCenterJson(env, path, payload = {}) {
   const response = await callCenter(env, path, payload);
   const data = await response.json().catch(() => ({ ok: false, error: "CENTER_BAD_RESPONSE" }));
   return { response, data };
+}
+
+async function uploadWebAttachments(env, items) {
+  const uploaded = [];
+  for (const attachment of items) {
+    const { response, data } = await callCenterJson(env, "/internal/upload", { attachment });
+    if (!response.ok || !data.ok || !data.attachment) {
+      return { ok: false, error: data.error || "ATTACHMENT_UPLOAD_FAILED", message: data.message || "上传附件失败" };
+    }
+    uploaded.push(data.attachment);
+  }
+  return { ok: true, attachments: uploaded };
 }
 
 function setCookieHeader(value, maxAge, secure) {
@@ -263,13 +277,18 @@ async function handleWebApi(request, env, url) {
     });
   }
   if (url.pathname === "/api/ask" && request.method === "POST") {
-    const payload = await readJson(request);
+    const payload = await readJson(request, MAX_ASK_BODY_BYTES);
     if (!payload) return json({ ok: false, error: "BAD_JSON", message: "请求格式错误" }, 400);
     const text = String(payload.text || "").trim();
-    if (!text) return json({ ok: false, error: "EMPTY_TEXT", message: "消息不能为空" }, 400);
+    const checked = validateAttachments(payload.attachments);
+    if (!checked.ok) return json(checked, 400);
+    if (!text && !checked.attachments.length) return json({ ok: false, error: "EMPTY_TEXT", message: "消息不能为空" }, 400);
     if (text.length > MAX_ASK_CHARS) return json({ ok: false, error: "TEXT_TOO_LONG", message: "消息过长" }, 400);
+    const uploaded = await uploadWebAttachments(env, checked.attachments);
+    if (!uploaded.ok) return json(uploaded, 400);
     return callCenter(env, "/internal/ask", {
       text,
+      attachments: uploaded.attachments,
       source: "web",
       host_id: String(payload.host || host || "").trim(),
     });
@@ -314,6 +333,8 @@ async function handleAgent(request, env, url) {
     "/agent/exchange": "/internal/exchange",
     "/agent/import": "/internal/import",
     "/agent/delete": "/internal/delete",
+    "/agent/attachment": "/internal/attachment",
+    "/agent/upload": "/internal/upload",
   };
   const target = routes[url.pathname];
   if (!target) return json({ ok: false, error: "NOT_FOUND" }, 404);

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import approvals, conversations
+from . import attachments as attachment_store
 from .config import HubConfig
 from .state import brain_state_path, read_json, write_json
 
@@ -20,7 +21,7 @@ _OUTBOX_LOCK = threading.Lock()
 _DELETE_LOCK = threading.Lock()
 _PROGRESS_FLUSH_INTERVAL = 2.0
 _PROGRESS_TEXT_LIMIT = 20000
-_PROGRESS_PENDING_LIMIT = 60000
+_PROGRESS_PENDING_LIMIT = 20000
 
 
 class CloudClient:
@@ -62,6 +63,9 @@ class CloudClient:
     def exchange(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.post("/agent/exchange", payload, timeout=10.0)
 
+    def attachment(self, token: str) -> dict[str, Any]:
+        return self.post("/agent/attachment", {"token": str(token or "")}, timeout=30.0)
+
     def import_conversations(
         self,
         items: list[dict[str, Any]],
@@ -100,6 +104,7 @@ def _exchange_id(
     answer: str,
     error: str,
     at: float | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> str:
     raw = json.dumps(
         [
@@ -109,6 +114,7 @@ def _exchange_id(
             answer,
             error,
             round(float(at if at is not None else 0.0), 6),
+            attachments or [],
         ],
         ensure_ascii=False,
         separators=(",", ":"),
@@ -235,10 +241,17 @@ def sync_exchange(
     user_text: str,
     answer: str = "",
     error: str = "",
+    user_at: float | None = None,
+    answer_at: float | None = None,
+    attachments: list[dict[str, Any]] | None = None,
+    activities: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if not cfg.cloud_url or not cfg.cloud_token:
         return {"ok": False, "error": "CLOUD_NOT_CONFIGURED"}
-    at = time.time()
+    stamp = time.time()
+    user_stamp = float(user_at or stamp)
+    answer_stamp = float(answer_at or stamp)
+    public_attachments = attachment_store.public_metadata(attachments)
     payload = {
         "host_id": cfg.host_id,
         "host_name": cfg.host_name,
@@ -247,8 +260,20 @@ def sync_exchange(
         "user_text": user_text,
         "answer": answer,
         "error": error,
-        "exchange_id": _exchange_id(conversation_id, source, user_text, answer, error, at),
-        "at": at,
+        "exchange_id": _exchange_id(
+            conversation_id,
+            source,
+            user_text,
+            answer,
+            error,
+            user_stamp,
+            public_attachments,
+        ),
+        "at": answer_stamp,
+        "user_at": user_stamp,
+        "answer_at": answer_stamp,
+        "attachments": public_attachments,
+        "activities": list(activities or [])[-60:],
     }
     client = CloudClient(cfg.cloud_url, cfg.cloud_token)
     try:
@@ -300,18 +325,20 @@ class CloudRelay:
 
     def _on_hub_event(self, event: dict[str, Any]) -> None:
         event_type = str(event.get("type") or "")
-        if event_type not in ("brain.text.delta", "brain.turn.completed", "brain.stopped"):
+        if event_type not in ("brain.text.delta", "brain.activity", "brain.turn.completed", "brain.stopped"):
             return
         with self._progress_condition:
             if not self._progress_running:
                 return
             client_id = str(event.get("client_id") or "")
             turn_id = str(event.get("turn_id") or "")
-            if event_type == "brain.text.delta":
+            if client_id == "web":
+                return
+            if event_type in ("brain.text.delta", "brain.activity"):
                 if not client_id:
                     return
-                text = str(event.get("text") or "")
-                if not text:
+                text = str(event.get("text") or "") if event_type == "brain.text.delta" else ""
+                if event_type == "brain.text.delta" and not text:
                     return
                 pending = self._pending_progress.get(client_id)
                 if pending is None or (
@@ -321,15 +348,44 @@ class CloudRelay:
                 ):
                     pending = {
                         "text": "",
+                        "activities": [],
                         "turn_id": turn_id,
                         "first_at": time.monotonic(),
+                        "truncated": False,
+                        "dirty": True,
                     }
                     self._pending_progress[client_id] = pending
                 elif turn_id and not pending.get("turn_id"):
                     pending["turn_id"] = turn_id
-                room = _PROGRESS_PENDING_LIMIT - len(pending["text"])
-                if room > 0:
-                    pending["text"] += text[:room]
+                if not pending.get("dirty"):
+                    pending["first_at"] = time.monotonic()
+                    pending["dirty"] = True
+                if event_type == "brain.text.delta":
+                    room = _PROGRESS_PENDING_LIMIT - len(pending["text"])
+                    if room > 0:
+                        pending["text"] += text[:room]
+                    if len(text) > max(room, 0):
+                        pending["truncated"] = True
+                else:
+                    activity = {
+                        "activity_id": str(event.get("activity_id") or event.get("id") or "")[:80],
+                        "kind": str(event.get("kind") or "tool")[:24],
+                        "title": str(event.get("title") or "处理中")[:120],
+                        "summary": str(event.get("summary") or "")[:800],
+                        "status": str(event.get("status") or "running")[:16],
+                        "detail": event.get("detail") if isinstance(event.get("detail"), dict) else {},
+                        "at": float(event.get("at") or time.time()),
+                    }
+                    activities = list(pending.get("activities") or [])
+                    if not activity["activity_id"]:
+                        activity["activity_id"] = f"activity-{len(activities) + 1}"
+                    for index, existing in enumerate(activities):
+                        if existing.get("activity_id") == activity["activity_id"]:
+                            activities[index] = activity
+                            break
+                    else:
+                        activities.append(activity)
+                    pending["activities"] = activities[-60:]
                 self._progress_condition.notify()
                 return
             # 轮次结束或停止后结果消息已包含全文，丢弃尚未发送的流式进度。
@@ -350,17 +406,28 @@ class CloudRelay:
                 while True:
                     if not self._progress_running or self._stop.is_set():
                         return
-                    if not self._pending_progress:
+                    dirty_items = [
+                        item for item in self._pending_progress.values()
+                        if item.get("dirty")
+                    ]
+                    if not dirty_items:
                         self._progress_condition.wait()
                         continue
                     first_at = min(
                         float(item.get("first_at") or 0.0)
-                        for item in self._pending_progress.values()
+                        for item in dirty_items
                     )
                     remaining = first_at + self._progress_interval - time.monotonic()
                     if remaining <= 0:
-                        batch = self._pending_progress
-                        self._pending_progress = {}
+                        for job_id, item in self._pending_progress.items():
+                            if not item.get("dirty"):
+                                continue
+                            batch[job_id] = {
+                                **item,
+                                "activities": [dict(activity) for activity in (item.get("activities") or [])],
+                            }
+                            item["dirty"] = False
+                            item["first_at"] = 0.0
                         break
                     self._progress_condition.wait(timeout=remaining)
             for job_id, item in batch.items():
@@ -368,21 +435,22 @@ class CloudRelay:
 
     def _send_progress(self, job_id: str, item: dict[str, Any]) -> None:
         text = str(item.get("text") or "")
-        if not text:
+        activities = list(item.get("activities") or [])[-60:]
+        if not text and not activities:
             return
         turn_id = str(item.get("turn_id") or "")
-        for start in range(0, len(text), _PROGRESS_TEXT_LIMIT):
-            payload = {
-                "job_id": job_id,
-                "progress": {
-                    "text": text[start : start + _PROGRESS_TEXT_LIMIT],
-                    "turn_id": turn_id,
-                },
-            }
-            try:
-                self.client.result(payload)
-            except Exception:  # noqa: BLE001 - 流式输出尽力而为，失败静默丢弃
-                return
+        progress: dict[str, Any] = {
+            "snapshot": True,
+            "text": text,
+            "turn_id": turn_id,
+            "activities": activities,
+        }
+        if item.get("truncated"):
+            progress["truncated"] = True
+        try:
+            self.client.result({"job_id": job_id, "progress": progress})
+        except Exception:  # noqa: BLE001 - 流式输出尽力而为，失败静默丢弃
+            return
 
     def start(self) -> threading.Thread:
         if self._thread and self._thread.is_alive():
@@ -641,14 +709,63 @@ class CloudRelay:
             payload["job_id"] = job_id
             self._send_job_result(job_id, payload, ordered=False)
             return
+        local_attachments: list[dict[str, Any]] = []
+        raw_attachments = job.get("attachments")
+        if isinstance(raw_attachments, list) and raw_attachments:
+            decoded: list[dict[str, Any]] = []
+            for item in raw_attachments[: attachment_store.MAX_ATTACHMENT_COUNT]:
+                if not isinstance(item, dict):
+                    continue
+                token = str(item.get("token") or "")
+                if not token:
+                    self._send_job_result(job_id, {
+                        "job_id": job_id,
+                        "ok": False,
+                        "error": "INVALID_ATTACHMENT",
+                        "message": "附件缺少下载凭证。",
+                    })
+                    return
+                try:
+                    response = self.client.attachment(token)
+                except Exception as exc:  # noqa: BLE001
+                    response = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+                attachment = response.get("attachment") if isinstance(response, dict) else None
+                if not response.get("ok") or not isinstance(attachment, dict):
+                    self._send_job_result(job_id, {
+                        "job_id": job_id,
+                        "ok": False,
+                        "error": "ATTACHMENT_DOWNLOAD_FAILED",
+                        "message": str(response.get("message") or "下载附件失败。"),
+                    })
+                    return
+                decoded.append({
+                    "name": str(attachment.get("name") or ""),
+                    "mime": str(attachment.get("mime") or "application/octet-stream"),
+                    "data": str(attachment.get("data") or ""),
+                })
+            saved = attachment_store.decode_and_save(self._hub_cfg().state_dir, decoded)
+            if not saved.get("ok"):
+                self._send_job_result(job_id, {
+                    "job_id": job_id,
+                    "ok": False,
+                    "error": str(saved.get("error") or "ATTACHMENT_FAILED"),
+                    "message": str(saved.get("message") or "保存附件失败。"),
+                })
+                return
+            local_attachments = list(saved.get("attachments") or [])
         try:
+            ask_options: dict[str, Any] = {
+                "source": str(job.get("source") or "web"),
+                "sync": False,
+                "async_mode": True,
+                "client_id": job_id,
+            }
+            if local_attachments:
+                ask_options["attachments"] = local_attachments
             try:
                 result = self.hub.ask(
                     str(job.get("text") or ""),
-                    source=str(job.get("source") or "web"),
-                    sync=False,
-                    async_mode=True,
-                    client_id=job_id,
+                    **ask_options,
                 )
             except TypeError:
                 result = self.hub.ask(
@@ -676,6 +793,9 @@ class CloudRelay:
                     "error": str(final.get("error") or ""),
                     "message": str(final.get("message") or ""),
                     "conversation_id": str(final.get("conversation_id") or ""),
+                    "user_at": final.get("user_at"),
+                    "answer_at": final.get("answer_at"),
+                    "activities": list(final.get("activities") or [])[-60:],
                 })
                 return
         self._send_job_result(job_id, {
@@ -685,6 +805,9 @@ class CloudRelay:
             "error": str(result.get("error") or ""),
             "message": str(result.get("message") or ""),
             "conversation_id": str(result.get("conversation_id") or ""),
+            "user_at": result.get("user_at"),
+            "answer_at": result.get("answer_at"),
+            "activities": list(result.get("activities") or [])[-60:],
         })
 
     def _drain_outbox(self) -> None:

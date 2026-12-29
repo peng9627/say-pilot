@@ -205,6 +205,17 @@ export const APP_HTML = `<!doctype html>
   .bubble-meta { margin-top: 6px; display: flex; align-items: center; gap: 6px; font-size: 11px; color: #d1d5db; }
   .bubble.user .bubble-meta { justify-content: flex-end; color: #dbeafe; }
   .bubble.user .badge { background: rgba(255,255,255,.16); color: #f8fafc; }
+  .message-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .message-attachment { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 8px; border-radius: 8px; background: rgba(148,163,184,.12); color: #dbeafe; font-size: 12px; }
+  .message-attachment span { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .activity-list { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; }
+  .activity-item { padding: 7px 9px; border: 1px solid #374151; border-radius: 8px; background: rgba(11,18,32,.65); color: #cbd5e1; font-size: 12px; }
+  .activity-head { display: flex; align-items: center; gap: 6px; }
+  .activity-status { width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; flex: none; }
+  .activity-status.completed { background: #34d399; }
+  .activity-status.failed { background: #f87171; }
+  .activity-title { font-weight: 600; color: #e5e7eb; }
+  .activity-summary { margin-top: 3px; color: #9ca3af; white-space: pre-wrap; overflow-wrap: anywhere; }
   .empty { text-align: center; padding: 56px 16px; color: var(--muted); }
   .empty h2 { color: var(--text); font-size: 18px; margin: 0 0 8px; }
   .empty p { margin: 0 0 20px; font-size: 13px; line-height: 1.6; }
@@ -212,8 +223,17 @@ export const APP_HTML = `<!doctype html>
   .samples button { background: var(--panel); border: 1px solid #4b5563; color: #e5e7eb; border-radius: 10px; padding: 9px 12px; cursor: pointer; font-size: 13px; text-align: left; max-width: 260px; min-height: 44px; }
   .samples button:hover { border-color: var(--accent); color: var(--text); }
   footer { border-top: 1px solid var(--border); background: var(--panel); padding: 14px 20px; }
-  .composer { width: min(860px, 100%); margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }
-  textarea { flex: 1; resize: none; min-height: 44px; max-height: 180px; padding: 10px 12px; border-radius: 12px; border: 1px solid #4b5563; background: var(--bg); color: var(--text); font-family: inherit; font-size: 14px; line-height: 1.45; outline: none; }
+  .composer { width: min(860px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+  .composer-row { display: flex; gap: 10px; align-items: flex-end; }
+  .attach-button { flex: none; min-height: 44px; display: inline-flex; align-items: center; padding: 0 12px; border: 1px solid #4b5563; border-radius: 12px; color: #e5e7eb; cursor: pointer; font-size: 13px; }
+  .attach-button:hover { border-color: #93c5fd; color: #f8fafc; }
+  .attach-button input { display: none; }
+  .attachment-list { display: flex; flex-wrap: wrap; gap: 6px; min-height: 0; }
+  .attachment-list[hidden] { display: none; }
+  .attachment-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 8px; border: 1px solid #374151; border-radius: 8px; color: #d1d5db; background: var(--bg); font-size: 12px; }
+  .attachment-chip span { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .attachment-chip button { border: 0; background: transparent; color: #fca5a5; cursor: pointer; padding: 0 2px; font-size: 14px; line-height: 1; }
+  textarea { flex: 1; resize: none; min-height: 86px; max-height: 260px; padding: 10px 12px; border-radius: 12px; border: 1px solid #4b5563; background: var(--bg); color: var(--text); font-family: inherit; font-size: 14px; line-height: 1.45; outline: none; }
   textarea:focus { border-color: #60a5fa; box-shadow: 0 0 0 3px rgba(96,165,250,.22); }
   textarea:disabled { opacity: .65; }
   button.send { height: 44px; padding: 0 18px; border: 0; border-radius: 12px; background: #1d4ed8; color: #f8fafc; font-size: 14px; font-weight: 600; cursor: pointer; }
@@ -252,7 +272,11 @@ export const APP_HTML = `<!doctype html>
     #hostSelect { max-width: 180px; }
     main { padding: 14px; }
     footer { padding: 12px 14px; }
-    .bubble { max-width: 92%; }
+     .bubble { max-width: 92%; }
+     .composer-row { flex-wrap: wrap; }
+     .attach-button { order: 3; }
+     .composer-row textarea { flex-basis: calc(100% - 10px); order: 1; }
+     .composer-row .send, .composer-row .stop-brain { order: 2; }
     .meta { display: none; }
   }
 </style>
@@ -288,11 +312,15 @@ export const APP_HTML = `<!doctype html>
     <main id="main"><div class="wrap" id="messages"></div></main>
     <footer>
       <div class="composer">
-        <textarea id="input" rows="1" placeholder="告诉大脑要做什么，例如：让 codex 检查 say-pilot 的测试…"></textarea>
-        <button class="send" id="send" type="button">发送</button>
-        <button class="stop-brain" id="stopBrain" type="button" hidden>停止大脑</button>
+        <div class="composer-row">
+          <label class="attach-button" for="fileInput">添加附件<input id="fileInput" type="file" multiple></label>
+          <textarea id="input" rows="3" placeholder="告诉大脑要做什么，例如：让 codex 检查 say-pilot 的测试…"></textarea>
+          <button class="send" id="send" type="button">发送</button>
+          <button class="stop-brain" id="stopBrain" type="button" hidden>停止大脑</button>
+        </div>
+        <div class="attachment-list" id="attachmentList" hidden></div>
       </div>
-      <div class="hint">Enter 发送 · Shift+Enter 换行 · 本地语音、网页和 Telegram 共用当前上下文，并实时同步</div>
+      <div class="hint">Enter 发送 · Shift+Enter 换行 · 可添加图片或文件 · 本地语音、网页和 Telegram 共用当前上下文，并实时同步</div>
     </footer>
   </div>
 </div>
@@ -358,6 +386,8 @@ export const APP_HTML = `<!doctype html>
   const settingsStatus = document.getElementById('settingsStatus');
   const settingsError = document.getElementById('settingsError');
   const approvalsBox = document.getElementById('approvals');
+  const fileInput = document.getElementById('fileInput');
+  const attachmentList = document.getElementById('attachmentList');
 
   const SOURCE_LABELS = { desktop: '本地语音', web: '网页', telegram: 'Telegram', cli: '命令行' };
   let hosts = [];
@@ -381,6 +411,9 @@ export const APP_HTML = `<!doctype html>
   let approvalsSignature = '';
   let pendingJobs = new Set();
   let streamBubbles = new Map();
+  let streamTexts = new Map();
+  let streamActivities = new Map();
+  let selectedAttachments = [];
 
   function setStatus(text, state) {
     statusText.textContent = text;
@@ -1039,6 +1072,7 @@ export const APP_HTML = `<!doctype html>
     if (empty) empty.remove();
     const bubble = document.createElement('div');
     bubble.className = 'bubble ' + role;
+    const messageInfo = info && typeof info === 'object' ? info : {};
     const body = document.createElement('div');
     body.className = 'bubble-text';
     if (role === 'assistant') {
@@ -1048,17 +1082,85 @@ export const APP_HTML = `<!doctype html>
       body.textContent = text;
     }
     bubble.appendChild(body);
-    if (info && (info.source || info.at)) {
+    const attachments = Array.isArray(messageInfo.attachments) ? messageInfo.attachments : [];
+    if (attachments.length) {
+      const attachmentBox = document.createElement('div');
+      attachmentBox.className = 'message-attachments';
+      for (const item of attachments) {
+        const chip = document.createElement('div');
+        chip.className = 'message-attachment';
+        const label = document.createElement('span');
+        label.textContent = attachmentKind(item) + ' · ' + String(item.name || '附件');
+        chip.appendChild(label);
+        attachmentBox.appendChild(chip);
+      }
+      bubble.appendChild(attachmentBox);
+    }
+    if (Array.isArray(messageInfo.activities) && messageInfo.activities.length) {
+      updateActivityList(bubble, messageInfo.activities);
+    }
+    if (messageInfo.source || messageInfo.at) {
       const footer = document.createElement('div');
       footer.className = 'bubble-meta';
-      if (info.source) footer.appendChild(makeBadge(info.source));
-      const time = formatTime(info.at);
+      if (messageInfo.source) footer.appendChild(makeBadge(messageInfo.source));
+      const time = formatTime(messageInfo.at);
       if (time) { const stamp = document.createElement('span'); stamp.textContent = time; footer.appendChild(stamp); }
       if (footer.childNodes.length) bubble.appendChild(footer);
     }
     messages.appendChild(bubble);
     scrollToBottom();
     return bubble;
+  }
+  function updateBubbleTime(bubble, info) {
+    if (!bubble || !info) return;
+    let footer = bubble.querySelector('.bubble-meta');
+    if (!footer) {
+      footer = document.createElement('div');
+      footer.className = 'bubble-meta';
+      bubble.appendChild(footer);
+    }
+    footer.textContent = '';
+    if (info.source) footer.appendChild(makeBadge(info.source));
+    const time = formatTime(info.at);
+    if (time) {
+      const stamp = document.createElement('span');
+      stamp.textContent = time;
+      footer.appendChild(stamp);
+    }
+    if (!footer.childNodes.length) footer.remove();
+  }
+  function updateActivityList(bubble, activities) {
+    if (!bubble) return;
+    const previous = bubble.querySelector('.activity-list');
+    if (previous) previous.remove();
+    const items = Array.isArray(activities) ? activities : [];
+    if (!items.length) return;
+    const list = document.createElement('div');
+    list.className = 'activity-list';
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'activity-item';
+      const head = document.createElement('div');
+      head.className = 'activity-head';
+      const status = document.createElement('span');
+      status.className = 'activity-status ' + String(item.status || 'running');
+      const title = document.createElement('span');
+      title.className = 'activity-title';
+      title.textContent = String(item.title || item.kind || '处理中');
+      head.appendChild(status);
+      head.appendChild(title);
+      row.appendChild(head);
+      if (item.summary) {
+        const summary = document.createElement('div');
+        summary.className = 'activity-summary';
+        summary.textContent = String(item.summary);
+        row.appendChild(summary);
+      }
+      list.appendChild(row);
+    }
+    const footer = bubble.querySelector('.bubble-meta');
+    if (footer) bubble.insertBefore(list, footer);
+    else bubble.appendChild(list);
   }
   function renderEmpty() {
     if (messages.children.length) return;
@@ -1087,9 +1189,9 @@ export const APP_HTML = `<!doctype html>
   function renderMessages(items) {
     messages.textContent = '';
     for (const item of items || []) {
-      if (!item || !item.text) continue;
+      if (!item || (!item.text && !(Array.isArray(item.attachments) && item.attachments.length))) continue;
       const role = item.role === 'user' ? 'user' : (item.role === 'error' ? 'error' : 'assistant');
-      appendMessage(role, item.text, { source: item.source, at: item.at });
+      appendMessage(role, item.text, { source: item.source, at: item.at, attachments: item.attachments, activities: item.activities });
     }
     renderEmpty(); scrollToBottom();
   }
@@ -1137,6 +1239,7 @@ export const APP_HTML = `<!doctype html>
     const unavailable = !hostId;
     historyBanner.hidden = !readonly;
     input.disabled = readonly || settingsSaving || unavailable;
+    fileInput.disabled = readonly || settingsSaving || unavailable;
     sendButton.disabled = readonly || settingsSaving || unavailable;
     stopBrainButton.hidden = !brainRunActive && !stopJobId && !(currentStatus && currentStatus.busy);
     stopBrainButton.disabled = !!stopJobId;
@@ -1149,7 +1252,68 @@ export const APP_HTML = `<!doctype html>
         ? '正在查看历史会话，点击“回到当前对话”后可继续输入'
         : '告诉大脑要做什么，例如：让 codex 检查 say-pilot 的测试…';
   }
-  function autoGrow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px'; }
+  function attachmentKind(item) {
+    const name = String(item && item.name || '').toLowerCase();
+    const mime = String(item && item.mime || '').toLowerCase();
+    if (mime.startsWith('image/') || /.(bmp|gif|heic|jpe?g|png|webp)$/.test(name)) return '图片';
+    if (mime === 'application/pdf' || name.endsWith('.pdf')) return 'PDF';
+    return '文件';
+  }
+  function renderAttachmentList() {
+    attachmentList.textContent = '';
+    attachmentList.hidden = !selectedAttachments.length;
+    for (const [index, item] of selectedAttachments.entries()) {
+      const chip = document.createElement('div');
+      chip.className = 'attachment-chip';
+      const label = document.createElement('span');
+      label.textContent = attachmentKind(item) + ' · ' + item.name;
+      chip.appendChild(label);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = '×';
+      remove.setAttribute('aria-label', '移除 ' + item.name);
+      remove.addEventListener('click', () => {
+        selectedAttachments.splice(index, 1);
+        renderAttachmentList();
+      });
+      chip.appendChild(remove);
+      attachmentList.appendChild(chip);
+    }
+  }
+  function readAttachment(file) {
+    return new Promise((resolve, reject) => {
+      if (file.size > 8 * 1024 * 1024) {
+        reject(new Error(file.name + ' 超过 8 MB'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => resolve({
+        name: file.name,
+        mime: file.type || 'application/octet-stream',
+        size: file.size,
+        data: String(reader.result || ''),
+      });
+      reader.onerror = () => reject(new Error('读取附件失败：' + file.name));
+      reader.readAsDataURL(file);
+    });
+  }
+  async function chooseAttachments(event) {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (!files.length) return;
+    if (selectedAttachments.length + files.length > 10) {
+      setStatus('最多添加 10 个附件', 'offline');
+      return;
+    }
+    try {
+      const items = await Promise.all(files.map(readAttachment));
+      selectedAttachments.push(...items);
+      renderAttachmentList();
+    } catch (err) {
+      setStatus(err.message || '读取附件失败', 'offline');
+    }
+  }
+  function autoGrow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 260) + 'px'; }
   function hostQuery() { return hostId ? '?host=' + encodeURIComponent(hostId) : ''; }
   function approvalSourceLabel(item) {
     if (item.source === 'task' || item.task_id) return '任务：' + (item.task_name || item.task_id || '未命名');
@@ -1439,15 +1603,16 @@ export const APP_HTML = `<!doctype html>
     }
     throw new Error('等待电脑响应超时');
   }
-  function updateStreamBubble(jobId, text) {
+  function updateStreamBubble(jobId, text, activities) {
     let bubble = streamBubbles.get(jobId);
     if (!bubble) {
-      bubble = appendMessage('assistant', '', { source: 'web', at: Date.now() / 1000 });
+      bubble = appendMessage('assistant', '', { source: 'web', at: Date.now() / 1000, activities: activities || [] });
       streamBubbles.set(jobId, bubble);
     }
     const body = bubble.querySelector('.bubble-text');
     body.classList.add('markdown');
     body.innerHTML = renderMarkdown(text || '');
+    if (activities !== undefined) updateActivityList(bubble, activities);
     scrollToBottom();
     return bubble;
   }
@@ -1557,10 +1722,12 @@ export const APP_HTML = `<!doctype html>
   }
   async function send() {
     const text = input.value.trim();
-    if (!text || viewingId || !hostId) return;
+    const attachments = selectedAttachments.slice();
+    if ((!text && !attachments.length) || viewingId || !hostId) return;
+    const at = Date.now() / 1000;
     brainRunActive = true;
-    busy = true; input.value = ''; autoGrow(); applyComposerState(); renderConversations();
-    appendMessage('user', text, { source: 'web', at: Date.now() / 1000 });
+    busy = true; input.value = ''; selectedAttachments = []; renderAttachmentList(); autoGrow(); applyComposerState(); renderConversations();
+    appendMessage('user', text, { source: 'web', at: at, attachments: attachments });
     const typing = appendMessage('typing', '正在交给所选电脑的大脑…');
     let jobId = '';
     setStatus('思考中', 'busy');
@@ -1568,7 +1735,7 @@ export const APP_HTML = `<!doctype html>
       const data = await api('/api/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: text, host: hostId }),
+        body: JSON.stringify({ text: text, host: hostId, attachments: attachments }),
       });
       if (!data.ok) throw new Error(data.message || data.error || '提交失败');
       jobId = data.job_id;
@@ -1577,9 +1744,15 @@ export const APP_HTML = `<!doctype html>
       applyComposerState();
       const result = await pollJob(jobId, (job) => {
         const progress = job.job && job.job.progress;
-        if (progress && progress.text) {
+        if (progress && (progress.text || (Array.isArray(progress.activities) && progress.activities.length))) {
           typing.remove();
-          updateStreamBubble(jobId, progress.text);
+          const previousText = String(streamTexts.get(jobId) || '');
+          const nextText = String(progress.text || '');
+          const textSnapshot = nextText.length >= previousText.length ? nextText : previousText;
+          streamTexts.set(jobId, textSnapshot);
+          const activities = Array.isArray(progress.activities) ? progress.activities : (streamActivities.get(jobId) || []);
+          streamActivities.set(jobId, activities);
+          updateStreamBubble(jobId, textSnapshot, activities);
         } else {
           const target = typing.firstChild;
           target.textContent = job.online === false ? '电脑当前离线，消息已排队；上线后会自动处理…' : '大脑思考中…';
@@ -1596,12 +1769,22 @@ export const APP_HTML = `<!doctype html>
       if (result.conversation_id) activeId = result.conversation_id;
       if (!result.steered) {
         const bubble = streamBubbles.get(jobId);
-        if (bubble && result.answer) {
+        const streamed = String(streamTexts.get(jobId) || '');
+        const answer = String(result.answer || '');
+        const finalAnswer = answer.length >= streamed.length ? answer : streamed;
+        const finalActivities = Array.isArray(result.activities)
+          ? result.activities.slice(-60)
+          : (streamActivities.get(jobId) || []);
+        if (bubble && (finalAnswer || finalActivities.length)) {
           const body = bubble.querySelector('.bubble-text');
-          body.innerHTML = renderMarkdown(result.answer);
-        } else if (result.answer) {
-          appendMessage('assistant', result.answer, { source: 'web', at: Date.now() / 1000 });
+          body.innerHTML = renderMarkdown(finalAnswer);
+          updateActivityList(bubble, finalActivities);
+          updateBubbleTime(bubble, { source: 'web', at: result.answer_at || Date.now() / 1000 });
+        } else if (finalAnswer) {
+          appendMessage('assistant', finalAnswer, { source: 'web', at: result.answer_at || Date.now() / 1000 });
         }
+        streamTexts.delete(jobId);
+        streamActivities.delete(jobId);
         streamBubbles.delete(jobId);
         await loadConversations({ force: true }); await loadActiveMessages({ force: true });
       }
@@ -1617,6 +1800,7 @@ export const APP_HTML = `<!doctype html>
   }
   sendButton.addEventListener('click', send);
   stopBrainButton.addEventListener('click', stopBrain);
+  fileInput.addEventListener('change', chooseAttachments);
   input.addEventListener('input', autoGrow);
   input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(); } });
   document.getElementById('logout').addEventListener('click', async () => { try { await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }); } catch (err) {} location.href = '/'; });
