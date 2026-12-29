@@ -27,3 +27,11 @@ artifacts/
 
 # macOS
 .DS_Store
+
+# Tauri
+desktop-ui/src-tauri/target/
+desktop-ui/src-tauri/gen/
+desktop-ui/src-tauri/icons/icon.png
+
+# Electron
+desktop-ui/electron/node_modules/

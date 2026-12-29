@@ -231,27 +231,17 @@ say-pilot-hub brain-mcp
 
 Cloudflare Worker 的 Durable Object 保存云端会话历史，本机启动时会通过 `/agent/import` 导入本地已有会话；本机产生的每条新往来会通过 `/agent/exchange` 追加到云端。本机状态目录仍是断网时的本地记录。
 
-## 打包
+## 运行方式
+
+hub 不再作为独立桌面 App 打包或安装；桌面端只保留 `say-pilot.app`。hub 继续作为命令行工具使用：
 
 ```bash
-.venv/bin/pip install 'say-pilot[package,voice]'
-.venv/bin/python scripts/build_app.py
+.venv/bin/pip install -e '.[voice]'
+say-pilot-hub check
+say-pilot-hub serve
 ```
 
-- macOS：生成 `dist/say-pilot-hub.app` 并打包为 `dist/say-pilot-hub-0.1.0.dmg`
-- Windows：在 Windows 上运行同一脚本，生成单文件 `dist/say-pilot-hub.exe`
-
-打包后的程序直接进入 hub 命令行，双击运行等同于 `widget`。`--skip-build` 可跳过 PyInstaller，只用已有产物生成 DMG。DMG 与 EXE 都包含 `CloudRelay` 与本机大脑实现（仅用标准库），正式网页与 Telegram webhook 由 Cloudflare Worker 提供；语音采集需要安装 `voice` 依赖。
-
-在 macOS 上仅本机自用时，可以生成一个固定的本地代码签名证书，无需登录 Apple 账号：
-
-```bash
-.venv/bin/python scripts/setup_local_codesign.py
-```
-
-之后运行 `scripts/build_app.py` 会自动使用该证书签名。证书和受保护的钥匙串口令保存在 `~/Library/Application Support/say-pilot-hub/signing/`；同一证书签名的后续构建会保持相同的 macOS 权限身份。首次从临时签名切换到该证书时需要重新授权一次，删除该目录后重新生成证书也会重置权限。临时需要恢复旧行为时可给打包脚本传 `--ad-hoc`。
-
-打包产物已内置 `say_pilot.mcp_server` 与 `say_pilot.hub.brain_mcp`，冻结程序里的 `say-pilot-hub desktop-mcp` 和 `say-pilot-hub brain-mcp` 同样可以完成 MCP 握手并列出对应工具。
+hub 的辅助功能、屏幕录制和麦克风权限跟随启动它的宿主进程。由 Codex 或其他桌面宿主启动时使用宿主授权；由 `say-pilot.app` 托管时归 `com.saypilot.desktop`。不要让 hub 通过 launchd 单独常驻后期待继承 Electron 的授权。
 
 ## 与旧 tgbot-codex 的关系
 

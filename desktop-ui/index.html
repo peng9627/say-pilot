@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>say-pilot</title>
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <main id="app" class="app" aria-label="say-pilot 语音控制">
+      <section class="compact-bar" aria-label="语音状态">
+        <button id="brandButton" class="brand-button" type="button" aria-label="打开详情">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" focusable="false">
+              <path d="M16 4.5c-4.1 0-7.4 2.6-8.4 6.2A6.7 6.7 0 0 0 9 24h13.6a6.1 6.1 0 0 0 .4-12.2A7.2 7.2 0 0 0 16 4.5Z" fill="currentColor" opacity=".24"/>
+              <path d="M12.8 17.2a3.2 3.2 0 0 1 0-2.4l2-4.1c.4-.8 1.5-.8 1.9 0l2 4.1a3.2 3.2 0 0 1 0 2.4l-2 4.1c-.4.8-1.5.8-1.9 0l-2-4.1Z" fill="currentColor"/>
+              <path d="M8.8 15.7a7.5 7.5 0 0 0 0 1.5M23.2 15.7a7.5 7.5 0 0 1 0 1.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+            </svg>
+          </span>
+        </button>
+        <button id="messageButton" class="message-button" type="button" aria-label="打开详情">
+          <span id="messageText" class="message-text">等待会话 · 点击图标查看详情</span>
+        </button>
+        <span id="statusDot" class="status-dot" aria-hidden="true"></span>
+        <button id="toggleButton" class="toggle-button" type="button" aria-label="开始监听" title="开始监听">
+          <span id="toggleIcon" class="toggle-icon" aria-hidden="true">▶</span>
+        </button>
+      </section>
+
+      <section id="detailPanel" class="detail-panel" hidden aria-label="语音详情">
+        <header class="detail-header">
+          <div class="detail-heading">
+            <span class="detail-kicker">SAY-PILOT</span>
+            <h1 id="detailTitle">语音会话</h1>
+          </div>
+          <div class="header-actions">
+            <button id="quitButton" class="icon-button quit-button" type="button" aria-label="退出 say-pilot" title="退出 say-pilot" hidden>×</button>
+            <button id="collapseButton" class="icon-button" type="button" aria-label="收起详情" title="收起详情">⌃</button>
+          </div>
+        </header>
+
+        <div class="session-picker-row">
+          <label class="session-picker-label" for="sessionSelect">当前会话</label>
+          <select id="sessionSelect" class="session-select" aria-label="选择语音会话"></select>
+        </div>
+
+        <div id="detailStatus" class="detail-status" role="status" aria-live="polite">已暂停</div>
+
+        <section class="detail-card live-card" aria-label="实时输入">
+          <div class="card-label-row">
+            <span class="card-label">实时输入</span>
+            <span id="deliveryStatus" class="card-meta"></span>
+          </div>
+          <p id="partialText" class="live-text muted">等待你说话…</p>
+        </section>
+
+        <section class="detail-card transcript-card" aria-label="最近识别">
+          <div class="card-label-row">
+            <span class="card-label">最近识别</span>
+            <span id="providerText" class="card-meta"></span>
+          </div>
+          <p id="latestText" class="body-text muted">还没有识别内容</p>
+        </section>
+
+        <section class="detail-card response-card" aria-label="最近回复">
+          <div class="card-label-row">
+            <span class="card-label">最近回复</span>
+            <span id="responseMeta" class="card-meta"></span>
+          </div>
+          <p id="responseText" class="body-text muted">等待大脑回复</p>
+        </section>
+
+        <div id="detailError" class="detail-error" role="alert" hidden></div>
+
+        <footer class="detail-actions">
+          <button id="detailToggleButton" class="primary-button" type="button">开始监听</button>
+          <button id="interruptButton" class="secondary-button" type="button">打断朗读</button>
+          <button id="closeSessionButton" class="danger-button" type="button">关闭会话</button>
+        </footer>
+      </section>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>

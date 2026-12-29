@@ -1,0 +1,14 @@
+{
+  "name": "say-pilot-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "say-pilot compact voice desktop UI",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "electron": "44.3.0"
+  }
+}

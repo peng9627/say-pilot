@@ -23,12 +23,61 @@ from ._process import lifecycle_lock, reap_on_exit
 _START_FAILURE_WINDOW = 5.0
 
 
+def _desktop_ui_command(*, panel: bool) -> list[str] | None:
+    """返回桌面壳启动命令；找不到时沿用 Python 窗口。"""
+    if not panel:
+        return None
+    raw = os.environ.get("SAY_PILOT_DESKTOP_UI", "").strip()
+    if raw:
+        candidate = Path(raw).expanduser()
+        if sys.platform == "darwin" and candidate.suffix == ".app":
+            executable = candidate / "Contents" / "MacOS" / candidate.stem
+            if executable.is_file():
+                candidate = executable
+        return [str(candidate)]
+    project_root = Path(__file__).resolve().parents[2].parent
+    binary_name = "say-pilot-ui.exe" if sys.platform == "win32" else "say-pilot-ui"
+    if sys.platform == "darwin":
+        packaged = (
+            project_root / "dist" / "say-pilot.app"
+            / "Contents" / "MacOS" / "say-pilot"
+        )
+        if packaged.is_file():
+            return [str(packaged)]
+    else:
+        packaged_pattern = (
+            "say-pilot-win32-*/say-pilot.exe"
+            if sys.platform == "win32"
+            else "say-pilot-linux-*/say-pilot"
+        )
+        for candidate in sorted((project_root / "dist").glob(packaged_pattern)):
+            if candidate.is_file():
+                return [str(candidate)]
+    electron_dir = project_root / "desktop-ui" / "electron"
+    if sys.platform == "darwin":
+        electron = electron_dir / "node_modules" / "electron" / "dist" / "Electron.app" / "Contents" / "MacOS" / "Electron"
+    elif sys.platform == "win32":
+        electron = electron_dir / "node_modules" / "electron" / "dist" / "electron.exe"
+    else:
+        electron = electron_dir / "node_modules" / "electron" / "dist" / "electron"
+    if electron.is_file():
+        return [str(electron), str(electron_dir)]
+    for profile in ("release", "debug"):
+        candidate = project_root / "desktop-ui" / "src-tauri" / "target" / profile / binary_name
+        if candidate.is_file():
+            return [str(candidate)]
+    return None
+
+
 def widget_command(
     *,
     panel: bool = True,
     session_key: str | None = None,
     session_label: str | None = None,
 ) -> list[str]:
+    desktop_command = _desktop_ui_command(panel=panel and not session_key)
+    if desktop_command is not None:
+        return desktop_command
     command = [sys.executable, "-m", "say_pilot.voice", "widget", "--managed"]
     if panel and not session_key:
         command.append("--panel")
@@ -88,6 +137,8 @@ class VoiceWidgetHost:
         if src_root not in parts:
             parts.insert(0, src_root)
         env["PYTHONPATH"] = os.pathsep.join(parts)
+        env.setdefault("SAY_PILOT_PYTHON", sys.executable)
+        env.setdefault("SAY_PILOT_PROJECT_ROOT", str(Path(src_root).parent))
         return env
 
     @staticmethod
