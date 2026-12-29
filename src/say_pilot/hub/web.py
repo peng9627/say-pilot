@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import queue
 import secrets
 import threading
 import time
@@ -88,6 +89,20 @@ class HubWebServer:
         self._lock = threading.Lock()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._event_lock = threading.Lock()
+        self._event_queues: set[queue.Queue[dict[str, Any]]] = set()
+        add_listener = getattr(self.hub, "add_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_hub_event)
+
+    def _on_hub_event(self, event: dict[str, Any]) -> None:
+        with self._event_lock:
+            queues = list(self._event_queues)
+        for item in queues:
+            try:
+                item.put_nowait(dict(event))
+            except queue.Full:
+                continue
 
     @property
     def url(self) -> str:
@@ -269,8 +284,40 @@ class HubWebServer:
                         "project": Path(str(cfg.project)).name,
                         "workspace": str(cfg.workspace),
                         "busy": bool(getattr(owner.hub, "busy", False)),
+                        "active": getattr(owner.hub, "active_snapshot", lambda: {})(),
                         "telegram": bool(cfg.telegram_token),
                     })
+                    return
+                if path == "/api/events":
+                    if not self._current_user():
+                        self._send_json(401, {"ok": False, "error": "UNAUTHORIZED", "message": "请先登录"})
+                        return
+                    events: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=200)
+                    with owner._event_lock:
+                        owner._event_queues.add(events)
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache, no-store")
+                        self.send_header("Connection", "keep-alive")
+                        self.send_header("X-Accel-Buffering", "no")
+                        self.end_headers()
+                        snapshot = getattr(owner.hub, "active_snapshot", lambda: {})()
+                        initial = {"type": "brain.snapshot", "active": snapshot}
+                        self.wfile.write(("data: " + json.dumps(initial, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                        self.wfile.flush()
+                        while True:
+                            try:
+                                event = events.get(timeout=15.0)
+                            except queue.Empty:
+                                event = {"type": "ping"}
+                            self.wfile.write(("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    finally:
+                        with owner._event_lock:
+                            owner._event_queues.discard(events)
                     return
                 if path == "/api/history":
                     if not self._current_user():
@@ -320,6 +367,14 @@ class HubWebServer:
                     return
                 if path == "/api/ask":
                     self._handle_ask(payload)
+                    return
+                if path == "/api/stop":
+                    if not self._current_user():
+                        self._send_json(401, {"ok": False, "error": "UNAUTHORIZED", "message": "请先登录"})
+                        return
+                    stop = getattr(owner.hub, "stop", None)
+                    result = stop() if callable(stop) else {"ok": False, "error": "STOP_UNSUPPORTED", "message": "当前大脑不支持停止。"}
+                    self._send_json(200, result if isinstance(result, dict) else {"ok": True})
                     return
                 if path == "/api/new":
                     if not self._current_user():
@@ -375,7 +430,10 @@ class HubWebServer:
                 if len(text) > MAX_ASK_CHARS:
                     self._send_json(400, {"ok": False, "error": "TEXT_TOO_LONG", "message": f"消息超过 {MAX_ASK_CHARS} 字符"})
                     return
-                result = owner.hub.ask(text, source="web")
+                try:
+                    result = owner.hub.ask(text, source="web", async_mode=True, client_id="web")
+                except TypeError:
+                    result = owner.hub.ask(text, source="web")
                 self._send_json(200, result)
 
             def _handle_approval_decision(self, payload: dict[str, Any]) -> None:

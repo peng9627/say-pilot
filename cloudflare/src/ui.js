@@ -151,11 +151,57 @@ export const APP_HTML = `<!doctype html>
   button.approval-accept:disabled, button.approval-decline:disabled { opacity: .55; cursor: default; }
   main { flex: 1; overflow-y: auto; padding: 20px; }
   .wrap { width: min(860px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
-  .bubble { max-width: 82%; padding: 10px 14px; border-radius: 14px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; font-size: 14px; }
+  .bubble { max-width: 82%; padding: 10px 14px; border-radius: 14px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; font-size: 14px; }
   .bubble.user { align-self: flex-end; background: #1d4ed8; color: #f8fafc; border-bottom-right-radius: 4px; }
-  .bubble.assistant { align-self: flex-start; background: #1f2937; color: var(--text); border-bottom-left-radius: 4px; }
+  .bubble.assistant { align-self: flex-start; background: #1f2937; color: var(--text); border-bottom-left-radius: 4px; white-space: normal; }
   .bubble.error { align-self: flex-start; background: #3b1113; color: #fecaca; border: 1px solid #7f1d1d; }
   .bubble.typing { align-self: flex-start; background: #1f2937; color: #d1d5db; }
+  .bubble.assistant .bubble-text { min-width: 0; }
+  .bubble.assistant .bubble-text > :first-child { margin-top: 0; }
+  .bubble.assistant .bubble-text > :last-child { margin-bottom: 0; }
+  .bubble.assistant .bubble-text p { margin: 0 0 8px; }
+  .bubble.assistant .bubble-text h1,
+  .bubble.assistant .bubble-text h2,
+  .bubble.assistant .bubble-text h3,
+  .bubble.assistant .bubble-text h4,
+  .bubble.assistant .bubble-text h5,
+  .bubble.assistant .bubble-text h6 { margin: 12px 0 6px; font-weight: 700; line-height: 1.35; color: var(--text); }
+  .bubble.assistant .bubble-text h1 { font-size: 19px; }
+  .bubble.assistant .bubble-text h2 { font-size: 17px; }
+  .bubble.assistant .bubble-text h3 { font-size: 15.5px; }
+  .bubble.assistant .bubble-text h4,
+  .bubble.assistant .bubble-text h5,
+  .bubble.assistant .bubble-text h6 { font-size: 14px; }
+  .bubble.assistant .bubble-text ul,
+  .bubble.assistant .bubble-text ol { margin: 4px 0 8px; padding-left: 22px; }
+  .bubble.assistant .bubble-text li { margin: 2px 0; }
+  .bubble.assistant .bubble-text li > p { margin: 0 0 6px; }
+  .bubble.assistant .bubble-text li > p:last-child { margin-bottom: 0; }
+  .bubble.assistant .bubble-text li > ul,
+  .bubble.assistant .bubble-text li > ol { margin: 2px 0; }
+  .bubble.assistant .bubble-text li.task-item { display: grid; grid-template-columns: 15px minmax(0, 1fr); column-gap: 6px; margin-left: -18px; list-style: none; }
+  .bubble.assistant .bubble-text li.task-item > input.task-check { grid-column: 1; width: 13px; height: 13px; min-height: 0; margin: 4px 0 0; padding: 0; border: 0; border-radius: 0; background: transparent; accent-color: #60a5fa; }
+  .bubble.assistant .bubble-text li.task-item > .task-body { grid-column: 2; min-width: 0; }
+  .bubble.assistant .bubble-text li.task-item > .task-body > :first-child { margin-top: 0; }
+  .bubble.assistant .bubble-text li.task-item > .task-body > :last-child { margin-bottom: 0; }
+  .bubble.assistant .bubble-text li.task-item > .task-body > ul,
+  .bubble.assistant .bubble-text li.task-item > .task-body > ol { margin: 2px 0; }
+  .bubble.assistant .bubble-text pre { max-width: 100%; margin: 8px 0; padding: 10px 12px; overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-size: 12.5px; line-height: 1.5; white-space: pre; overflow-wrap: normal; word-break: normal; }
+  .bubble.assistant .bubble-text code { padding: 1px 4px; border-radius: 4px; background: rgba(148,163,184,.16); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .92em; }
+  .bubble.assistant .bubble-text pre code { padding: 0; background: transparent; font-size: inherit; white-space: pre; }
+  .bubble.assistant .bubble-text blockquote { margin: 8px 0; padding: 2px 10px; border-left: 3px solid #60a5fa; color: #cbd5e1; }
+  .bubble.assistant .bubble-text blockquote > :first-child { margin-top: 0; }
+  .bubble.assistant .bubble-text blockquote > :last-child { margin-bottom: 0; }
+  .bubble.assistant .bubble-text a { color: #93c5fd; text-decoration: underline; text-underline-offset: 2px; }
+  .bubble.assistant .bubble-text hr { margin: 10px 0; border: 0; border-top: 1px solid #4b5563; }
+  .bubble.assistant .bubble-text del { color: #cbd5e1; }
+  .bubble.assistant .bubble-text .md-table-wrap { max-width: 100%; margin: 8px 0; overflow-x: auto; }
+  .bubble.assistant .bubble-text table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .bubble.assistant .bubble-text th,
+  .bubble.assistant .bubble-text td { padding: 6px 8px; border: 1px solid #374151; text-align: left; vertical-align: top; }
+  .bubble.assistant .bubble-text th { background: rgba(148,163,184,.1); font-weight: 600; }
+  .bubble.assistant .bubble-text .align-center { text-align: center; }
+  .bubble.assistant .bubble-text .align-right { text-align: right; }
   .bubble-meta { margin-top: 6px; display: flex; align-items: center; gap: 6px; font-size: 11px; color: #d1d5db; }
   .bubble.user .bubble-meta { justify-content: flex-end; color: #dbeafe; }
   .bubble.user .badge { background: rgba(255,255,255,.16); color: #f8fafc; }
@@ -173,6 +219,8 @@ export const APP_HTML = `<!doctype html>
   button.send { height: 44px; padding: 0 18px; border: 0; border-radius: 12px; background: #1d4ed8; color: #f8fafc; font-size: 14px; font-weight: 600; cursor: pointer; }
   button.send:hover { background: #1e40af; }
   button.send:disabled { opacity: .55; cursor: default; }
+  button.stop-brain { height: 44px; padding: 0 14px; border: 1px solid #92400e; border-radius: 12px; background: #451a03; color: #fed7aa; font-size: 13px; cursor: pointer; }
+  button.stop-brain[hidden] { display: none; }
   .hint { width: min(860px, 100%); margin: 8px auto 0; color: var(--muted); font-size: 11px; }
   dialog { width: min(540px, calc(100vw - 28px)); border: 1px solid #4b5563; border-radius: 16px; padding: 0; background: var(--panel); color: var(--text); box-shadow: 0 24px 70px rgba(0,0,0,.55); }
   dialog::backdrop { background: rgba(3,7,18,.78); }
@@ -242,6 +290,7 @@ export const APP_HTML = `<!doctype html>
       <div class="composer">
         <textarea id="input" rows="1" placeholder="告诉大脑要做什么，例如：让 codex 检查 say-pilot 的测试…"></textarea>
         <button class="send" id="send" type="button">发送</button>
+        <button class="stop-brain" id="stopBrain" type="button" hidden>停止大脑</button>
       </div>
       <div class="hint">Enter 发送 · Shift+Enter 换行 · 本地语音、网页和 Telegram 共用当前上下文，并实时同步</div>
     </footer>
@@ -286,6 +335,7 @@ export const APP_HTML = `<!doctype html>
   const main = document.getElementById('main');
   const input = document.getElementById('input');
   const sendButton = document.getElementById('send');
+  const stopBrainButton = document.getElementById('stopBrain');
   const statusText = document.getElementById('status');
   const statusDot = document.getElementById('dot');
   const meta = document.getElementById('meta');
@@ -315,6 +365,8 @@ export const APP_HTML = `<!doctype html>
   let preferredHost = localStorage.getItem('saypilot.host') || '';
   let currentStatus = null;
   let busy = false;
+  let brainRunActive = false;
+  let stopJobId = '';
   let settingsSaving = false;
   let refreshing = false;
   let activeId = '';
@@ -327,6 +379,8 @@ export const APP_HTML = `<!doctype html>
   let settingsProjectInitial = '';
   let settingsAgentInitial = 'codex';
   let approvalsSignature = '';
+  let pendingJobs = new Set();
+  let streamBubbles = new Map();
 
   function setStatus(text, state) {
     statusText.textContent = text;
@@ -355,13 +409,644 @@ export const APP_HTML = `<!doctype html>
     span.textContent = sourceLabel(source);
     return span;
   }
+  function renderMarkdown(text) {
+    const backtick = String.fromCharCode(96);
+    const backslash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    const cr = String.fromCharCode(13);
+    const tab = String.fromCharCode(9);
+    const punctuation = backslash + backtick + '*_{}[]()#+-.!>~|';
+    const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, (ch) => entities[ch]);
+    }
+
+    function isSpace(ch) {
+      return !ch || ch.trim() === '';
+    }
+
+    function isWordChar(ch) {
+      return !!ch && /[A-Za-z0-9]/.test(ch);
+    }
+
+    function leadingIndent(line) {
+      let index = 0;
+      let width = 0;
+      while (index < line.length && (line[index] === ' ' || line[index] === tab)) {
+        width += line[index] === tab ? 4 : 1;
+        index += 1;
+      }
+      return { width, index };
+    }
+
+    function stripIndent(line, width) {
+      let index = 0;
+      let consumed = 0;
+      while (index < line.length && consumed < width) {
+        if (line[index] === ' ') { consumed += 1; index += 1; continue; }
+        if (line[index] === tab) { consumed += 4; index += 1; continue; }
+        break;
+      }
+      return line.slice(index);
+    }
+
+    function sanitizeUrl(value) {
+      let raw = String(value || '').trim();
+      if (raw[0] === '<' && raw[raw.length - 1] === '>') raw = raw.slice(1, -1).trim();
+      if (!raw) return '';
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:') return parsed.href;
+      } catch (err) {
+        return '';
+      }
+      return '';
+    }
+
+    function stripTitle(value) {
+      const target = value.trim();
+      const quote = target[target.length - 1];
+      if (quote !== '"' && quote !== "'") return target;
+      let pos = target.length - 2;
+      while (pos >= 0 && target[pos] !== quote) pos -= 1;
+      if (pos <= 0 || !isSpace(target[pos - 1])) return target;
+      return target.slice(0, pos - 1).trim();
+    }
+
+    function findCodeEnd(source, from, count) {
+      let pos = source.indexOf(backtick, from);
+      while (pos >= 0) {
+        let run = 1;
+        while (source[pos + run] === backtick) run += 1;
+        if (run === count) return pos;
+        pos = source.indexOf(backtick, pos + run);
+      }
+      return -1;
+    }
+
+    function findBalanced(source, from, open, close) {
+      let depth = 0;
+      for (let index = from; index < source.length; index += 1) {
+        if (source[index] === backslash) {
+          index += 1;
+          continue;
+        }
+        if (source[index] === open) depth += 1;
+        else if (source[index] === close) {
+          if (depth === 0) return index;
+          depth -= 1;
+        }
+      }
+      return -1;
+    }
+
+    function canOpenDelimiter(source, start, char, run) {
+      if (isSpace(source[start + run])) return false;
+      return !(char === '_' && isWordChar(source[start - 1]));
+    }
+
+    function canCloseDelimiter(source, start, char, run) {
+      if (isSpace(source[start - 1])) return false;
+      return !(char === '_' && isWordChar(source[start + run]));
+    }
+
+    function findDelimiterEnd(source, from, char, size) {
+      const nested = [];
+      for (let index = from; index < source.length; index += 1) {
+        if (source[index] === backslash) {
+          index += 1;
+          continue;
+        }
+        if (source[index] === backtick) {
+          let run = 1;
+          while (source[index + run] === backtick) run += 1;
+          const end = findCodeEnd(source, index + run, run);
+          if (end >= 0) {
+            index = end + run - 1;
+            continue;
+          }
+          index += run - 1;
+          continue;
+        }
+        if (source[index] !== char) continue;
+        let run = 1;
+        while (source[index + run] === char) run += 1;
+        if (char === '~' && run < 2) {
+          index += run - 1;
+          continue;
+        }
+        const opens = canOpenDelimiter(source, index, char, run);
+        const closes = canCloseDelimiter(source, index, char, run);
+        if (closes) {
+          const top = nested.length ? nested[nested.length - 1] : 0;
+          if (top === run) {
+            nested.pop();
+            index += run - 1;
+            continue;
+          }
+          if (run === size) return index;
+          if (run < size) {
+            if (opens) nested.push(run);
+            index += run - 1;
+            continue;
+          }
+          if (!nested.length) return index;
+          return index + run - size;
+        }
+        if (opens) nested.push(run);
+        index += run - 1;
+      }
+      return -1;
+    }
+
+    function renderInline(source) {
+      let out = '';
+      let index = 0;
+      while (index < source.length) {
+        const ch = source[index];
+        if (ch === backslash && index + 1 < source.length && punctuation.indexOf(source[index + 1]) >= 0) {
+          out += escapeHtml(source[index + 1]);
+          index += 2;
+          continue;
+        }
+        if (ch === backtick) {
+          let count = 1;
+          while (source[index + count] === backtick) count += 1;
+          const end = findCodeEnd(source, index + count, count);
+          if (end >= 0) {
+            let code = source.slice(index + count, end).split(newline).join(' ');
+            if (code.length >= 2 && code[0] === ' ' && code[code.length - 1] === ' ' && code.trim()) code = code.slice(1, -1);
+            out += '<code>' + escapeHtml(code) + '</code>';
+            index = end + count;
+            continue;
+          }
+          out += escapeHtml(source.slice(index, index + count));
+          index += count;
+          continue;
+        }
+        if (ch === '!' && source[index + 1] === '[') {
+          const labelEnd = findBalanced(source, index + 2, '[', ']');
+          if (labelEnd > 0 && source[labelEnd + 1] === '(') {
+            const targetEnd = findBalanced(source, labelEnd + 2, '(', ')');
+            if (targetEnd > 0) {
+              const label = source.slice(index + 2, labelEnd);
+              const target = stripTitle(source.slice(labelEnd + 2, targetEnd));
+              const url = sanitizeUrl(target);
+              if (url) {
+                out += '<a class="md-image-link" href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">' + renderInline(label || url) + '</a>';
+              } else {
+                out += renderInline(label);
+              }
+              index = targetEnd + 1;
+              continue;
+            }
+          }
+        }
+        if (ch === '[') {
+          const labelEnd = findBalanced(source, index + 1, '[', ']');
+          if (labelEnd > 0 && source[labelEnd + 1] === '(') {
+            const targetEnd = findBalanced(source, labelEnd + 2, '(', ')');
+            if (targetEnd > 0) {
+              const label = source.slice(index + 1, labelEnd);
+              const target = stripTitle(source.slice(labelEnd + 2, targetEnd));
+              const url = sanitizeUrl(target);
+              out += url
+                ? '<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">' + renderInline(label) + '</a>'
+                : renderInline(label);
+              index = targetEnd + 1;
+              continue;
+            }
+          }
+        }
+        if (ch === '<') {
+          const end = source.indexOf('>', index + 1);
+          if (end > index + 1) {
+            const display = source.slice(index + 1, end);
+            const url = sanitizeUrl(display);
+            if (url) {
+              out += '<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(display) + '</a>';
+              index = end + 1;
+              continue;
+            }
+          }
+        }
+        if (ch === '*' || ch === '_' || ch === '~') {
+          let count = 1;
+          while (source[index + count] === ch) count += 1;
+          if (ch === '~' && count < 2) {
+            out += '~';
+            index += 1;
+            continue;
+          }
+          if (ch === '_' && index > 0 && (isWordChar(source[index - 1]) || (source[index - 1] === '_' && isWordChar(source[index - 2])))) {
+            out += '_';
+            index += 1;
+            continue;
+          }
+          const size = ch === '~' ? 2 : Math.min(count, 3);
+          if (isSpace(source[index + size])) {
+            out += escapeHtml(source.slice(index, index + size));
+            index += size;
+            continue;
+          }
+          if (index + size < source.length) {
+            const end = findDelimiterEnd(source, index + size, ch, size);
+            if (end > index + size) {
+              const inner = source.slice(index + size, end);
+              if (inner.trim()) {
+                let rendered = renderInline(inner);
+                if (size === 2 && ch === '~') rendered = '<del>' + rendered + '</del>';
+                else if (size === 3) rendered = '<strong><em>' + rendered + '</em></strong>';
+                else if (size === 2) rendered = '<strong>' + rendered + '</strong>';
+                else rendered = '<em>' + rendered + '</em>';
+                out += rendered;
+                index = end + size;
+                continue;
+              }
+            }
+          }
+          out += escapeHtml(source.slice(index, index + size));
+          index += size;
+          continue;
+        }
+        out += escapeHtml(ch);
+        index += 1;
+      }
+      return out;
+    }
+
+    function matchFence(line) {
+      const indent = leadingIndent(line);
+      if (indent.width > 3) return null;
+      const ch = line[indent.index];
+      if (ch !== '~' && ch !== backtick) return null;
+      let length = 0;
+      while (line[indent.index + length] === ch) length += 1;
+      if (length < 3) return null;
+      const info = line.slice(indent.index + length).trim();
+      if (ch === backtick && info.indexOf(backtick) >= 0) return null;
+      return { char: ch, length, info };
+    }
+
+    function isClosingFence(line, fence) {
+      const indent = leadingIndent(line);
+      if (indent.width > 3) return false;
+      let length = 0;
+      while (line[indent.index + length] === fence.char) length += 1;
+      if (length < fence.length) return false;
+      return line.slice(indent.index + length).trim() === '';
+    }
+
+    function matchHeading(line) {
+      const indent = leadingIndent(line);
+      if (indent.width > 3) return null;
+      let level = 0;
+      while (line[indent.index + level] === '#') level += 1;
+      if (level < 1 || level > 6) return null;
+      const restStart = indent.index + level;
+      if (restStart < line.length && !isSpace(line[restStart])) return null;
+      let content = line.slice(restStart).trim();
+      let end = content.length;
+      while (end > 0 && content[end - 1] === '#') end -= 1;
+      if (end > 0 && end < content.length && isSpace(content[end - 1])) content = content.slice(0, end).trim();
+      return { level, content };
+    }
+
+    function isRule(line) {
+      const compact = line.trim().split(' ').join('').split(tab).join('');
+      if (compact.length < 3) return false;
+      const first = compact[0];
+      if (first !== '-' && first !== '*' && first !== '_') return false;
+      for (let index = 0; index < compact.length; index += 1) {
+        if (compact[index] !== first) return false;
+      }
+      return true;
+    }
+
+    function isQuote(line) {
+      const indent = leadingIndent(line);
+      return indent.width <= 3 && line[indent.index] === '>';
+    }
+
+    function stripQuote(line) {
+      const indent = leadingIndent(line);
+      let rest = line.slice(indent.index + 1);
+      if (rest[0] === ' ') rest = rest.slice(1);
+      return rest;
+    }
+
+    function matchListItem(line) {
+      const indent = leadingIndent(line);
+      const rest = line.slice(indent.index);
+      if (!rest) return null;
+      let markerLength = 1;
+      let ordered = false;
+      let start = 1;
+      if (rest[0] === '-' || rest[0] === '*' || rest[0] === '+') {
+        if (rest.length > 1 && !isSpace(rest[1])) return null;
+      } else {
+        let digits = '';
+        while (digits.length < 9 && rest[digits.length] >= '0' && rest[digits.length] <= '9') digits += rest[digits.length];
+        if (!digits || (rest[digits.length] !== '.' && rest[digits.length] !== ')')) return null;
+        if (rest.length > digits.length + 1 && !isSpace(rest[digits.length + 1])) return null;
+        ordered = true;
+        start = Math.max(1, Number(digits));
+        markerLength = digits.length + 1;
+      }
+      let contentStart = markerLength;
+      while (contentStart < rest.length && isSpace(rest[contentStart])) contentStart += 1;
+      let content = rest.slice(contentStart);
+      let task = null;
+      if (content.length >= 3 && content[0] === '[' && content[2] === ']' && (content.length === 3 || isSpace(content[3]))) {
+        const mark = content[1].toLowerCase();
+        if (mark === ' ' || mark === 'x') {
+          task = mark === 'x';
+          let taskStart = 3;
+          while (taskStart < content.length && isSpace(content[taskStart])) taskStart += 1;
+          content = content.slice(taskStart);
+        }
+      }
+      return { indent: indent.width, ordered, start, markerLength: contentStart, content, task };
+    }
+
+    function splitTableRow(line) {
+      let value = line.trim();
+      if (value[0] === '|') value = value.slice(1);
+      if (value[value.length - 1] === '|') value = value.slice(0, -1);
+      const cells = [];
+      let cell = '';
+      let inCode = false;
+      for (let index = 0; index < value.length; index += 1) {
+        const ch = value[index];
+        if (ch === backslash && index + 1 < value.length) {
+          cell += value[index + 1];
+          index += 1;
+          continue;
+        }
+        if (ch === backtick) {
+          inCode = !inCode;
+          cell += ch;
+          continue;
+        }
+        if (ch === '|' && !inCode) {
+          cells.push(cell.trim());
+          cell = '';
+          continue;
+        }
+        cell += ch;
+      }
+      cells.push(cell.trim());
+      return cells;
+    }
+
+    function parseTableAlign(cell) {
+      let value = cell.trim();
+      if (value.length < 3) return null;
+      const left = value[0] === ':';
+      const right = value[value.length - 1] === ':';
+      if (left) value = value.slice(1);
+      if (right) value = value.slice(0, -1);
+      if (value.length < 3) return null;
+      for (let index = 0; index < value.length; index += 1) {
+        if (value[index] !== '-') return null;
+      }
+      return left && right ? 'center' : (right ? 'right' : 'left');
+    }
+
+    function matchTable(lines, index) {
+      if (index + 1 >= lines.length) return null;
+      if (lines[index].indexOf('|') < 0 || lines[index + 1].indexOf('|') < 0) return null;
+      const headers = splitTableRow(lines[index]);
+      const aligns = splitTableRow(lines[index + 1]).map(parseTableAlign);
+      if (!headers.length || headers.length !== aligns.length || aligns.some((value) => !value)) return null;
+      return { headers, aligns };
+    }
+
+    function startsBlock(lines, index) {
+      const line = lines[index];
+      if (!line || !line.trim()) return false;
+      if (matchFence(line) || matchHeading(line) || isRule(line) || isQuote(line) || matchTable(lines, index) || matchListItem(line)) return true;
+      return leadingIndent(line).width >= 4;
+    }
+
+    function renderTable(lines, index) {
+      const spec = matchTable(lines, index);
+      let pos = index + 2;
+      const rows = [];
+      while (pos < lines.length && lines[pos].trim() && lines[pos].indexOf('|') >= 0 && !matchFence(lines[pos])) {
+        const cells = splitTableRow(lines[pos]);
+        if (cells.length) rows.push(cells);
+        pos += 1;
+      }
+      function cell(tag, value, align) {
+        const cls = align && align !== 'left' ? ' class="align-' + align + '"' : '';
+        return '<' + tag + cls + '>' + renderInline(value || '') + '</' + tag + '>';
+      }
+      let html = '<div class="md-table-wrap"><table><thead><tr>';
+      for (let col = 0; col < spec.headers.length; col += 1) html += cell('th', spec.headers[col], spec.aligns[col]);
+      html += '</tr></thead><tbody>';
+      for (const row of rows) {
+        html += '<tr>';
+        for (let col = 0; col < spec.headers.length; col += 1) html += cell('td', row[col] || '', spec.aligns[col]);
+        html += '</tr>';
+      }
+      return { html: html + '</tbody></table></div>', next: pos };
+    }
+
+    function parseList(lines, start) {
+      const roots = [];
+      const stack = [];
+      let index = start;
+      let lastEntry = null;
+      let lastIndent = 0;
+      let lastContentIndent = 2;
+      const firstItem = matchListItem(lines[start]);
+      const rootIndent = firstItem ? firstItem.indent : 0;
+      while (index < lines.length) {
+        const line = lines[index];
+        if (!line.trim()) {
+          let next = index + 1;
+          while (next < lines.length && !lines[next].trim()) next += 1;
+          if (next >= lines.length) break;
+          const nextItem = matchListItem(lines[next]);
+          if (nextItem && nextItem.indent >= rootIndent) {
+            index = next;
+            continue;
+          }
+          if (lastEntry && leadingIndent(lines[next]).width >= lastIndent + 2) {
+            lastEntry.lines.push('');
+            index = next;
+            continue;
+          }
+          break;
+        }
+        const item = matchListItem(line);
+        if (item) {
+          while (stack.length && item.indent < stack[stack.length - 1].indent) stack.pop();
+          if (stack.length && item.indent === stack[stack.length - 1].indent && item.ordered !== stack[stack.length - 1].ordered) stack.pop();
+          if (!stack.length || item.indent > stack[stack.length - 1].indent) {
+            const node = { ordered: item.ordered, start: item.start, indent: item.indent, items: [] };
+            if (stack.length) {
+              const parent = stack[stack.length - 1];
+              parent.items[parent.items.length - 1].children.push(node);
+            } else {
+              roots.push(node);
+            }
+            stack.push(node);
+          }
+          const entry = { lines: [item.content], children: [], task: item.task };
+          stack[stack.length - 1].items.push(entry);
+          lastEntry = entry;
+          lastIndent = item.indent;
+          lastContentIndent = item.indent + item.markerLength;
+          index += 1;
+          continue;
+        }
+        if (lastEntry) {
+          const indent = leadingIndent(line);
+          if (indent.width >= lastIndent + 2) {
+            lastEntry.lines.push(stripIndent(line, Math.min(indent.width, lastContentIndent)));
+            index += 1;
+            continue;
+          }
+          if (!startsBlock(lines, index)) {
+            lastEntry.lines.push(line.trim());
+            index += 1;
+            continue;
+          }
+        }
+        break;
+      }
+      function renderList(node) {
+        const tag = node.ordered ? 'ol' : 'ul';
+        const startAttr = node.ordered && node.start !== 1 ? ' start="' + node.start + '"' : '';
+        let html = '<' + tag + startAttr + '>';
+        for (const entry of node.items) {
+          let body = renderBlocks(entry.lines);
+          if (body.indexOf('<p>') === 0 && body.indexOf('</p>') === body.length - 4) body = body.slice(3, -4);
+          for (const child of entry.children) body += renderList(child);
+          if (entry.task === null) {
+            html += '<li>' + body + '</li>';
+          } else {
+            const checked = entry.task ? ' checked' : '';
+            const label = entry.task ? '已完成' : '未完成';
+            html += '<li class="task-item"><input class="task-check" type="checkbox" disabled' + checked + ' aria-label="' + label + '"><div class="task-body">' + body + '</div></li>';
+          }
+        }
+        return html + '</' + tag + '>';
+      }
+      let html = '';
+      for (const root of roots) html += renderList(root);
+      return { html, next: index };
+    }
+
+    function renderBlocks(lines) {
+      let html = '';
+      let index = 0;
+      while (index < lines.length) {
+        const line = lines[index];
+        if (!line.trim()) {
+          index += 1;
+          continue;
+        }
+        const fence = matchFence(line);
+        if (fence) {
+          const codeLines = [];
+          index += 1;
+          while (index < lines.length && !isClosingFence(lines[index], fence)) {
+            codeLines.push(lines[index]);
+            index += 1;
+          }
+          if (index < lines.length) index += 1;
+          let language = '';
+          for (let pos = 0; pos < fence.info.length; pos += 1) {
+            if (isSpace(fence.info[pos])) break;
+            language += fence.info[pos];
+          }
+          const cls = /^[A-Za-z0-9_+-]+$/.test(language) ? ' class="language-' + language + '"' : '';
+          html += '<pre><code' + cls + '>' + escapeHtml(codeLines.join(newline)) + '</code></pre>';
+          continue;
+        }
+        const heading = matchHeading(line);
+        if (heading) {
+          html += '<h' + heading.level + '>' + renderInline(heading.content) + '</h' + heading.level + '>';
+          index += 1;
+          continue;
+        }
+        if (isRule(line)) {
+          html += '<hr>';
+          index += 1;
+          continue;
+        }
+        if (isQuote(line)) {
+          const quoted = [];
+          while (index < lines.length && isQuote(lines[index])) {
+            quoted.push(stripQuote(lines[index]));
+            index += 1;
+          }
+          html += '<blockquote>' + renderBlocks(quoted) + '</blockquote>';
+          continue;
+        }
+        if (matchTable(lines, index)) {
+          const parsed = renderTable(lines, index);
+          html += parsed.html;
+          index = parsed.next;
+          continue;
+        }
+        if (leadingIndent(line).width >= 4) {
+          const codeLines = [];
+          while (index < lines.length) {
+            if (!lines[index].trim()) {
+              codeLines.push('');
+              index += 1;
+              continue;
+            }
+            if (leadingIndent(lines[index]).width < 4) break;
+            codeLines.push(stripIndent(lines[index], 4));
+            index += 1;
+          }
+          while (codeLines.length && codeLines[codeLines.length - 1] === '') codeLines.pop();
+          html += '<pre><code>' + escapeHtml(codeLines.join(newline)) + '</code></pre>';
+          continue;
+        }
+        if (matchListItem(line)) {
+          const parsed = parseList(lines, index);
+          html += parsed.html;
+          index = parsed.next;
+          continue;
+        }
+        const paragraph = [];
+        while (index < lines.length && lines[index].trim() && !startsBlock(lines, index)) {
+          paragraph.push(lines[index].trim());
+          index += 1;
+        }
+        if (!paragraph.length) {
+          paragraph.push(line.trim());
+          index += 1;
+        }
+        html += '<p>' + paragraph.map((part) => renderInline(part)).join('<br>') + '</p>';
+      }
+      return html;
+    }
+
+    const normalized = String(text == null ? '' : text).split(cr + newline).join(newline).split(cr).join(newline);
+    if (!normalized.trim()) return '';
+    return renderBlocks(normalized.split(newline));
+  }
   function appendMessage(role, text, info) {
     const empty = messages.querySelector('.empty');
     if (empty) empty.remove();
     const bubble = document.createElement('div');
     bubble.className = 'bubble ' + role;
     const body = document.createElement('div');
-    body.textContent = text;
+    body.className = 'bubble-text';
+    if (role === 'assistant') {
+      body.classList.add('markdown');
+      body.innerHTML = renderMarkdown(text);
+    } else {
+      body.textContent = text;
+    }
     bubble.appendChild(body);
     if (info && (info.source || info.at)) {
       const footer = document.createElement('div');
@@ -451,8 +1136,10 @@ export const APP_HTML = `<!doctype html>
     const readonly = !!viewingId;
     const unavailable = !hostId;
     historyBanner.hidden = !readonly;
-    input.disabled = readonly || busy || settingsSaving || unavailable;
-    sendButton.disabled = readonly || busy || settingsSaving || unavailable;
+    input.disabled = readonly || settingsSaving || unavailable;
+    sendButton.disabled = readonly || settingsSaving || unavailable;
+    stopBrainButton.hidden = !brainRunActive && !stopJobId && !(currentStatus && currentStatus.busy);
+    stopBrainButton.disabled = !!stopJobId;
     newChatButton.disabled = busy || settingsSaving || unavailable;
     hostSelect.disabled = busy || settingsSaving || !hosts.length;
     settingsOpen.disabled = !hostId || settingsSaving;
@@ -614,6 +1301,9 @@ export const APP_HTML = `<!doctype html>
         if (data.project) parts.push('项目：' + data.project);
         meta.textContent = parts.join(' · ');
         meta.title = '工作区：' + (data.workspace || '');
+        if (data.busy) brainRunActive = true;
+        else if (!pendingJobs.size && !stopJobId) brainRunActive = false;
+        busy = brainRunActive || pendingJobs.size > 0 || !!stopJobId;
         if (data.busy || busy) setStatus('思考中', 'busy');
         else if (!agentOnline) setStatus('离线', 'offline');
         else setStatus('在线', 'online');
@@ -644,7 +1334,7 @@ export const APP_HTML = `<!doctype html>
   }
   async function loadActiveMessages(options) {
     const force = !!(options && options.force);
-    if (viewingId) return;
+    if (viewingId || busy || streamBubbles.size) return;
     if (!activeId) {
       if (force || lastMessageSignature) { lastMessageSignature = ''; renderMessages([]); }
       return;
@@ -749,6 +1439,60 @@ export const APP_HTML = `<!doctype html>
     }
     throw new Error('等待电脑响应超时');
   }
+  function updateStreamBubble(jobId, text) {
+    let bubble = streamBubbles.get(jobId);
+    if (!bubble) {
+      bubble = appendMessage('assistant', '', { source: 'web', at: Date.now() / 1000 });
+      streamBubbles.set(jobId, bubble);
+    }
+    const body = bubble.querySelector('.bubble-text');
+    body.classList.add('markdown');
+    body.innerHTML = renderMarkdown(text || '');
+    scrollToBottom();
+    return bubble;
+  }
+  async function stopBrain() {
+    if (stopJobId) return;
+    stopBrainButton.disabled = true;
+    stopJobId = 'requesting';
+    busy = true;
+    applyComposerState();
+    try {
+      const data = await api('/api/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: hostId }),
+      });
+      if (!data.ok) throw new Error(data.message || data.error || '停止失败');
+      stopJobId = data.job_id || '';
+      if (stopJobId) {
+        const jobId = stopJobId;
+        pollJob(jobId).then((result) => {
+          if (!result.ok) throw new Error(result.message || result.error || '停止失败');
+          brainRunActive = false;
+          setStatus('已停止', 'online');
+        }).catch((err) => {
+          if (err.message !== 'unauthorized') setStatus('停止失败', 'offline');
+        }).finally(async () => {
+          pendingJobs.delete(jobId);
+          if (stopJobId === jobId) stopJobId = '';
+          busy = brainRunActive || pendingJobs.size > 0;
+          applyComposerState();
+          await refresh({ force: true });
+        });
+      } else {
+        brainRunActive = false;
+        stopJobId = '';
+      }
+    } catch (err) {
+      if (err.message !== 'unauthorized') setStatus('停止失败', 'offline');
+      stopJobId = '';
+    } finally {
+      busy = brainRunActive || pendingJobs.size > 0 || !!stopJobId;
+      stopBrainButton.disabled = false;
+      applyComposerState();
+    }
+  }
   function openSettings() {
     if (!hostId) return;
     const host = hosts.find((item) => item.id === hostId) || currentStatus || {};
@@ -813,10 +1557,12 @@ export const APP_HTML = `<!doctype html>
   }
   async function send() {
     const text = input.value.trim();
-    if (!text || busy || viewingId || !hostId) return;
+    if (!text || viewingId || !hostId) return;
+    brainRunActive = true;
     busy = true; input.value = ''; autoGrow(); applyComposerState(); renderConversations();
     appendMessage('user', text, { source: 'web', at: Date.now() / 1000 });
     const typing = appendMessage('typing', '正在交给所选电脑的大脑…');
+    let jobId = '';
     setStatus('思考中', 'busy');
     try {
       const data = await api('/api/ask', {
@@ -825,24 +1571,52 @@ export const APP_HTML = `<!doctype html>
         body: JSON.stringify({ text: text, host: hostId }),
       });
       if (!data.ok) throw new Error(data.message || data.error || '提交失败');
+      jobId = data.job_id;
       if (data.online === false) typing.firstChild.textContent = '电脑当前离线，消息已排队；上线后会自动处理…';
-      const result = await pollJob(data.job_id, (job) => {
-        const target = typing.firstChild;
-        target.textContent = job.online === false ? '电脑当前离线，消息已排队；上线后会自动处理…' : '大脑思考中…';
+      pendingJobs.add(jobId);
+      applyComposerState();
+      const result = await pollJob(jobId, (job) => {
+        const progress = job.job && job.job.progress;
+        if (progress && progress.text) {
+          typing.remove();
+          updateStreamBubble(jobId, progress.text);
+        } else {
+          const target = typing.firstChild;
+          target.textContent = job.online === false ? '电脑当前离线，消息已排队；上线后会自动处理…' : '大脑思考中…';
+        }
       });
       typing.remove();
-      if (!result.ok) setStatus('出错', 'offline');
-      else setStatus(agentOnline ? '在线' : '离线', agentOnline ? 'online' : 'offline');
+      if (result.steered) {
+        setStatus('思考中', 'busy');
+      } else {
+        brainRunActive = false;
+        if (!result.ok) setStatus('出错', 'offline');
+        else setStatus(agentOnline ? '在线' : '离线', agentOnline ? 'online' : 'offline');
+      }
       if (result.conversation_id) activeId = result.conversation_id;
-      await loadConversations({ force: true }); await loadActiveMessages({ force: true });
+      if (!result.steered) {
+        const bubble = streamBubbles.get(jobId);
+        if (bubble && result.answer) {
+          const body = bubble.querySelector('.bubble-text');
+          body.innerHTML = renderMarkdown(result.answer);
+        } else if (result.answer) {
+          appendMessage('assistant', result.answer, { source: 'web', at: Date.now() / 1000 });
+        }
+        streamBubbles.delete(jobId);
+        await loadConversations({ force: true }); await loadActiveMessages({ force: true });
+      }
     } catch (err) {
       typing.remove();
+      if (!jobId) brainRunActive = false;
       if (err.message !== 'unauthorized') { appendMessage('error', '请求失败：' + err.message, { source: 'web', at: Date.now() / 1000 }); setStatus('连接异常', 'offline'); }
     } finally {
-      busy = false; applyComposerState(); renderConversations(); if (!viewingId) input.focus();
+      if (jobId) pendingJobs.delete(jobId);
+      busy = brainRunActive || pendingJobs.size > 0 || !!stopJobId;
+      applyComposerState(); renderConversations(); if (!viewingId) input.focus();
     }
   }
   sendButton.addEventListener('click', send);
+  stopBrainButton.addEventListener('click', stopBrain);
   input.addEventListener('input', autoGrow);
   input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(); } });
   document.getElementById('logout').addEventListener('click', async () => { try { await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }); } catch (err) {} location.href = '/'; });

@@ -274,6 +274,14 @@ async function handleWebApi(request, env, url) {
       host_id: String(payload.host || host || "").trim(),
     });
   }
+  if (url.pathname === "/api/stop" && request.method === "POST") {
+    const payload = await readJson(request);
+    if (!payload) return json({ ok: false, error: "BAD_JSON", message: "请求格式错误" }, 400);
+    return callCenter(env, "/internal/stop", {
+      host_id: String(payload.host || host || "").trim(),
+      source: "web",
+    });
+  }
   if (url.pathname === "/api/settings" && request.method === "POST") {
     const payload = await readJson(request);
     if (!payload) return json({ ok: false, error: "BAD_JSON", message: "请求格式错误" }, 400);
@@ -314,12 +322,12 @@ async function handleAgent(request, env, url) {
 
 async function sendTelegramMessage(env, chatId, text) {
   const token = String(env.TELEGRAM_BOT_TOKEN || "");
-  if (!token || !chatId) return false;
+  if (!token || !chatId) return 0;
   const value = String(text || "").trim();
-  if (!value) return false;
+  if (!value) return 0;
   const chunks = [];
   for (let offset = 0; offset < value.length; offset += 3900) chunks.push(value.slice(offset, offset + 3900));
-  let ok = true;
+  let firstMessageId = 0;
   for (const chunk of chunks) {
     try {
       const response = await fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
@@ -327,12 +335,26 @@ async function sendTelegramMessage(env, chatId, text) {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ chat_id: chatId, text: chunk, disable_web_page_preview: true }),
       });
-      if (!response.ok) ok = false;
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data && data.ok && data.result && !firstMessageId) {
+        firstMessageId = Number(data.result.message_id || 0) || 0;
+      }
     } catch {
-      ok = false;
+      continue;
     }
   }
-  return ok;
+  return firstMessageId;
+}
+
+async function editTelegramMessage(env, chatId, messageId, text) {
+  if (!chatId || !messageId) return false;
+  const result = await telegramApi(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    text: String(text || "").slice(0, 3900),
+    disable_web_page_preview: true,
+  });
+  return !!result.ok;
 }
 function shortenText(value, limit = 800) {
   const text = String(value || "").trim();
@@ -478,6 +500,7 @@ async function handleTelegramWebhook(request, env) {
         + "/history 查看当前会话历史\n"
         + "/delete <会话ID> 删除会话\n"
         + "/status 查看当前配置\n"
+        + "/stop 停止当前大脑轮次\n"
         + "/new 开启新对话\n"
         + "/agent [codex|claude] 切换大脑\n"
         + "/model [模型名|default] 切换模型\n"
@@ -558,6 +581,21 @@ async function handleTelegramWebhook(request, env) {
     await sendTelegramMessage(env, chatId, telegramStatusText(data));
     return json({ ok: true });
   }
+  if (text === "/stop") {
+    const placeholderId = await sendTelegramMessage(env, chatId, "⏳ 正在停止当前大脑轮次…");
+    const { data } = await callCenterJson(env, "/internal/stop", {
+      source: "telegram",
+      telegram_user_id: userId,
+      telegram: { chat_id: chatId, message_id: placeholderId || 0 },
+    });
+    if (!data.ok) {
+      const failure = data.message || "停止大脑失败。";
+      if (!(await editTelegramMessage(env, chatId, placeholderId, failure))) {
+        await sendTelegramMessage(env, chatId, failure);
+      }
+    }
+    return json({ ok: true });
+  }
   const settingsMatch = text.match(/^\/(agent|model|workspace|project|settings)(?:@\w+)?(?:\s+([\s\S]*))?$/);
   if (settingsMatch) {
     const command = settingsMatch[1];
@@ -616,19 +654,26 @@ async function handleTelegramWebhook(request, env) {
     );
     return json({ ok: true });
   }
+  const placeholderId = await sendTelegramMessage(env, chatId, "⏳ 大脑思考中…");
   const { data } = await callCenterJson(env, "/internal/ask", {
     text,
     source: "telegram",
     telegram_user_id: userId,
-    telegram: { chat_id: chatId, message_id: messageId },
+    telegram: { chat_id: chatId, message_id: placeholderId || 0 },
     update_id: Number(update.update_id || 0),
   });
   if (!data.ok) {
     const prefix = data.error === "NO_HOST_SELECTED" ? "" : "处理失败：";
-    await sendTelegramMessage(env, chatId, prefix + (data.message || data.error || "未知错误"));
+    const failure = prefix + (data.message || data.error || "未知错误");
+    if (!(await editTelegramMessage(env, chatId, placeholderId, failure))) {
+      await sendTelegramMessage(env, chatId, failure);
+    }
   } else if (data.online === false) {
     const name = data.host_name || data.host_id || "所选电脑";
-    await sendTelegramMessage(env, chatId, name + " 当前未连接，消息已排队；上线后会自动处理并回复。");
+    const queued = name + " 当前未连接，消息已排队；上线后会自动处理并回复。";
+    if (!(await editTelegramMessage(env, chatId, placeholderId, queued))) {
+      await sendTelegramMessage(env, chatId, queued);
+    }
   }
   return json({ ok: true });
 }

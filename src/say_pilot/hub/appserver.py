@@ -194,6 +194,14 @@ class _CodexRun:
         self.completed = False
         self.timed_out = False
         self.items: dict[str, dict[str, Any]] = {}
+        self._control_lock = threading.Lock()
+        self._rpc_lock = threading.Lock()
+        self._control_request_ids: set[Any] = set()
+        self._control_methods: dict[Any, str] = {}
+        self._control_errors: dict[Any, str] = {}
+        self._rpc_responses: dict[Any, dict[str, Any]] = {}
+        self._pending_controls: list[tuple[str, str]] = []
+        self._stopped = False
 
     def _emit(self, event: dict[str, Any]) -> None:
         if self.on_event is None:
@@ -217,6 +225,12 @@ class _CodexRun:
     def _handle_notification(self, message: dict[str, Any]) -> None:
         method = str(message.get("method") or "")
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        if method == "item/agentMessage/delta":
+            delta = str(params.get("delta") or params.get("text") or "")
+            if delta:
+                self.answer += delta
+                self._emit({"type": "brain.text.delta", "text": delta, "turn_id": self.turn_id})
+            return
         if method in ("item/started", "item/completed"):
             item = params.get("item")
             if isinstance(item, dict):
@@ -257,6 +271,26 @@ class _CodexRun:
             detail = str(error.get("message") or params.get("message") or "").strip()
             if detail and not params.get("willRetry"):
                 self.notice_error = detail
+
+    def _route_response(self, message: dict[str, Any]) -> None:
+        request_id = message.get("id")
+        error = _extract_error(message)
+        with self._rpc_lock:
+            if request_id in self._control_request_ids:
+                self._control_request_ids.discard(request_id)
+                method = self._control_methods.pop(request_id, "")
+                if error:
+                    self._control_errors[request_id] = error
+            else:
+                self._rpc_responses[request_id] = message
+                method = ""
+        if error and method:
+            self._emit({
+                "type": "brain.control.error",
+                "method": method,
+                "message": error,
+                "turn_id": self.turn_id,
+            })
 
     def _command_approval(self, params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         command = str(params.get("command") or "").strip()
@@ -403,9 +437,90 @@ class _CodexRun:
         self.transport.respond(request_id, result=accept if decision == "accept" else decline)
 
     def _next_request_id(self) -> int:
-        value = self._next_id
-        self._next_id += 1
+        with self._rpc_lock:
+            value = self._next_id
+            self._next_id += 1
         return value
+
+    def _send_control(self, method: str, params: dict[str, Any]) -> bool:
+        with self._control_lock:
+            if self.completed or self._stopped:
+                return False
+            if not self.thread_id or not self.turn_id:
+                self._pending_controls.append((method, json.dumps(params, ensure_ascii=False)))
+                return True
+            request_id = self._next_request_id()
+            payload = {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": params,
+            }
+            with self._rpc_lock:
+                self._control_request_ids.add(request_id)
+                self._control_methods[request_id] = method
+            if self.transport.send(payload):
+                return True
+            with self._rpc_lock:
+                self._control_request_ids.discard(request_id)
+                self._control_methods.pop(request_id, None)
+            return False
+
+    def _flush_controls(self) -> None:
+        with self._control_lock:
+            pending = list(self._pending_controls)
+            self._pending_controls.clear()
+            if not self.thread_id or not self.turn_id or self.completed or self._stopped:
+                self._pending_controls.extend(pending)
+                return
+            for method, raw_params in pending:
+                try:
+                    params = json.loads(raw_params)
+                except (TypeError, ValueError):
+                    continue
+                if method == "turn/steer":
+                    params["threadId"] = self.thread_id
+                    params["expectedTurnId"] = self.turn_id
+                elif method == "turn/interrupt":
+                    params["threadId"] = self.thread_id
+                    params["turnId"] = self.turn_id
+                request_id = self._next_request_id()
+                with self._rpc_lock:
+                    self._control_request_ids.add(request_id)
+                    self._control_methods[request_id] = method
+                sent = self.transport.send({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": method,
+                    "params": params,
+                })
+                if not sent:
+                    with self._rpc_lock:
+                        self._control_request_ids.discard(request_id)
+                        self._control_methods.pop(request_id, None)
+
+    def steer(self, text: str) -> bool:
+        content = str(text or "").strip()
+        if not content:
+            return False
+        return self._send_control(
+            "turn/steer",
+            {
+                "threadId": self.thread_id,
+                "expectedTurnId": self.turn_id,
+                "input": [{"type": "text", "text": content}],
+            },
+        )
+
+    def interrupt(self) -> bool:
+        return self._send_control(
+            "turn/interrupt",
+            {"threadId": self.thread_id, "turnId": self.turn_id},
+        )
+
+    def stop_process(self) -> None:
+        self._stopped = True
+        _stop_process(self.proc, own_session=self.own_session)
 
     def _request(self, method: str, params: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
         request_id = self._next_request_id()
@@ -417,6 +532,10 @@ class _CodexRun:
         }):
             return None, "closed"
         while True:
+            with self._rpc_lock:
+                cached = self._rpc_responses.pop(request_id, None)
+            if cached is not None:
+                return cached, ""
             remaining = self._remaining()
             if remaining <= 0:
                 self.timed_out = True
@@ -437,6 +556,9 @@ class _CodexRun:
                 continue
             if message.get("id") == request_id and ("result" in message or "error" in message):
                 return message, ""
+            if message.get("id") is not None and ("result" in message or "error" in message):
+                self._route_response(message)
+                continue
             if "method" in message:
                 self._handle_notification(message)
 
@@ -459,6 +581,9 @@ class _CodexRun:
                     continue
             if "method" in message and message.get("id") is not None:
                 self._handle_server_request(message)
+                continue
+            if message.get("id") is not None and ("result" in message or "error" in message):
+                self._route_response(message)
                 continue
             if "method" in message:
                 self._handle_notification(message)
@@ -510,6 +635,7 @@ class _CodexRun:
         result = response.get("result") if isinstance(response.get("result"), dict) else {}
         turn = result.get("turn") if isinstance(result.get("turn"), dict) else {}
         self.turn_id = str(turn.get("id") or "")
+        self._flush_controls()
         if str(turn.get("status") or "") == "failed":
             detail = turn.get("error")
             if isinstance(detail, dict):
@@ -624,6 +750,7 @@ def run_codex_appserver(
     mcp_env: dict[str, str] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_session: Callable[[str], None] | None = None,
+    on_run: Callable[[_CodexRun], None] | None = None,
 ) -> AgentRunResult:
     started = time.monotonic()
     command = build_appserver_command(cli, brain=brain, mcp_env=mcp_env)
@@ -667,6 +794,11 @@ def run_codex_appserver(
         on_event=on_event,
         on_session=on_session,
     )
+    if on_run is not None:
+        try:
+            on_run(run)
+        except Exception:  # noqa: BLE001
+            pass
     return run.run()
 
 

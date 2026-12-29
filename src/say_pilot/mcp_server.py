@@ -3086,6 +3086,15 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
                 result = await super().call_tool(name, arguments)
                 if isinstance(result, list) and not isinstance(result, _ToolCallResult):
                     return _ToolCallResult(result)
+                if hasattr(result, "isError") and not hasattr(result, "is_error"):
+                    try:
+                        setattr(
+                            result.__class__,
+                            "is_error",
+                            property(lambda value: bool(value.isError)),
+                        )
+                    except Exception:  # pragma: no cover - 仅兼容旧 MCP 对象
+                        pass
                 return result
 
     platform_title = "macOS 桌面自动化" if plat.MACOS else "Windows 桌面自动化"

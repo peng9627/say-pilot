@@ -95,20 +95,21 @@ say-pilot-agent --check
 
 ## 5. 语音转写与朗读（插件独立配置）
 
-STT/TTS 配置放在用户目录的 `say-pilot.conf`，因此 Codex、Claude Code、Cursor 或其他
+STT/TTS 与独立 Hub 配置放在用户目录的 `say-pilot.conf`，因此 Codex、Claude Code、Cursor 或其他
 agent 可以共用同一份设置。默认位置：
 
 - macOS / Linux：`~/.config/say-pilot/say-pilot.conf`（Linux 遵循 `XDG_CONFIG_HOME`）
 - Windows：`%APPDATA%\say-pilot\say-pilot.conf`
 - 其他位置：用 `SAY_PILOT_CONFIG=/绝对路径/your.conf` 指定
 
-文件扩展名是 `.conf`，内容使用 TOML 顶层键值语法；字符串要加引号：
+文件扩展名是 `.conf`，内容使用 TOML 顶层键值语法；字符串要加引号。仓库根目录的
+`say-pilot.conf.example` 已列出全部配置键、默认值和中文说明：
 
 ```toml
 SAY_PILOT_STT_PROVIDER = "auto"
 SAY_PILOT_STT_BASE_URL = "http://127.0.0.1:8178/v1"
 SAY_PILOT_STT_MODEL = "whisper-1"
-SAY_PILOT_STT_LANGUAGE = "zh"
+SAY_PILOT_STT_LANGUAGE = ""
 SAY_PILOT_STT_API_KEY = ""
 
 SAY_PILOT_TTS_PROVIDER = "system"
@@ -117,6 +118,8 @@ SAY_PILOT_TTS_API_VOICE = ""
 SAY_PILOT_TTS_BASE_URL = "https://api.openai.com/v1"
 SAY_PILOT_TTS_MODEL = "tts-1"
 SAY_PILOT_TTS_API_KEY = ""
+SAY_PILOT_VOICE_REPLY_HINT = "on"
+SAY_PILOT_VOICE_FULL_DUPLEX = "auto"
 ```
 
 优先级是：命令行/调用参数 → 同名环境变量 → 配置文件 → 默认值。macOS / Linux 若在文件里写
@@ -126,7 +129,7 @@ API Key，建议执行 `chmod 600` 只允许当前用户读取。
 
 | 配置项（也可作为环境变量） | 默认 | 说明 |
 |---|---|---|
-| `SAY_PILOT_STT_PROVIDER` | `api` | `api`、`macos_native` 或 `auto`；macOS 推荐 `auto`（优先系统 Speech，失败回退 API），Windows 使用 `api` |
+| `SAY_PILOT_STT_PROVIDER` | `auto` | `api`、`macos_native`、`windows_native` 或 `auto`；`auto` 在 macOS / Windows 优先系统识别，失败后回退 API |
 | `SAY_PILOT_STT_BASE_URL` | `http://127.0.0.1:8178/v1` | opensky 同款本地 whisper.cpp server 端口 |
 | `SAY_PILOT_STT_API_KEY` | 空 | 本地不需要；云端或第三方转写接口按需填 |
 | `SAY_PILOT_STT_MODEL` | `whisper-1` | 服务端模型名 |
@@ -137,11 +140,12 @@ API Key，建议执行 `chmod 600` 只允许当前用户读取。
 | `SAY_PILOT_TTS_BASE_URL` | `https://api.openai.com/v1` | TTS 服务根地址；请求发往 `{BASE_URL}/audio/speech` |
 | `SAY_PILOT_TTS_MODEL` | `tts-1` | TTS 服务模型名 |
 | `SAY_PILOT_TTS_API_KEY` | 空 | TTS 服务密钥；本地兼容服务可不填 |
+| `SAY_PILOT_VOICE_REPLY_HINT` | `on` | 是否在自动语音消息末尾提示宿主调用 `voice_speak`；可填 `on` 或 `off` |
 | `SAY_PILOT_VOICE_FULL_DUPLEX` | `auto` | macOS 全双工语音：`auto` / `on` 启用，`off` 回退旧的 `say`、`afplay` 与 `sounddevice` 链路；其他平台始终关闭 |
 
 输入和朗读独立配置，可以配合本地 STT 使用 `SAY_PILOT_TTS_PROVIDER = "api"`。API 合成发送 `model`、`input`、`voice`、`response_format = "wav"`，不带对话历史。macOS 全双工可用时，`say -o` 合成的 AIFF 和 API 返回的 WAV 统一交给原生监听器播放。未连接监听器时，macOS 直接使用 `say` 或 `afplay`，Windows 使用 `System.Speech` 或 `SoundPlayer`。已开始播放、已提交全双工请求、播放超时或用户打断后，`auto` 不会重播。用 `voice_speak` 返回的 `tts.engine` 核对实际引擎，发生回退时查看 `tts.fallback_reason`。
 
-macOS 原生识别通过系统 `Speech.framework` 完成，不依赖 ChatGPT 账号或第三方 API Key。源码（`macos_speech_helper.m` 与 `macos_speech_info.plist`）随 Python 包分发，首次使用会编译并缓存独立 helper 到 `~/.config/say-pilot/macos-speech-helper/say-pilot-speech-helper.app`（需要 `clang`，即 Xcode Command Line Tools），随后弹出一次“语音识别”授权；授权后复用同一 bundle identifier。是否完全离线取决于本机语言资源，原生识别失败、语言不支持或未授权时会自动回退到上面的 OpenAI 兼容转写接口。Windows 不编译或加载 macOS helper，继续使用 `api`。`say-pilot-voice check` 的 `stt_native` 字段显示 helper 路径、授权状态和语言支持。
+macOS 原生识别通过系统 `Speech.framework` 完成，不依赖 ChatGPT 账号或第三方 API Key。源码（`macos_speech_helper.m` 与 `macos_speech_info.plist`）随 Python 包分发，首次使用会编译并缓存独立 helper 到 `~/.config/say-pilot/macos-speech-helper/say-pilot-speech-helper.app`（需要 `clang`，即 Xcode Command Line Tools），随后弹出一次“语音识别”授权；授权后复用同一 bundle identifier。是否完全离线取决于本机语言资源，原生识别失败、语言不支持或未授权时会自动回退到上面的 OpenAI 兼容转写接口。Windows 不编译或加载 macOS helper，`auto` 会优先使用 `System.Speech.Recognition`，失败后回退 API。`say-pilot-voice check` 的 `stt_native` 字段显示原生识别状态。
 
 macOS 首次使用全双工时，`clang` 会将辅助程序编译到 `~/.config/say-pilot/macos-audio-helper/say-pilot-audio-helper.app`。请在「系统设置 → 隐私与安全性 → 麦克风」中允许 SayPilot Audio Helper。`AVAudioEngine` 同时采集和播放，`VoiceProcessingIO` 负责回声消除，自动增益关闭，系统音量保持不变。WebRTC VAD 结合基音和音量变化检测插话，默认在最近 9 帧中至少需要 8 帧有效人声，共 160 毫秒。实际停声延迟还包括设备和播放缓冲时间。
 

@@ -18,7 +18,29 @@ def _server_class():
     except ModuleNotFoundError:  # pragma: no cover - 兼容 mcp 1.x
         from mcp.server.fastmcp import FastMCP
 
-        return FastMCP
+        class _CompatCallToolResult(tuple):
+            """兼容旧测试与宿主使用的 ``result.content`` 访问方式。"""
+
+            @property
+            def content(self):
+                return self[0] if self else []
+
+            @property
+            def structured_content(self):
+                return self[1] if len(self) > 1 else None
+
+        class _CompatFastMCP(FastMCP):
+            async def call_tool(self, name: str, arguments: dict[str, Any]):
+                result = await super().call_tool(name, arguments)
+                if isinstance(result, _CompatCallToolResult):
+                    return result
+                if isinstance(result, tuple):
+                    return _CompatCallToolResult(result)
+                if isinstance(result, list):
+                    return _CompatCallToolResult((result, None))
+                return result
+
+        return _CompatFastMCP
 
 
 def _error(exc: Exception) -> dict[str, Any]:

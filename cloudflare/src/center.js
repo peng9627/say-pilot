@@ -169,6 +169,7 @@ export class HubCenterDurableObject {
     if (path === "/internal/conversation") return json(await this.conversation(body));
     if (path === "/internal/new") return json(await this.newConversation(body));
     if (path === "/internal/ask") return json(await this.ask(body));
+    if (path === "/internal/stop") return json(await this.stop(body));
     if (path === "/internal/job") return json(await this.job(body));
     if (path === "/internal/poll") return json(await this.poll(body));
     if (path === "/internal/result") return json(await this.result(body));
@@ -631,6 +632,21 @@ export class HubCenterDurableObject {
     });
   }
 
+  async stop(body = {}) {
+    return this._mutate(async (meta) => {
+      const hostId = this._resolveHostId(meta, body);
+      if (!hostId) {
+        return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
+      }
+      const job = await this._enqueue(meta, "stop", {
+        source: normalizeSource(body.source),
+        host_id: hostId,
+        telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
+      });
+      return { ok: true, queued: true, job_id: job.id, host_id: hostId };
+    });
+  }
+
   async job(body) {
     const id = String(body.id || "");
     if (!validId(id)) return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
@@ -650,6 +666,7 @@ export class HubCenterDurableObject {
         kind: job.kind,
         status: job.status,
         result: job.result || null,
+        progress: job.progress || null,
         error: job.error || "",
         created_at: job.created_at || 0,
         started_at: job.started_at || 0,
@@ -841,6 +858,53 @@ export class HubCenterDurableObject {
       if (!job || typeof job !== "object") {
         return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
       }
+      if (body.progress && typeof body.progress === "object") {
+        if (job.status === "done") {
+          return { ok: true, progress: false, ignored: true, job_id: jobId };
+        }
+        const previous = job.progress && typeof job.progress === "object" ? job.progress : {};
+        const delta = clampText(body.progress.text, 20000);
+        job.progress = {
+          turn_id: String(body.progress.turn_id || previous.turn_id || ""),
+          text: String(previous.text || "") + delta,
+          updated_at: nowSeconds(),
+        };
+        job.status = "running";
+        await this.storage.put(jobKey(jobId), job);
+        if (job.telegram && job.telegram.chat_id && job.telegram.message_id) {
+          sends.push({
+            chatId: String(job.telegram.chat_id),
+            messageId: Number(job.telegram.message_id),
+            text: "大脑思考中…\n\n" + job.progress.text,
+            edit: true,
+          });
+        }
+        return { ok: true, progress: true, job_id: jobId };
+      }
+      if (body.steered) {
+        job.status = "done";
+        job.finished_at = nowSeconds();
+        job.result = {
+          ok: true,
+          steered: true,
+          turn_id: String(body.turn_id || ""),
+        };
+        await this.storage.put(jobKey(jobId), job);
+        if (job.telegram && job.telegram.chat_id) {
+          const text = "已补充到当前大脑轮次，继续思考中…";
+          if (job.telegram.message_id) {
+            sends.push({
+              chatId: String(job.telegram.chat_id),
+              messageId: Number(job.telegram.message_id),
+              text,
+              edit: true,
+            });
+          } else {
+            send(job.telegram.chat_id, text);
+          }
+        }
+        return { ok: true, steered: true, result: job.result };
+      }
       const finished = nowSeconds();
       if (job.kind === "reset") {
         job.status = "done";
@@ -849,6 +913,35 @@ export class HubCenterDurableObject {
         await this.storage.put(jobKey(jobId), job);
         if (job.telegram && job.telegram.chat_id) send(job.telegram.chat_id, "已开启新对话。");
         return { ok: true, result: job.result };
+      }
+      if (job.kind === "stop") {
+        const ok = body.ok !== false;
+        const result = {
+          ok,
+          stopped: !!body.stopped,
+          turn_id: String(body.turn_id || ""),
+          message: ok
+            ? (body.stopped ? "已停止当前大脑轮次。" : "当前没有运行中的大脑轮次。")
+            : clampText(body.message || body.error || "停止失败"),
+          error: ok ? "" : String(body.error || "STOP_FAILED"),
+        };
+        job.status = "done";
+        job.finished_at = finished;
+        job.result = result;
+        await this.storage.put(jobKey(jobId), job);
+        if (job.telegram && job.telegram.chat_id) {
+          if (job.telegram.message_id) {
+            sends.push({
+              chatId: String(job.telegram.chat_id),
+              messageId: Number(job.telegram.message_id),
+              text: result.message,
+              edit: true,
+            });
+          } else {
+            send(job.telegram.chat_id, result.message);
+          }
+        }
+        return { ok: true, result };
       }
       if (job.kind === "settings" || job.kind === "delete") {
         const ok = body.ok !== false;
@@ -903,7 +996,17 @@ export class HubCenterDurableObject {
       job.result = result;
       await this.storage.put(jobKey(jobId), job);
       if (job.telegram && job.telegram.chat_id) {
-        send(job.telegram.chat_id, ok ? answer : "处理失败：" + error);
+        const text = ok ? answer : "处理失败：" + error;
+        if (job.telegram.message_id) {
+          sends.push({
+            chatId: String(job.telegram.chat_id),
+            messageId: Number(job.telegram.message_id),
+            text,
+            edit: true,
+          });
+        } else {
+          send(job.telegram.chat_id, text);
+        }
       } else if (normalizeSource(job.source) !== "telegram") {
         const text = exchangeBroadcastText(meta, hostId, normalizeSource(job.source), job.text, answer, error);
         for (const chatId of this._telegramRecipients()) send(chatId, text);
@@ -1172,7 +1275,11 @@ export class HubCenterDurableObject {
     const task = (async () => {
       for (const item of sends) {
         if (!item || !item.chatId || !item.text) continue;
-        await this._sendTelegram(item.chatId, item.text, item.replyMarkup);
+        if (item.edit && item.messageId) {
+          await this._editTelegram(item.chatId, item.messageId, item.text);
+        } else {
+          await this._sendTelegram(item.chatId, item.text, item.replyMarkup);
+        }
       }
     })();
     if (this.state && typeof this.state.waitUntil === "function") {
@@ -1203,5 +1310,22 @@ export class HubCenterDurableObject {
         return;
       }
     }
+  }
+
+  async _editTelegram(chatId, messageId, text) {
+    const token = this.env.TELEGRAM_BOT_TOKEN || "";
+    if (!token || !chatId || !messageId || !text) return;
+    try {
+      await fetch("https://api.telegram.org/bot" + token + "/editMessageText", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          message_id: messageId,
+          text: String(text).slice(0, 3900),
+          disable_web_page_preview: true,
+        }),
+      });
+    } catch {}
   }
 }

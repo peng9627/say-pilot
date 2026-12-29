@@ -55,6 +55,7 @@ class HubVoiceLoop:
         on_event: EventCallback | None = None,
         session_key: str = "hub",
         source: str = "desktop",
+        forward_brain_events: bool = True,
     ) -> None:
         self.hub = hub
         self.max_seconds = max_seconds
@@ -64,9 +65,15 @@ class HubVoiceLoop:
         self.on_event = on_event
         self.session_key = session_key
         self.source = source
+        self.forward_brain_events = forward_brain_events
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._brain_client_id = f"voice:{session_key}"
+        self._brain_turn_ids: set[str] = set()
+        add_listener = getattr(self.hub, "add_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_hub_event)
 
     @property
     def running(self) -> bool:
@@ -105,6 +112,49 @@ class HubVoiceLoop:
     def _emit(self, event: dict[str, Any]) -> None:
         if self.on_event is not None:
             self.on_event(event)
+
+    def _on_hub_event(self, event: dict[str, Any]) -> None:
+        kind = str(event.get("type") or "")
+        if kind not in {"brain.turn.started", "brain.text.delta", "brain.turn.completed", "brain.stopped"}:
+            return
+        turn_id = str(event.get("turn_id") or "")
+        client_id = str(event.get("client_id") or "")
+        if client_id != self._brain_client_id and turn_id not in self._brain_turn_ids:
+            return
+        if kind == "brain.turn.started":
+            if turn_id:
+                self._brain_turn_ids.add(turn_id)
+            if self.forward_brain_events:
+                self._emit({"type": "brain.turn.started", "turn_id": turn_id})
+            return
+        if kind == "brain.text.delta":
+            if self.forward_brain_events:
+                self._emit({"type": "brain.text.delta", "turn_id": turn_id, "text": event.get("text", "")})
+            return
+        if kind == "brain.stopped":
+            if self.forward_brain_events:
+                self._emit({"type": "brain.stopped", "turn_id": turn_id})
+            return
+        self._brain_turn_ids.discard(turn_id)
+        if event.get("ok"):
+            answer = str(event.get("answer") or "")
+            self._emit({"type": "answer", "text": answer, "elapsed_ms": 0})
+            if self.speak_reply:
+                spoken = speech_text(answer)
+                if spoken:
+                    threading.Thread(
+                        target=speak,
+                        args=(spoken,),
+                        kwargs={"session_key": self.session_key},
+                        daemon=True,
+                        name="say-pilot-hub-voice-tts",
+                    ).start()
+        elif str(event.get("error") or "") != "已停止当前大脑轮次":
+            self._emit({
+                "type": "error",
+                "error": str(event.get("error") or "BRAIN_FAILED"),
+                "message": str(event.get("error") or "大脑处理失败"),
+            })
 
     def _make_session(self) -> VoiceSession:
         config = SttConfig.from_env(language=self.language)
@@ -153,9 +203,20 @@ class HubVoiceLoop:
                     break
                 self._emit({"type": "transcript", "text": text})
                 self._emit({"type": "thinking", "text": text})
-                answer = self.hub.ask(text, source=self.source)
+                try:
+                    answer = self.hub.ask(
+                        text,
+                        source=self.source,
+                        async_mode=True,
+                        client_id=self._brain_client_id,
+                    )
+                except TypeError:
+                    answer = self.hub.ask(text, source=self.source)
                 if stop_event.is_set():
                     break
+                if answer.get("running") and answer.get("turn_id"):
+                    self._brain_turn_ids.add(str(answer.get("turn_id")))
+                    continue
                 if answer.get("ok"):
                     reply = str(answer.get("answer") or "")
                     self._emit({

@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -116,6 +117,8 @@ class _ClaudeRun:
         self.is_error = False
         self.result_error = ""
         self.timed_out = False
+        self._stopped = False
+        self._control_lock = threading.Lock()
 
     def _emit(self, event: dict[str, Any]) -> None:
         if self.on_event is None:
@@ -335,7 +338,14 @@ class _ClaudeRun:
                         if text:
                             pieces.append(text)
             if pieces:
-                self.answer = "\n".join(pieces).strip()
+                current = "\n".join(pieces).strip()
+                if current.startswith(self.answer):
+                    delta = current[len(self.answer):]
+                else:
+                    delta = current
+                self.answer = current
+                if delta:
+                    self._emit({"type": "brain.text.delta", "text": delta})
             return
         if kind == "result":
             self._set_session(str(message.get("session_id") or ""))
@@ -360,6 +370,23 @@ class _ClaudeRun:
                 self.proc.stdin.close()
         except (OSError, ValueError):
             pass
+
+    def stop_process(self) -> None:
+        self._stopped = True
+        _stop_process(self.proc, own_session=self.own_session)
+
+    def steer(self, text: str) -> bool:
+        content = str(text or "").strip()
+        if not content or self.completed or self._stopped:
+            return False
+        with self._control_lock:
+            return self.transport.send(
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": content},
+                    "parent_tool_use_id": None,
+                }
+            )
 
     def _finish_process(self) -> None:
         self._close_stdin()
@@ -498,6 +525,7 @@ def run_claude_appserver(
     allowed_tools: tuple[str, ...] | list[str] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_session: Callable[[str], None] | None = None,
+    on_run: Callable[[_ClaudeRun], None] | None = None,
 ) -> AgentRunResult:
     started = time.monotonic()
     command = build_claude_appserver_command(
@@ -551,6 +579,11 @@ def run_claude_appserver(
         on_event=on_event,
         on_session=on_session,
     )
+    if on_run is not None:
+        try:
+            on_run(run)
+        except Exception:  # noqa: BLE001
+            pass
     return run.run()
 
 

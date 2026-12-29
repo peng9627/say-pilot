@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
@@ -40,7 +41,7 @@ BRAIN_INSTRUCTIONS = """你是 say-pilot hub 的协调大脑，负责理解用�
 
 工作方式：
 1. 用户说“打开 codex 的 xx 项目继续完成 xx”时，先用 hub_list_projects 找到项目目录，再用 hub_start_task 把任务交给对应 agent。
-2. 多个独立任务可以连续调用 hub_start_task 并行启动；需要结果时用 hub_wait_task 等待（单次最多 120 秒，可以多次调用）或用 hub_task_status 查询。
+2. 多个独立任务可以连续调用 hub_start_task 并行启动。不要为了等待 worker 而长时间阻塞大脑，优先用 hub_task_status 查看状态，并继续处理用户的新消息。
 3. hub_start_task 的 permission 按任务指定 worker 权限档位：request（请求批准，默认；需要审批的提权操作会推送到本地悬浮窗、网页与 Telegram，由用户点击允许或拒绝，超时视为拒绝）、auto-review（帮我批准，由自动评审批准；仅 Codex 支持）、full-access（完全访问）。用户没有特别要求时按任务风险自行选择，默认用 request；不要给 Claude 任务指定 auto-review。
 4. 用户要追加要求时用 hub_send_task_message；要停止时用 hub_cancel_task。
 5. 回复用户时使用简体中文，简洁说明分配了哪些任务、任务 id、当前状态和最终结果；不要复述工具调用细节。
@@ -78,13 +79,91 @@ class HubBrain:
         project: str | None = None,
     ) -> None:
         self.cfg = cfg or HubConfig.load(agent=agent, project=project)
-        self._lock = threading.Lock()
+        self._settings_lock = threading.Lock()
+        self._active_lock = threading.Lock()
+        self._active: dict[str, Any] | None = None
+        self._finished: dict[str, dict[str, Any]] = {}
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._restore_saved_settings()
 
     @property
     def busy(self) -> bool:
-        return self._lock.locked()
+        with self._active_lock:
+            return self._active is not None
+
+    def active_snapshot(self) -> dict[str, Any]:
+        with self._active_lock:
+            active = dict(self._active or {})
+            active.pop("run", None)
+            active.pop("done", None)
+            active.pop("result", None)
+            active.pop("thread", None)
+            return active
+
+    def wait_turn(self, turn_id: str, timeout: float | None = None) -> dict[str, Any]:
+        with self._active_lock:
+            active = self._active if self._active and self._active.get("turn_id") == str(turn_id) else None
+            done = active.get("done") if active else None
+            result = active.get("result") if active else None
+            if active is None:
+                result = getattr(self, "_finished", {}).get(str(turn_id))
+        if done is not None:
+            done.wait(timeout)
+            with self._active_lock:
+                if self._active and self._active.get("turn_id") == str(turn_id):
+                    result = self._active.get("result")
+                else:
+                    result = getattr(self, "_finished", {}).get(str(turn_id), result)
+        return dict(result or {"ok": False, "error": "TURN_NOT_FOUND", "message": "大脑轮次不存在"})
+
+    def stop(self) -> dict[str, Any]:
+        with self._active_lock:
+            active = dict(self._active or {})
+        if not active:
+            return {"ok": True, "stopped": False, "message": "当前没有运行中的大脑轮次。"}
+        with self._active_lock:
+            current = self._active
+            if current is not None and current.get("turn_id") == active.get("turn_id"):
+                if current.get("stop_requested"):
+                    return {"ok": True, "stopped": True, "turn_id": active.get("turn_id", "")}
+                current["stop_requested"] = True
+        run = active.get("run")
+        stopped = False
+        if run is not None:
+            interrupt = getattr(run, "interrupt", None)
+            if callable(interrupt):
+                try:
+                    stopped = bool(interrupt())
+                except Exception:  # noqa: BLE001
+                    stopped = False
+            if not stopped:
+                stop_process = getattr(run, "stop_process", None)
+                if callable(stop_process):
+                    try:
+                        stop_process()
+                        stopped = True
+                    except Exception:  # noqa: BLE001
+                        pass
+        self._notify({"type": "brain.stopped", "turn_id": active.get("turn_id", ""), "source": active.get("source", "")})
+        if run is not None and stopped:
+            def force_stop() -> None:
+                time.sleep(0.8)
+                with self._active_lock:
+                    current = self._active
+                    done = current.get("done") if current is not None else None
+                    if current is None or current.get("turn_id") != active.get("turn_id") or done is None or done.is_set():
+                        return
+                try:
+                    run.stop_process()
+                except Exception:  # noqa: BLE001
+                    return
+
+            threading.Thread(
+                target=force_stop,
+                daemon=True,
+                name="say-pilot-brain-stop-watch",
+            ).start()
+        return {"ok": True, "stopped": stopped, "turn_id": active.get("turn_id", "")}
 
     def _state_path(self) -> Path:
         return brain_state_path(self.cfg.state_dir)
@@ -160,7 +239,7 @@ class HubBrain:
         workspace: Any = None,
         project: Any = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._settings_lock:
             changes: dict[str, Any] = {}
             new_session = False
             if agent is not None:
@@ -232,7 +311,7 @@ class HubBrain:
             return {"ok": True, "settings": saved, "new_session": new_session}
 
     def reset_session(self) -> dict[str, Any]:
-        with self._lock:
+        with self._settings_lock:
             path = self._state_path()
             state = read_json(path)
             state.update({
@@ -291,7 +370,14 @@ class HubBrain:
         })
         return env
 
-    def _run(self, text: str, session_id: str) -> dict[str, Any]:
+    def _run(
+        self,
+        text: str,
+        session_id: str,
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_run: Callable[[Any], None] | None = None,
+    ) -> dict[str, Any]:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
         if self.cfg.agent == "claude" and self.cfg.brain_permission == "auto-review":
             return {
@@ -331,6 +417,8 @@ class HubBrain:
                     own_session=True,
                     brain=True,
                     mcp_env=mcp_env,
+                    on_event=on_event,
+                    on_run=on_run,
                 )
             else:
                 last_file = (
@@ -385,6 +473,8 @@ class HubBrain:
                     own_session=True,
                     brain=True,
                     mcp_env=mcp_env,
+                    on_event=on_event,
+                    on_run=on_run,
                 )
             else:
                 command = build_claude_command(
@@ -443,102 +533,259 @@ class HubBrain:
         except Exception:  # noqa: BLE001 - 云端同步是尽力而为，不影响本地大脑结果
             return
 
-    def ask(self, text: str, *, source: str = "desktop", sync: bool = True) -> dict[str, Any]:
-        content = str(text or "").strip()
-        if not content:
-            return {"ok": False, "error": "EMPTY_TEXT", "message": "内容不能为空"}
-        sync_payload: dict[str, str] | None = None
-        event_payload: dict[str, Any] | None = None
-        with self._lock:
-            session_id, turns, conversation_id = self._load_session()
-            result = self._run(content, session_id)
-            session_reset = False
-            if not result.get("ok") and session_id and _session_lost(result):
-                session_reset = True
-                result = self._run(content, "")
-            if result.get("ok"):
-                new_session = str(result.get("session_id") or session_id)
-                new_turns = 1 if session_reset or not session_id else turns + 1
-                answer = str(result.get("answer") or "")
+    def _complete_active(self, active: dict[str, Any], result: dict[str, Any], session_reset: bool = False) -> dict[str, Any]:
+        content_items = list(active.get("inputs") or [])
+        source = str(active.get("source") or "desktop")
+        session_id = str(active.get("session_id") or "")
+        turns = int(active.get("turns") or 0)
+        conversation_id = "" if session_reset else str(active.get("conversation_id") or "")
+        answer = str(result.get("answer") or "")
+        message = str(result.get("message") or result.get("error") or "处理失败")
+        if result.get("ok"):
+            new_session = str(result.get("session_id") or session_id)
+            new_turns = 1 if session_reset or not session_id else turns + 1
+            for index, user_text in enumerate(content_items):
                 conversation_id = conversations.record_exchange(
                     self.cfg.state_dir,
-                    "" if session_reset else conversation_id,
+                    conversation_id,
                     source=source,
-                    user_text=content,
-                    answer=answer,
+                    user_text=user_text,
+                    answer=answer if index == len(content_items) - 1 else "",
                 )
-                self._save_session(new_session, new_turns, conversation_id)
-                out: dict[str, Any] = {
-                    "ok": True,
-                    "agent": self.cfg.agent,
-                    "project": str(self.cfg.project),
-                    "answer": answer,
-                    "session_id": new_session,
-                    "turns": new_turns,
-                    "conversation_id": conversation_id,
-                    "session_reset": session_reset,
-                    "elapsed_ms": result.get("elapsed_ms", 0),
-                }
-                sync_payload = {
-                    "conversation_id": conversation_id,
-                    "source": source,
-                    "user_text": content,
-                    "answer": answer,
-                }
-                event_payload = {
-                    "type": "exchange",
-                    "source": source,
-                    "user_text": content,
-                    "answer": answer,
-                    "error": "",
-                    "conversation_id": conversation_id,
-                    "at": now(),
-                }
-            else:
-                message = str(result.get("message") or result.get("error") or "处理失败")
+            self._save_session(new_session, new_turns, conversation_id)
+            out: dict[str, Any] = {
+                "ok": True,
+                "agent": self.cfg.agent,
+                "project": str(self.cfg.project),
+                "answer": answer,
+                "session_id": new_session,
+                "turns": new_turns,
+                "conversation_id": conversation_id,
+                "session_reset": session_reset,
+                "elapsed_ms": result.get("elapsed_ms", 0),
+            }
+            sync_payload = {
+                "conversation_id": conversation_id,
+                "source": source,
+                "user_text": "\n".join(content_items),
+                "answer": answer,
+            }
+            event_payload = {
+                "type": "exchange",
+                "source": source,
+                "user_text": "\n".join(content_items),
+                "answer": answer,
+                "error": "",
+                "conversation_id": conversation_id,
+                "at": now(),
+            }
+        else:
+            recorded_id = ""
+            for index, user_text in enumerate(content_items):
                 recorded_id = conversations.record_exchange(
                     self.cfg.state_dir,
                     conversation_id,
                     source=source,
-                    user_text=content,
-                    error=message,
+                    user_text=user_text,
+                    error=message if index == len(content_items) - 1 else "",
                 )
-                if recorded_id and recorded_id != conversation_id:
-                    conversation_id = recorded_id
-                    self._save_session(session_id, turns, conversation_id)
-                out = {
-                    "ok": False,
-                    "agent": self.cfg.agent,
-                    "project": str(self.cfg.project),
-                    "error": result.get("error", "BRAIN_FAILED"),
-                    "message": result.get("message", ""),
-                    "conversation_id": conversation_id,
-                    "session_reset": session_reset,
-                    "elapsed_ms": result.get("elapsed_ms", 0),
-                }
-                for key in ("exit_code", "stderr_tail"):
-                    if result.get(key) not in (None, ""):
-                        out[key] = result[key]
-                sync_payload = {
-                    "conversation_id": conversation_id,
-                    "source": source,
-                    "user_text": content,
-                    "error": message,
-                }
-                event_payload = {
-                    "type": "exchange",
-                    "source": source,
-                    "user_text": content,
-                    "answer": "",
-                    "error": message,
-                    "conversation_id": conversation_id,
-                    "at": now(),
-                }
-        if event_payload is not None:
-            self._notify(event_payload)
-        if sync and sync_payload is not None:
+                conversation_id = recorded_id or conversation_id
+            if recorded_id:
+                self._save_session(session_id, turns, conversation_id)
+            out = {
+                "ok": False,
+                "agent": self.cfg.agent,
+                "project": str(self.cfg.project),
+                "error": result.get("error", "BRAIN_FAILED"),
+                "message": message,
+                "conversation_id": conversation_id,
+                "session_reset": session_reset,
+                "elapsed_ms": result.get("elapsed_ms", 0),
+            }
+            for key in ("exit_code", "stderr_tail"):
+                if result.get(key) not in (None, ""):
+                    out[key] = result[key]
+            sync_payload = {
+                "conversation_id": conversation_id,
+                "source": source,
+                "user_text": "\n".join(content_items),
+                "error": message,
+            }
+            event_payload = {
+                "type": "exchange",
+                "source": source,
+                "user_text": "\n".join(content_items),
+                "answer": "",
+                "error": message,
+                "conversation_id": conversation_id,
+                "at": now(),
+            }
+        self._notify({
+            "type": "brain.turn.completed",
+            "turn_id": active.get("turn_id", ""),
+            "source": source,
+            "client_id": active.get("client_id", ""),
+            "ok": bool(out.get("ok")),
+            "answer": answer,
+            "error": out.get("message", "") if not out.get("ok") else "",
+            "conversation_id": conversation_id,
+        })
+        self._notify(event_payload)
+        with self._active_lock:
+            active["result"] = out
+            active["done"].set()
+            turn_id = str(active.get("turn_id") or "")
+            if turn_id:
+                self._finished[turn_id] = out
+                if len(self._finished) > 100:
+                    for old_id in list(self._finished)[: len(self._finished) - 100]:
+                        self._finished.pop(old_id, None)
+            if self._active is active:
+                self._active = None
+        if active.get("sync", True):
             self._sync_exchange(**sync_payload)
         return out
+
+    def _execute_active(self, active: dict[str, Any]) -> None:
+        session_id = str(active.get("session_id") or "")
+
+        def emit(event: dict[str, Any]) -> None:
+            payload = dict(event)
+            payload.setdefault("turn_id", active.get("turn_id", ""))
+            payload.setdefault("source", active.get("source", ""))
+            payload.setdefault("client_id", active.get("client_id", ""))
+            if payload.get("type") == "brain.text.delta":
+                with self._active_lock:
+                    if self._active is active:
+                        active["stream_text"] = str(active.get("stream_text") or "") + str(payload.get("text") or "")
+            self._notify(payload)
+
+        def on_run(run: Any) -> None:
+            with self._active_lock:
+                active["run"] = run
+                pending = list(active.get("pending_steers") or [])
+                active["pending_steers"] = []
+            for item in pending:
+                try:
+                    if not run.steer(item):
+                        with self._active_lock:
+                            active.setdefault("fallback_steers", []).append(item)
+                except Exception:  # noqa: BLE001
+                    with self._active_lock:
+                        active.setdefault("fallback_steers", []).append(item)
+
+        result = self._run(str(active["inputs"][0]), session_id, on_event=emit, on_run=on_run)
+        session_reset = False
+        if not result.get("ok") and session_id and _session_lost(result):
+            session_reset = True
+            result = self._run(str(active["inputs"][0]), "", on_event=emit, on_run=on_run)
+        if active.get("stop_requested"):
+            result = dict(result)
+            result["ok"] = False
+            result["error"] = "BRAIN_STOPPED"
+            result["message"] = "已停止当前大脑轮次"
+        self._complete_active(active, result, session_reset)
+        fallback = [
+            str(item).strip()
+            for item in active.get("fallback_steers") or []
+            if str(item).strip()
+        ]
+        if fallback and not active.get("stop_requested"):
+            self.ask(
+                "\n".join(fallback),
+                source=str(active.get("source") or "desktop"),
+                sync=bool(active.get("sync", True)),
+                async_mode=True,
+                client_id=str(active.get("client_id") or ""),
+            )
+
+    def ask(
+        self,
+        text: str,
+        *,
+        source: str = "desktop",
+        sync: bool = True,
+        async_mode: bool = False,
+        client_id: str = "",
+    ) -> dict[str, Any]:
+        content = str(text or "").strip()
+        if not content:
+            return {"ok": False, "error": "EMPTY_TEXT", "message": "内容不能为空"}
+        with self._active_lock:
+            active = self._active
+            if active is not None:
+                run = active.get("run")
+                steered = False
+                if run is not None:
+                    try:
+                        steered = bool(run.steer(content))
+                    except Exception:  # noqa: BLE001
+                        steered = False
+                else:
+                    active.setdefault("pending_steers", []).append(content)
+                    steered = True
+                if steered:
+                    active.setdefault("inputs", []).append(content)
+                else:
+                    active.setdefault("fallback_steers", []).append(content)
+                self._notify({
+                    "type": "brain.steer",
+                    "turn_id": active.get("turn_id", ""),
+                    "source": source,
+                    "text": content,
+                    "client_id": client_id or active.get("client_id", ""),
+                    "accepted": True,
+                    "sent": steered,
+                })
+                return {
+                    "ok": True,
+                    "accepted": True,
+                    "steered": steered,
+                    "running": True,
+                    "turn_id": active.get("turn_id", ""),
+                    "conversation_id": active.get("conversation_id", ""),
+                }
+            session_id, turns, conversation_id = self._load_session()
+            turn_id = "t" + secrets.token_hex(10)
+            active = {
+                "turn_id": turn_id,
+                "source": source,
+                "client_id": client_id,
+                "inputs": [content],
+                "session_id": session_id,
+                "turns": turns,
+                "conversation_id": conversation_id,
+                "sync": sync,
+                "pending_steers": [],
+                "fallback_steers": [],
+                "stream_text": "",
+                "done": threading.Event(),
+                "started_at": time.time(),
+            }
+            self._active = active
+            self._finished = getattr(self, "_finished", {})
+            self._notify({
+                "type": "brain.turn.started",
+                "turn_id": turn_id,
+                "source": source,
+                "client_id": client_id,
+                "text": content,
+            })
+        thread = threading.Thread(target=self._execute_active, args=(active,), daemon=True, name="say-pilot-brain-turn")
+        active["thread"] = thread
+        thread.start()
+        if async_mode:
+            return {
+                "ok": True,
+                "accepted": True,
+                "running": True,
+                "turn_id": turn_id,
+                "conversation_id": conversation_id,
+                "agent": self.cfg.agent,
+                "project": str(self.cfg.project),
+            }
+        active["done"].wait()
+        return self.wait_turn(turn_id)
 
 
 __all__ = ["BRAIN_INSTRUCTIONS", "HubBrain"]

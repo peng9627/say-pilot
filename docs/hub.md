@@ -84,7 +84,9 @@ SAY_PILOT_HUB_CLOUD_TOKEN = "和 Worker 的 CENTER_AGENT_TOKEN 相同"
 say-pilot-hub            # 等价于 say-pilot-hub widget
 ```
 
-悬浮窗支持开始 / 暂停连续语音聆听并显示转写与回复，默认朗读回复；来自网页、Telegram 和命令行的新往来也会实时显示在悬浮窗里。点底部“历史”会打开本地历史会话窗口，可按来源查看全部会话并删除（删除会同时同步到云端）。`widget` 会自动启动已经配置好的网页与 Telegram 入口，可用 `--no-web`、`--no-telegram` 分别关闭，也可用 `--agent`、`--project` 临时覆盖默认大脑与项目。
+悬浮窗支持开始 / 暂停连续语音聆听并显示转写与回复，默认朗读回复；来自网页、Telegram 和命令行的新往来也会实时显示在悬浮窗里。点底部“历史”会打开本地历史会话窗口，可按来源查看全部会话并删除（删除会同时同步到云端）。悬浮窗内的“本地网页”区域可以随时打开或关闭本地网页服务；打开后会显示实际访问地址，并可点“打开浏览器”直接访问，关闭后立即停止监听。未配置 `SAY_PILOT_HUB_WEB_USERS` 时会提示缺少网页登录账号。
+
+没有配置云端入口且已配置网页账号时，`widget` 会像以前一样自动启动本地网页；配置了云端入口时，本地网页默认关闭，可随时从悬浮窗打开，云端入口仍由底部“云端网页”按钮打开。`--no-web`、`--no-telegram` 可分别隐藏本地网页控制区并关闭本地 Telegram 入口，也可用 `--agent`、`--project` 临时覆盖默认大脑与项目。
 
 ### 网页与 Telegram
 
@@ -109,7 +111,7 @@ Telegram 只有白名单用户的私聊消息会被处理（群聊消息直接�
 
 桌面悬浮窗、命令行和语音的大脑对话会通过 `HubBrain` 同步到 Worker 的 `conversations`，因此网页聊天列表能看到全部来源：本地语音 / 网页 / Telegram / 命令行。三端共用同一个大脑上下文：无论从哪一端发送，后续在另一端继续发消息都会沿用它；桌面端、网页和 Telegram 里的新往来也会实时出现在另外两端。网络异常时本机会把未送达的往来和删除请求写入状态目录，恢复连接后自动重试。
 
-本机的 `say-pilot-hub web`、`say-pilot-hub telegram`、`say-pilot-hub serve` 仍保留作为调试入口；当配置了 `SAY_PILOT_HUB_CLOUD_URL` 和 `SAY_PILOT_HUB_CLOUD_TOKEN` 时，`widget`/`serve` 会优先启动 CloudRelay，不再启动本机 Telegram 长轮询，避免和 Cloudflare webhook 冲突。
+本机的 `say-pilot-hub web`、`say-pilot-hub telegram`、`say-pilot-hub serve` 仍保留作为调试入口；当配置了 `SAY_PILOT_HUB_CLOUD_URL` 和 `SAY_PILOT_HUB_CLOUD_TOKEN` 时，`widget`/`serve` 会优先启动 CloudRelay，不再启动本机 Telegram 长轮询，避免和 Cloudflare webhook 冲突。此时仍可在 `widget` 悬浮窗按需打开本地网页；`serve` 不提供悬浮窗开关。
 
 ### Cloudflare Worker 部署
 

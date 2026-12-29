@@ -1,0 +1,103 @@
+# SayPilot 用户配置示例
+#
+# 文件名应为 say-pilot.conf，默认位置是：
+#   macOS / Linux：~/.config/say-pilot/say-pilot.conf
+#   Windows：%APPDATA%\say-pilot\say-pilot.conf
+# 也可以用 SAY_PILOT_CONFIG 指定其他文件。
+#
+# 文件使用 TOML 顶层键值语法，所有值都写成字符串。
+# 优先级从高到低是：调用参数 → 同名环境变量 → 本文件 → 程序默认值。
+# 空字符串表示使用程序的动态默认值或关闭可选功能。
+# 配置包含密钥时，请限制文件权限：chmod 600 ~/.config/say-pilot/say-pilot.conf
+
+# ---------- 语音转写（STT） ----------
+# 转写提供方。auto 会优先使用当前系统的原生识别，失败后回退到 API。
+SAY_PILOT_STT_PROVIDER = "auto"
+# OpenAI 兼容转写服务的根地址，请不要写 /audio/transcriptions。
+SAY_PILOT_STT_BASE_URL = "http://127.0.0.1:8178/v1"
+# 云端或第三方转写服务的 API 密钥。本地服务通常留空。
+SAY_PILOT_STT_API_KEY = ""
+# 转写服务使用的模型名称。
+SAY_PILOT_STT_MODEL = "whisper-1"
+# 语言代码，例如 zh 或 en。留空时由服务自动识别。
+SAY_PILOT_STT_LANGUAGE = ""
+
+# ---------- 文本朗读（TTS） ----------
+# system 使用 macOS say 或 Windows System.Speech，api 使用兼容接口，
+# auto 优先 system，只有在播放前失败时才回退到 api。
+SAY_PILOT_TTS_PROVIDER = "system"
+# 系统朗读音色。留空使用操作系统默认音色。
+SAY_PILOT_TTS_VOICE = ""
+# API 朗读音色。留空时使用服务默认的 alloy。
+SAY_PILOT_TTS_API_VOICE = ""
+# OpenAI 兼容语音服务的根地址，请不要写 /audio/speech。
+SAY_PILOT_TTS_BASE_URL = "https://api.openai.com/v1"
+# API 朗读服务使用的模型名称。
+SAY_PILOT_TTS_MODEL = "tts-1"
+# 云端或第三方朗读服务的 API 密钥。本地服务通常留空。
+SAY_PILOT_TTS_API_KEY = ""
+
+# ---------- 连续语音 ----------
+# 是否在自动语音消息末尾提示宿主调用 voice_speak。可填 on 或 off。
+SAY_PILOT_VOICE_REPLY_HINT = "on"
+# macOS / Windows 全双工语音开关。auto 或 on 启用，off 使用旧录音链路。
+SAY_PILOT_VOICE_FULL_DUPLEX = "auto"
+
+# ---------- 独立 Hub ----------
+# 默认大脑 agent，只能是 codex 或 claude。
+SAY_PILOT_HUB_AGENT = "codex"
+# 大脑模型名称。留空使用 Codex 或 Claude CLI 的默认模型。
+SAY_PILOT_HUB_BRAIN_MODEL = ""
+# 工作区根目录。留空时使用 ~/IdeaProjects，不存在则使用用户目录。
+SAY_PILOT_HUB_WORKSPACE = ""
+# 默认项目路径或项目名。留空时等于工作区，相对路径按工作区解析。
+SAY_PILOT_HUB_PROJECT = ""
+# Hub 状态目录。留空时使用配置文件同级的 hub/ 目录。
+SAY_PILOT_HUB_STATE_DIR = ""
+# Codex CLI 路径。留空时从 PATH 自动探测。
+SAY_PILOT_HUB_CODEX_BIN = ""
+# Claude CLI 路径。留空时自动探测 Claude 桌面应用内置 CLI。
+SAY_PILOT_HUB_CLAUDE_BIN = ""
+# 旧任务缺少权限档位时使用的 Codex 沙箱。
+# 可选值：read-only、workspace-write、danger-full-access。
+SAY_PILOT_HUB_CODEX_SANDBOX = "workspace-write"
+# 旧任务缺少权限档位时使用的 Claude 权限模式。
+# 可选值：auto、acceptEdits、bypassPermissions、manual、dontAsk、plan。
+SAY_PILOT_HUB_CLAUDE_PERMISSION_MODE = "auto"
+# 大脑权限档位。request 请求批准，auto-review 自动评审（仅 Codex），
+# full-access 完全访问。默认使用最保守的 request。
+SAY_PILOT_HUB_BRAIN_PERMISSION = "request"
+# 同时运行的任务数量，范围为 1 到 16。
+SAY_PILOT_HUB_MAX_CONCURRENT = "4"
+# 大脑单次回复超时，单位是秒，范围为 5 到 7200。
+SAY_PILOT_HUB_BRAIN_TIMEOUT = "600"
+# 交互审批等待超时，单位是秒，范围为 5 到 86400，超时按拒绝处理。
+SAY_PILOT_HUB_APPROVAL_TIMEOUT = "600"
+# 本机唯一标识。留空时使用规范化后的主机名。
+SAY_PILOT_HUB_HOST_ID = ""
+# 网页和 Telegram 显示的本机名称。留空时使用主机名。
+SAY_PILOT_HUB_HOST_NAME = ""
+
+# ---------- Hub 云端入口 ----------
+# Cloudflare Worker 地址。留空时不启用云端入口。
+SAY_PILOT_HUB_CLOUD_URL = ""
+# Cloudflare Worker 的 Bearer token。不要提交到仓库。
+SAY_PILOT_HUB_CLOUD_TOKEN = ""
+
+# ---------- Hub 本地网页 ----------
+# 本地网页监听地址。默认只允许本机访问。
+SAY_PILOT_HUB_WEB_HOST = "127.0.0.1"
+# 本地网页监听端口。Open App 后可在悬浮窗内按需打开或关闭本地网页。
+SAY_PILOT_HUB_WEB_PORT = "8765"
+# 登录账号，格式为 用户名:密码，多个账号用逗号分隔。留空则不启用网页。
+SAY_PILOT_HUB_WEB_USERS = ""
+# 登录 Cookie 签名密钥。留空时每次启动生成临时密钥。
+SAY_PILOT_HUB_WEB_SECRET = ""
+
+# ---------- Hub Telegram ----------
+# Telegram Bot token。留空则不启用 Telegram。
+SAY_PILOT_HUB_TELEGRAM_TOKEN = ""
+# 允许访问的数字用户 ID，多个用逗号或空格分隔。启用 Telegram 时必填。
+SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS = ""
+# Telegram API 的 HTTP 或 HTTPS 代理。直连时留空。
+SAY_PILOT_HUB_TELEGRAM_PROXY = ""

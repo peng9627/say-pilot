@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import queue
 import threading
 import time
 import urllib.error
@@ -52,6 +53,9 @@ class CloudClient:
 
     def result(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.post("/agent/result", payload, timeout=30.0)
+
+    def stop(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.post("/agent/stop", payload, timeout=15.0)
 
     def exchange(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.post("/agent/exchange", payload, timeout=10.0)
@@ -271,6 +275,13 @@ class CloudRelay:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._worker: threading.Thread | None = None
+        self._workers: dict[str, threading.Thread] = {}
+        self._recent_jobs: dict[str, float] = {}
+        self._job_order: list[str] = []
+        self._completed_jobs: set[str] = set()
+        self._result_condition = threading.Condition()
+        self._progress_queue: queue.Queue[dict[str, Any] | None] | None = None
+        self._progress_thread: threading.Thread | None = None
         self._current_job_id = ""
         self._deferred_jobs: list[dict[str, Any]] = []
         self._imported = False
@@ -278,10 +289,50 @@ class CloudRelay:
         self._last_outbox_attempt = 0.0
         self._last_delete_attempt = 0.0
         self._projects_cache: tuple[str, float, list[str]] | None = None
+        add_listener = getattr(self.hub, "add_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_hub_event)
+
+    def _on_hub_event(self, event: dict[str, Any]) -> None:
+        client_id = str(event.get("client_id") or "")
+        if not client_id:
+            return
+        if str(event.get("type") or "") != "brain.text.delta":
+            return
+        progress_queue = self._progress_queue
+        if progress_queue is None:
+            return
+        try:
+            progress_queue.put_nowait({
+                "job_id": client_id,
+                "progress": {"text": str(event.get("text") or ""), "turn_id": event.get("turn_id", "")},
+            })
+        except queue.Full:
+            return
+
+    def _progress_loop(self) -> None:
+        progress_queue = self._progress_queue
+        if progress_queue is None:
+            return
+        while True:
+            payload = progress_queue.get()
+            if payload is None:
+                return
+            try:
+                self.client.result(payload)
+            except Exception:  # noqa: BLE001
+                continue
 
     def start(self) -> threading.Thread:
         if self._thread and self._thread.is_alive():
             return self._thread
+        self._progress_queue = queue.Queue(maxsize=400)
+        self._progress_thread = threading.Thread(
+            target=self._progress_loop,
+            name="say-pilot-cloud-progress",
+            daemon=True,
+        )
+        self._progress_thread.start()
         self._thread = threading.Thread(target=self._run, name="say-pilot-cloud-relay", daemon=True)
         self._thread.start()
         return self._thread
@@ -290,6 +341,14 @@ class CloudRelay:
         self._stop.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+        progress_queue = self._progress_queue
+        if progress_queue is not None:
+            progress_queue.put(None)
+        progress_thread = self._progress_thread
+        self._progress_thread = None
+        self._progress_queue = None
+        if progress_thread is not None and progress_thread.is_alive():
+            progress_thread.join(timeout=1.0)
 
     def _hub_cfg(self) -> HubConfig:
         current = getattr(self.hub, "cfg", None)
@@ -334,26 +393,44 @@ class CloudRelay:
         }
 
     def _worker_alive(self) -> bool:
-        return bool(self._worker is not None and self._worker.is_alive())
+        self._reap_workers()
+        return bool(self._workers) or bool(self._worker is not None and self._worker.is_alive())
 
     def _held_job_ids(self) -> list[str]:
         ids: list[str] = []
-        if self._worker_alive() and self._current_job_id:
-            ids.append(self._current_job_id)
+        self._reap_workers()
+        ids.extend(job_id for job_id, worker in self._workers.items() if worker.is_alive())
         ids.extend(
             str(job.get("id") or "")
             for job in self._deferred_jobs
             if str(job.get("id") or "")
         )
-        return ids
+        now = time.monotonic()
+        for job_id, expires_at in list(self._recent_jobs.items()):
+            if expires_at <= now:
+                self._recent_jobs.pop(job_id, None)
+                continue
+            ids.append(job_id)
+        return list(dict.fromkeys(ids))
 
     def _reap_worker(self) -> None:
-        worker = self._worker
-        if worker is None or worker.is_alive():
+        self._reap_workers()
+        if self._worker is not None and self._worker.is_alive():
             return
-        worker.join(timeout=0)
         self._worker = None
         self._current_job_id = ""
+        for job_id, worker in self._workers.items():
+            if worker.is_alive():
+                self._worker = worker
+                self._current_job_id = job_id
+                return
+
+    def _reap_workers(self) -> None:
+        for job_id, worker in list(self._workers.items()):
+            if worker.is_alive():
+                continue
+            worker.join(timeout=0)
+            self._workers.pop(job_id, None)
 
     def _start_job(self, job: dict[str, Any]) -> None:
         worker = threading.Thread(
@@ -362,8 +439,15 @@ class CloudRelay:
             name="say-pilot-cloud-job",
             daemon=True,
         )
-        self._worker = worker
-        self._current_job_id = str(job.get("id") or "")
+        job_id = str(job.get("id") or "")
+        if not job_id:
+            return
+        with self._result_condition:
+            self._job_order.append(job_id)
+        self._workers[job_id] = worker
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = worker
+            self._current_job_id = job_id
         worker.start()
 
     def _import_once(self) -> None:
@@ -390,28 +474,61 @@ class CloudRelay:
 
     def _handle_job(self, job: dict[str, Any]) -> None:
         job_id = str(job.get("id") or "")
+        try:
+            self._process_job(job)
+        finally:
+            if job_id:
+                self._recent_jobs[job_id] = time.monotonic() + 2.0
+                with self._result_condition:
+                    self._completed_jobs.add(job_id)
+                    while self._job_order and self._job_order[0] in self._completed_jobs:
+                        self._job_order.pop(0)
+                    self._result_condition.notify_all()
+
+    def _send_job_result(
+        self,
+        job_id: str,
+        payload: dict[str, Any],
+        *,
+        ordered: bool = True,
+    ) -> None:
+        if ordered:
+            with self._result_condition:
+                if job_id in self._job_order:
+                    index = self._job_order.index(job_id)
+                    predecessors = list(self._job_order[:index])
+                    deadline = time.monotonic() + 30.0
+                    while any(item not in self._completed_jobs for item in predecessors):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._result_condition.wait(timeout=min(0.5, remaining))
+        self.client.result(payload)
+
+    def _process_job(self, job: dict[str, Any]) -> None:
+        job_id = str(job.get("id") or "")
         if not job_id:
             return
         kind = str(job.get("kind") or "")
         if kind == "reset":
             try:
                 self.hub.reset_session()
-                self.client.result({"job_id": job_id, "ok": True, "message": "已开启新对话。"})
+                self._send_job_result(job_id, {"job_id": job_id, "ok": True, "message": "已开启新对话。"})
             except Exception as exc:  # noqa: BLE001
-                self.client.result({"job_id": job_id, "ok": False, "error": type(exc).__name__, "message": str(exc)})
+                self._send_job_result(job_id, {"job_id": job_id, "ok": False, "error": type(exc).__name__, "message": str(exc)})
             return
         if kind == "delete":
             conversation_id = str(job.get("conversation_id") or "")
             try:
                 deleted = conversations.delete_conversation(self.cfg.state_dir, conversation_id)
-                self.client.result({
+                self._send_job_result(job_id, {
                     "job_id": job_id,
                     "ok": True,
                     "deleted": bool(deleted),
                     "message": "会话已删除。" if deleted else "本机没有这个会话，已完成同步。",
                 })
             except Exception as exc:  # noqa: BLE001
-                self.client.result({
+                self._send_job_result(job_id, {
                     "job_id": job_id,
                     "ok": False,
                     "error": type(exc).__name__,
@@ -421,7 +538,7 @@ class CloudRelay:
         if kind == "settings":
             apply_settings = getattr(self.hub, "apply_settings", None)
             if not callable(apply_settings):
-                self.client.result({
+                self._send_job_result(job_id, {
                     "job_id": job_id,
                     "ok": False,
                     "error": "SETTINGS_UNSUPPORTED",
@@ -438,7 +555,7 @@ class CloudRelay:
                 applied = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
             ok = bool(applied.get("ok"))
             settings = applied.get("settings") if isinstance(applied.get("settings"), dict) else {}
-            self.client.result({
+            self._send_job_result(job_id, {
                 "job_id": job_id,
                 "ok": ok,
                 "error": "" if ok else str(applied.get("error") or "SETTINGS_FAILED"),
@@ -447,15 +564,58 @@ class CloudRelay:
                 "new_session": bool(applied.get("new_session")),
             })
             return
+        if kind == "stop":
+            stop = getattr(self.hub, "stop", None)
+            try:
+                result = stop() if callable(stop) else {
+                    "ok": False,
+                    "error": "STOP_UNSUPPORTED",
+                    "message": "当前大脑不支持停止。",
+                }
+            except Exception as exc:  # noqa: BLE001
+                result = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+            payload = dict(result) if isinstance(result, dict) else {"ok": True}
+            payload["job_id"] = job_id
+            self._send_job_result(job_id, payload, ordered=False)
+            return
         try:
-            result = self.hub.ask(
-                str(job.get("text") or ""),
-                source=str(job.get("source") or "web"),
-                sync=False,
-            )
+            try:
+                result = self.hub.ask(
+                    str(job.get("text") or ""),
+                    source=str(job.get("source") or "web"),
+                    sync=False,
+                    async_mode=True,
+                    client_id=job_id,
+                )
+            except TypeError:
+                result = self.hub.ask(
+                    str(job.get("text") or ""),
+                    source=str(job.get("source") or "web"),
+                    sync=False,
+                )
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
-        self.client.result({
+        if result.get("steered"):
+            self._send_job_result(
+                job_id,
+                {"job_id": job_id, "ok": True, "steered": True, "turn_id": result.get("turn_id", "")},
+                ordered=False,
+            )
+            return
+        if result.get("running") and result.get("turn_id"):
+            wait_turn = getattr(self.hub, "wait_turn", None)
+            if callable(wait_turn):
+                final = wait_turn(str(result.get("turn_id")))
+                self._send_job_result(job_id, {
+                    "job_id": job_id,
+                    "ok": bool(final.get("ok")),
+                    "answer": str(final.get("answer") or ""),
+                    "error": str(final.get("error") or ""),
+                    "message": str(final.get("message") or ""),
+                    "conversation_id": str(final.get("conversation_id") or ""),
+                })
+                return
+        self._send_job_result(job_id, {
             "job_id": job_id,
             "ok": bool(result.get("ok")),
             "answer": str(result.get("answer") or ""),
@@ -530,7 +690,7 @@ class CloudRelay:
                         )
                 job = response.get("job")
                 if job:
-                    self._deferred_jobs.append(job)
+                    self._start_job(job)
                 self._reap_worker()
                 if self._worker is None and self._deferred_jobs:
                     self._start_job(self._deferred_jobs.pop(0))

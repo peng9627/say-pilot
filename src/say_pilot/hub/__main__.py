@@ -169,6 +169,7 @@ def command_serve(args: argparse.Namespace) -> dict[str, Any]:
 def command_widget(args: argparse.Namespace) -> dict[str, Any]:
     import webbrowser
 
+    from .local_web import LocalWebService
     from .widget import HubWidget
 
     cfg = _load_cfg(args)
@@ -177,6 +178,7 @@ def command_widget(args: argparse.Namespace) -> dict[str, Any]:
     errors: list[dict[str, str]] = []
     web_url = ""
     use_cloud = _cloud_ready(cfg)
+    local_web = None if args.no_web else LocalWebService(hub)
     if use_cloud:
         try:
             relay = _start_cloud(cfg, hub)
@@ -188,11 +190,9 @@ def command_widget(args: argparse.Namespace) -> dict[str, Any]:
                 "error": type(exc).__name__,
                 "message": str(exc),
             })
-    elif not args.no_web and cfg.web_users:
+    if local_web is not None and not use_cloud and local_web.configured:
         try:
-            web = _start_web(cfg, hub, host=None, port=None)
-            servers.append(("web", web))
-            web_url = web.url
+            web_url = local_web.start()
         except (OSError, ConfigError) as exc:
             errors.append({"service": "web", "error": type(exc).__name__, "message": str(exc)})
     if not use_cloud and not args.no_telegram and cfg.telegram_token:
@@ -205,7 +205,10 @@ def command_widget(args: argparse.Namespace) -> dict[str, Any]:
                 "error": type(exc).__name__,
                 "message": str(exc),
             })
-    on_open_web = (lambda: webbrowser.open(web_url)) if web_url else None
+    cloud_web_url = web_url if use_cloud else ""
+    on_open_web = (
+        (lambda: webbrowser.open(cloud_web_url)) if cloud_web_url else None
+    )
     try:
         widget = HubWidget(
             hub,
@@ -214,9 +217,16 @@ def command_widget(args: argparse.Namespace) -> dict[str, Any]:
             language=args.language,
             speak_reply=args.speak,
             on_open_web=on_open_web,
+            open_web_label="云端网页",
+            local_web=local_web,
         )
         widget.run()
     finally:
+        if local_web is not None:
+            try:
+                local_web.stop()
+            except Exception:  # noqa: BLE001 - 退出时尽力释放监听端口
+                pass
         for name, server in servers:
             try:
                 server.stop()
@@ -230,6 +240,7 @@ def command_widget(args: argparse.Namespace) -> dict[str, Any]:
         "agent": cfg.agent,
         "project": str(cfg.project),
         "web": web_url or None,
+        "local_web": bool(local_web and local_web.running),
         "cloud": any(name == "cloud" for name, _ in servers),
         "services": errors,
     }

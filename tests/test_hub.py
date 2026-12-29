@@ -499,6 +499,61 @@ def test_brain_codex_uses_mcp_and_resumes_session(tmp_path, monkeypatch, fake_cl
     assert state["session_id"] == ""
 
 
+def test_brain_async_steers_stream_and_stops_only_current_turn(tmp_path, fake_clis):
+    import threading
+
+    cfg = _make_cfg(tmp_path, fake_clis)
+    brain = HubBrain(cfg)
+    events = []
+    started = threading.Event()
+    release = threading.Event()
+    holder = {}
+
+    class FakeRun:
+        def __init__(self):
+            self.steers = []
+            self.interrupted = False
+
+        def steer(self, text):
+            self.steers.append(text)
+            return True
+
+        def interrupt(self):
+            self.interrupted = True
+            release.set()
+            return True
+
+    def fake_run(text, session_id, *, on_event=None, on_run=None):
+        run = FakeRun()
+        holder["run"] = run
+        if on_run:
+            on_run(run)
+        started.set()
+        if on_event:
+            on_event({"type": "brain.text.delta", "text": "流式片段"})
+        release.wait(3.0)
+        return {"ok": True, "answer": "完整答复", "session_id": "sid", "elapsed_ms": 1}
+
+    brain._run = fake_run
+    brain.add_listener(events.append)
+    first = brain.ask("第一条", source="web", sync=False, async_mode=True, client_id="job-1")
+    assert first["running"] is True
+    assert started.wait(2.0)
+
+    second = brain.ask("补充要求", source="web", sync=False, async_mode=True, client_id="job-2")
+    assert second["steered"] is True
+    assert holder["run"].steers == ["补充要求"]
+
+    stopped = brain.stop()
+    assert stopped["stopped"] is True
+    final = brain.wait_turn(first["turn_id"], timeout=3.0)
+    assert final["error"] == "BRAIN_STOPPED"
+    assert holder["run"].interrupted is True
+    assert any(event["type"] == "brain.text.delta" and event["text"] == "流式片段" for event in events)
+    assert sum(event["type"] == "brain.stopped" for event in events) == 1
+    assert sum(event["type"] == "brain.turn.completed" for event in events) == 1
+
+
 def test_brain_claude_uses_mcp_json_and_allowed_tools(tmp_path, monkeypatch, fake_clis):
     cfg = _make_cfg(tmp_path, fake_clis, agent="claude")
     log_path = tmp_path / "agent.log"
@@ -1432,6 +1487,7 @@ def test_cloud_relay_handles_ask_and_reset(tmp_path):
         def __init__(self):
             self.calls = []
             self.reset_count = 0
+            self.stop_count = 0
 
         def ask(self, text, *, source="desktop", sync=True):
             self.calls.append((text, source, sync))
@@ -1440,6 +1496,10 @@ def test_cloud_relay_handles_ask_and_reset(tmp_path):
         def reset_session(self):
             self.reset_count += 1
             return {"ok": True}
+
+        def stop(self):
+            self.stop_count += 1
+            return {"ok": True, "stopped": True, "turn_id": "turn-1"}
 
     class FakeClient:
         def __init__(self):
@@ -1470,6 +1530,15 @@ def test_cloud_relay_handles_ask_and_reset(tmp_path):
     relay._handle_job({"id": "j2", "kind": "reset"})
     assert hub.reset_count == 1
     assert relay.client.results[-1] == {"job_id": "j2", "ok": True, "message": "已开启新对话。"}
+
+    relay._handle_job({"id": "j3", "kind": "stop"})
+    assert hub.stop_count == 1
+    assert relay.client.results[-1] == {
+        "job_id": "j3",
+        "ok": True,
+        "stopped": True,
+        "turn_id": "turn-1",
+    }
 
 
 def test_cloud_relay_keeps_heartbeat_while_ask_runs(tmp_path):
