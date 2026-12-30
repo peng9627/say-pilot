@@ -126,8 +126,22 @@ def _stage_app() -> None:
     if STAGING_DIR.exists():
         shutil.rmtree(STAGING_DIR)
     STAGING_DIR.mkdir(parents=True)
-    for name in ("index.html", "styles.css", "app.js"):
+    for name in ("index.html", "styles.css", "app.js", "tray-icon.svg"):
         shutil.copy2(ROOT / "desktop-ui" / name, STAGING_DIR / name)
+    sips = shutil.which("sips")
+    if sips:
+        _run(
+            [
+                sips,
+                "-s",
+                "format",
+                "png",
+                str(STAGING_DIR / "tray-icon.svg"),
+                "--out",
+                str(STAGING_DIR / "tray-icon.png"),
+            ],
+            cwd=ROOT,
+        )
     for name in ("main.js", "preload.js"):
         shutil.copy2(ELECTRON_DIR / name, STAGING_DIR / name)
     runtime_package = {

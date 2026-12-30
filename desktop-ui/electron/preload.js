@@ -18,4 +18,16 @@ contextBridge.exposeInMainWorld('__SAY_PILOT__', {
       ipcRenderer.removeListener('bridge-event', listener);
     };
   },
+  onWindowCommand: function (callback) {
+    if (typeof callback !== 'function') {
+      return function () {};
+    }
+    const listener = function (_event, command) {
+      callback(command);
+    };
+    ipcRenderer.on('window-command', listener);
+    return function () {
+      ipcRenderer.removeListener('window-command', listener);
+    };
+  },
 });

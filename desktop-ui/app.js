@@ -5,11 +5,14 @@
     sessions: new Map(),
     selectedKey: "",
     detailOpen: false,
+    pointerInside: false,
+    hoverSuppressed: false,
     connected: false,
     preview: false,
     actionPending: false,
     pendingLabel: "",
     actionError: "",
+    windowDrag: null,
   };
 
   const elements = {
@@ -17,13 +20,13 @@
     brandButton: document.getElementById("brandButton"),
     messageButton: document.getElementById("messageButton"),
     messageText: document.getElementById("messageText"),
+    dragHandle: document.querySelector(".drag-handle"),
     statusDot: document.getElementById("statusDot"),
     toggleButton: document.getElementById("toggleButton"),
     toggleIcon: document.getElementById("toggleIcon"),
+    compactHideButton: document.getElementById("compactHideButton"),
     compactQuitButton: document.getElementById("compactQuitButton"),
     detailPanel: document.getElementById("detailPanel"),
-    collapseButton: document.getElementById("collapseButton"),
-    quitButton: document.getElementById("quitButton"),
     detailTitle: document.getElementById("detailTitle"),
     sessionSelect: document.getElementById("sessionSelect"),
     detailStatus: document.getElementById("detailStatus"),
@@ -38,6 +41,8 @@
     interruptButton: document.getElementById("interruptButton"),
     closeSessionButton: document.getElementById("closeSessionButton"),
   };
+
+  let collapseTimer = null;
 
   function currentSession() {
     return state.sessions.get(state.selectedKey) || null;
@@ -209,12 +214,45 @@
   }
 
   function setDetailOpen(open) {
-    state.detailOpen = Boolean(open);
-    elements.detailPanel.hidden = !state.detailOpen;
+    const nextOpen = Boolean(open);
+    if (state.detailOpen === nextOpen) {
+      return;
+    }
+    state.detailOpen = nextOpen;
+    elements.detailPanel.setAttribute("aria-hidden", String(!nextOpen));
+    elements.detailPanel.inert = !nextOpen;
     elements.app.classList.toggle("detail-mode", state.detailOpen);
     if (hasNativeBridge()) {
       invoke("set_panel_mode", { mode: state.detailOpen ? "detail" : "compact" }).catch(() => {});
     }
+  }
+
+  function resetToCompact() {
+    cancelAutoCollapse();
+    state.pointerInside = false;
+    state.hoverSuppressed = true;
+    state.detailOpen = false;
+    elements.detailPanel.setAttribute("aria-hidden", "true");
+    elements.detailPanel.inert = true;
+    elements.app.classList.remove("detail-mode");
+  }
+
+  function cancelAutoCollapse() {
+    if (collapseTimer !== null) {
+      window.clearTimeout(collapseTimer);
+      collapseTimer = null;
+    }
+  }
+
+  function scheduleAutoCollapse() {
+    cancelAutoCollapse();
+    collapseTimer = window.setTimeout(() => {
+      collapseTimer = null;
+      const activeInside = elements.app.contains(document.activeElement);
+      if (!state.pointerInside && !activeInside) {
+        setDetailOpen(false);
+      }
+    }, 260);
   }
 
   function electronBridge() {
@@ -241,6 +279,90 @@
     return window.__TAURI__.core.invoke(command, payload || {});
   }
 
+  function finishWindowDrag(event) {
+    const drag = state.windowDrag;
+    if (!drag || (event && event.pointerId !== drag.pointerId)) {
+      return;
+    }
+    state.windowDrag = null;
+    if (elements.dragHandle.hasPointerCapture && elements.dragHandle.hasPointerCapture(drag.pointerId)) {
+      elements.dragHandle.releasePointerCapture(drag.pointerId);
+    }
+  }
+
+  function moveWindowDrag(event) {
+    const drag = state.windowDrag;
+    if (!drag || event.pointerId !== drag.pointerId) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    drag.lastX = event.screenX;
+    drag.lastY = event.screenY;
+    if (drag.windowX === null || drag.pending) {
+      return;
+    }
+    drag.pending = true;
+    invoke("move_window", {
+      x: drag.windowX + drag.lastX - drag.startX,
+      y: drag.windowY + drag.lastY - drag.startY,
+    }).catch(() => {}).finally(() => {
+      drag.pending = false;
+      if (state.windowDrag === drag && (drag.lastX !== event.screenX || drag.lastY !== event.screenY)) {
+        moveWindowDrag({
+          pointerId: drag.pointerId,
+          screenX: drag.lastX,
+          screenY: drag.lastY,
+          preventDefault: () => {},
+          stopPropagation: () => {},
+        });
+      }
+    });
+  }
+
+  function beginWindowDrag(event) {
+    if (event.button !== 0 || !hasNativeBridge()) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    cancelAutoCollapse();
+    state.hoverSuppressed = true;
+    if (state.detailOpen) {
+      setDetailOpen(false);
+    }
+    const drag = {
+      pointerId: event.pointerId,
+      startX: event.screenX,
+      startY: event.screenY,
+      lastX: event.screenX,
+      lastY: event.screenY,
+      windowX: null,
+      windowY: null,
+      pending: false,
+    };
+    state.windowDrag = drag;
+    if (elements.dragHandle.setPointerCapture) {
+      elements.dragHandle.setPointerCapture(event.pointerId);
+    }
+    invoke("get_window_position").then((position) => {
+      if (state.windowDrag !== drag || !position) {
+        return;
+      }
+      drag.windowX = Number(position.x);
+      drag.windowY = Number(position.y);
+      moveWindowDrag({
+        pointerId: drag.pointerId,
+        screenX: drag.lastX,
+        screenY: drag.lastY,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      });
+    }).catch(() => {
+      finishWindowDrag({ pointerId: drag.pointerId });
+    });
+  }
+
   function requestQuit() {
     if (!hasNativeBridge()) {
       return;
@@ -250,10 +372,19 @@
     });
   }
 
-  function updateQuitButtons() {
+  function requestHide() {
+    if (!electronBridge()) {
+      return;
+    }
+    invoke("hide_window", {}).catch((error) => {
+      showActionFailure(error, "隐藏失败");
+    });
+  }
+
+  function updateWindowButtons() {
     const visible = Boolean(electronBridge());
+    elements.compactHideButton.hidden = !visible;
     elements.compactQuitButton.hidden = !visible;
-    elements.quitButton.hidden = !visible;
   }
 
   function send(action, payload) {
@@ -330,6 +461,13 @@
   async function connect() {
     const bridge = electronBridge();
     if (bridge && typeof bridge.onBridgeEvent === "function") {
+      if (typeof bridge.onWindowCommand === "function") {
+        bridge.onWindowCommand((command) => {
+          if (command === "compact") {
+            resetToCompact();
+          }
+        });
+      }
       bridge.onBridgeEvent(handleBridgeEvent);
       await send("snapshot", {});
       return;
@@ -394,7 +532,39 @@
 
   elements.brandButton.addEventListener("click", () => setDetailOpen(true));
   elements.messageButton.addEventListener("click", () => setDetailOpen(true));
-  elements.collapseButton.addEventListener("click", () => setDetailOpen(false));
+  elements.dragHandle.addEventListener("pointerdown", beginWindowDrag);
+  elements.dragHandle.addEventListener("pointermove", moveWindowDrag);
+  elements.dragHandle.addEventListener("pointerup", finishWindowDrag);
+  elements.dragHandle.addEventListener("pointercancel", finishWindowDrag);
+  elements.dragHandle.addEventListener("lostpointercapture", finishWindowDrag);
+  elements.app.addEventListener("pointerenter", (event) => {
+    if (state.windowDrag || event.target === elements.dragHandle) {
+      return;
+    }
+    state.pointerInside = true;
+    if (state.hoverSuppressed) {
+      return;
+    }
+    cancelAutoCollapse();
+    setDetailOpen(true);
+  });
+  elements.app.addEventListener("pointermove", (event) => {
+    if (state.windowDrag || event.target === elements.dragHandle || state.hoverSuppressed || (!event.movementX && !event.movementY)) {
+      return;
+    }
+    cancelAutoCollapse();
+    setDetailOpen(true);
+  });
+  elements.app.addEventListener("pointerleave", () => {
+    state.pointerInside = false;
+    state.hoverSuppressed = false;
+    scheduleAutoCollapse();
+  });
+  elements.app.addEventListener("focusout", () => {
+    if (!state.pointerInside) {
+      scheduleAutoCollapse();
+    }
+  });
   elements.toggleButton.addEventListener("click", (event) => {
     event.stopPropagation();
     toggleSelected();
@@ -402,6 +572,10 @@
   elements.compactQuitButton.addEventListener("click", (event) => {
     event.stopPropagation();
     requestQuit();
+  });
+  elements.compactHideButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    requestHide();
   });
   elements.detailToggleButton.addEventListener("click", toggleSelected);
   elements.interruptButton.addEventListener("click", () => {
@@ -427,8 +601,7 @@
     state.selectedKey = event.target.value;
     render();
   });
-  elements.quitButton.addEventListener("click", requestQuit);
-  updateQuitButtons();
+  updateWindowButtons();
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && state.detailOpen) {
       event.preventDefault();

@@ -1,15 +1,16 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, screen, systemPreferences } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, screen, systemPreferences } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
 
-const COMPACT_SIZE = { width: 320, height: 44 };
+const COMPACT_SIZE = { width: 320, height: 48 };
 const DETAIL_SIZE = { width: 440, height: 600 };
 
 let mainWindow = null;
+let tray = null;
 let bridgeChild = null;
 let bridgeStderr = '';
 let quitting = false;
@@ -32,6 +33,85 @@ function initialBounds() {
     width: COMPACT_SIZE.width,
     height: COMPACT_SIZE.height,
   };
+}
+
+function createTrayIcon() {
+  const directory = rendererDirectory();
+  const iconPath = fs.existsSync(path.join(directory, 'tray-icon.png'))
+    ? path.join(directory, 'tray-icon.png')
+    : path.join(directory, 'tray-icon.svg');
+  let image = nativeImage.createFromPath(iconPath);
+  if (image.isEmpty()) {
+    throw new Error('无法加载状态栏图标');
+  }
+  image = image.resize({ width: 18, height: 18 });
+  return image;
+}
+
+function sendWindowCommand(command) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('window-command', command);
+  }
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  setPanelMode('compact');
+  sendWindowCommand('compact');
+  mainWindow.showInactive();
+  mainWindow.focus();
+  setTimeout(function () {
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
+      return;
+    }
+    setPanelMode('compact');
+    sendWindowCommand('compact');
+  }, 80);
+  updateTrayMenu();
+}
+
+function hideMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  setPanelMode('compact');
+  mainWindow.hide();
+  sendWindowCommand('compact');
+  updateTrayMenu();
+}
+
+function toggleMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isVisible()) {
+    hideMainWindow();
+    return;
+  }
+  showMainWindow();
+}
+
+function updateTrayMenu() {
+  if (!tray) {
+    return;
+  }
+  const visible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      {
+        label: visible ? '隐藏 say-pilot' : '显示 say-pilot',
+        click: visible ? hideMainWindow : showMainWindow,
+      },
+      { type: 'separator' },
+      { label: '退出 say-pilot', click: () => app.quit() },
+    ])
+  );
+}
+
+function createTray() {
+  tray = new Tray(createTrayIcon());
+  tray.setToolTip('say-pilot');
+  tray.on('click', toggleMainWindow);
+  updateTrayMenu();
 }
 
 function broadcast(payload) {
@@ -263,20 +343,14 @@ function setPanelMode(mode) {
   const area = screen.getDisplayMatching(bounds).workArea;
   const maxX = Math.max(area.x, area.x + area.width - size.width);
   const maxY = Math.max(area.y, area.y + area.height - size.height);
+  const rightEdge = bounds.x + bounds.width;
   const next = {
-    x: Math.min(Math.max(bounds.x, area.x), maxX),
+    x: Math.min(Math.max(rightEdge - size.width, area.x), maxX),
     y: Math.min(Math.max(bounds.y, area.y), maxY),
     width: size.width,
     height: size.height,
   };
-  const wasResizable = mainWindow.isResizable();
-  if (!wasResizable) {
-    mainWindow.setResizable(true);
-  }
-  mainWindow.setBounds(next);
-  if (!wasResizable) {
-    mainWindow.setResizable(false);
-  }
+  mainWindow.setBounds(next, false);
 }
 
 function registerIpc() {
@@ -284,6 +358,29 @@ function registerIpc() {
     const args = payload && typeof payload === 'object' ? payload : {};
     if (command === 'set_panel_mode') {
       setPanelMode(String(args.mode || 'compact'));
+      return { ok: true };
+    }
+    if (command === 'hide_window') {
+      hideMainWindow();
+      return { ok: true };
+    }
+    if (command === 'get_window_position') {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { x: 0, y: 0 };
+      }
+      const position = mainWindow.getPosition();
+      return { x: position[0], y: position[1] };
+    }
+    if (command === 'move_window') {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { ok: false };
+      }
+      const x = Number(args.x);
+      const y = Number(args.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return { ok: false };
+      }
+      mainWindow.setPosition(Math.round(x), Math.round(y), false);
       return { ok: true };
     }
     if (command === 'send_bridge_command') {
@@ -345,9 +442,13 @@ function createWindow() {
 
   mainWindow.once('ready-to-show', function () {
     mainWindow.showInactive();
+    updateTrayMenu();
   });
+  mainWindow.on('show', updateTrayMenu);
+  mainWindow.on('hide', updateTrayMenu);
   mainWindow.on('closed', function () {
     mainWindow = null;
+    updateTrayMenu();
   });
   mainWindow.loadFile(path.join(rendererDirectory(), 'index.html'));
 }
@@ -389,9 +490,7 @@ if (!hasLock) {
   app.quit();
 } else {
   app.on('second-instance', function () {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.showInactive();
-    }
+    showMainWindow();
   });
 
   app.on('before-quit', function (event) {
@@ -419,6 +518,7 @@ if (!hasLock) {
     }
     registerIpc();
     spawnBridge();
+    createTray();
     createWindow();
   });
 }

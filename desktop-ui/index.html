@@ -22,22 +22,20 @@
         <button id="messageButton" class="message-button" type="button" aria-label="打开详情">
           <span id="messageText" class="message-text">等待会话 · 点击图标查看详情</span>
         </button>
+        <span class="drag-handle" aria-hidden="true"></span>
         <span id="statusDot" class="status-dot" aria-hidden="true"></span>
         <button id="toggleButton" class="toggle-button" type="button" aria-label="开始监听" title="开始监听">
           <span id="toggleIcon" class="toggle-icon" aria-hidden="true">▶</span>
         </button>
+        <button id="compactHideButton" class="compact-hide-button" type="button" aria-label="隐藏到顶部状态栏" title="隐藏到顶部状态栏">−</button>
         <button id="compactQuitButton" class="compact-quit-button" type="button" aria-label="退出 say-pilot" title="退出 say-pilot">×</button>
       </section>
 
-      <section id="detailPanel" class="detail-panel" hidden aria-label="语音详情">
+      <section id="detailPanel" class="detail-panel" aria-hidden="true" inert aria-label="语音详情">
         <header class="detail-header">
           <div class="detail-heading">
             <span class="detail-kicker">SAY-PILOT</span>
             <h1 id="detailTitle">语音会话</h1>
-          </div>
-          <div class="header-actions">
-            <button id="quitButton" class="icon-button quit-button" type="button" aria-label="退出 say-pilot" title="退出 say-pilot">×</button>
-            <button id="collapseButton" class="icon-button" type="button" aria-label="收起详情" title="收起详情">⌃</button>
           </div>
         </header>
 
