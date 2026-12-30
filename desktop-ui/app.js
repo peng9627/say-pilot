@@ -20,6 +20,7 @@
     statusDot: document.getElementById("statusDot"),
     toggleButton: document.getElementById("toggleButton"),
     toggleIcon: document.getElementById("toggleIcon"),
+    compactQuitButton: document.getElementById("compactQuitButton"),
     detailPanel: document.getElementById("detailPanel"),
     collapseButton: document.getElementById("collapseButton"),
     quitButton: document.getElementById("quitButton"),
@@ -240,6 +241,21 @@
     return window.__TAURI__.core.invoke(command, payload || {});
   }
 
+  function requestQuit() {
+    if (!hasNativeBridge()) {
+      return;
+    }
+    invoke("quit_app", {}).catch((error) => {
+      showActionFailure(error, "退出失败");
+    });
+  }
+
+  function updateQuitButtons() {
+    const visible = Boolean(electronBridge());
+    elements.compactQuitButton.hidden = !visible;
+    elements.quitButton.hidden = !visible;
+  }
+
   function send(action, payload) {
     if (state.preview) {
       applyPreviewAction(action, payload || {});
@@ -383,6 +399,10 @@
     event.stopPropagation();
     toggleSelected();
   });
+  elements.compactQuitButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    requestQuit();
+  });
   elements.detailToggleButton.addEventListener("click", toggleSelected);
   elements.interruptButton.addEventListener("click", () => {
     const session = currentSession();
@@ -407,12 +427,8 @@
     state.selectedKey = event.target.value;
     render();
   });
-  elements.quitButton.addEventListener("click", () => {
-    invoke("quit_app", {}).catch(() => {});
-  });
-  if (!electronBridge()) {
-    elements.quitButton.hidden = true;
-  }
+  elements.quitButton.addEventListener("click", requestQuit);
+  updateQuitButtons();
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && state.detailOpen) {
       event.preventDefault();

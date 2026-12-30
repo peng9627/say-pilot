@@ -162,6 +162,22 @@ select:focus-visible {
   color: #12251f;
 }
 
+.compact-quit-button {
+  flex: 0 0 30px;
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 50%;
+  background: rgba(255, 157, 157, 0.12);
+  color: var(--danger);
+  cursor: pointer;
+  font-size: 19px;
+  line-height: 1;
+}
+
+.compact-quit-button:hover {
+  background: rgba(255, 157, 157, 0.22);
+}
+
 .toggle-button:hover {
   background: var(--accent-strong);
 }
