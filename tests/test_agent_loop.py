@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 from say_pilot.agent.llm import LLMError
 from say_pilot.agent.loop import TOOLS, Agent, _encode_result
-from say_pilot.types import SayPilotError, ErrorCode
+from say_pilot.types import ErrorCode, Rect, SayPilotError, WindowInfo
 
 
 class FakeCu:
@@ -67,6 +69,63 @@ def test_quick_hit_short_circuits_before_any_model_call():
     assert out["quick"]["value"] == "down:3"
     assert out["model_calls"] == 0 and out["model_ms"] == []
     assert client.seen == []
+
+
+def test_repeated_quick_command_executes_once_per_new_task(monkeypatch):
+    from say_pilot.mcp_server import SayPilot
+
+    pilot = SayPilot(session_key="agent-quick-repeat")
+    window = WindowInfo(window_id=7, pid=42, app="Notes", title="记录", bounds=Rect(0, 0, 800, 600))
+    dispatch = Mock(return_value={"ok": True})
+    monkeypatch.setattr(pilot, "_quick_window", lambda *args: window)
+    monkeypatch.setattr(pilot.dispatcher, "dispatch", dispatch)
+    monkeypatch.setattr(pilot.interaction_monitor, "observe", lambda: {})
+    pilot.task_runtime.interaction_probe = None
+    agent = Agent(pilot, FakeClient([]))
+
+    first = agent.run("向下滚动三行")
+    second = agent.run("向下滚动三行")
+
+    assert first["ok"] and second["ok"]
+    assert first["task_id"] != second["task_id"]
+    assert dispatch.call_count == 2
+
+
+def test_failed_action_is_not_reported_as_success_after_model_answer():
+    pilot = FakeCu()
+    pilot.begin_task = Mock(return_value={"task_id": "failed-action"})
+    pilot.act = Mock(return_value={"ok": False, "error": "WINDOW_NOT_FOUND"})
+    client = FakeClient([
+        {"content": "", "tool_calls": [
+            _tool_call("save", "act", '{"element_id":"e1","action":"press"}'),
+        ]},
+        {"content": "保存失败", "tool_calls": []},
+    ])
+
+    result = Agent(pilot, client).run("点保存")
+
+    pilot.act.assert_called_once()
+    assert result["ok"] is False
+    assert result["task_state"] == "blocked"
+
+
+def test_failed_quick_does_not_finish_task():
+    pilot = FakeCu()
+    pilot.begin_task = Mock(return_value={"task_id": "failed-quick"})
+    pilot.quick_result = {"matched": True, "ok": False, "error": "ACTION_FAILED"}
+    pilot.finish_task = Mock(return_value={"state": "completed"})
+    result = Agent(pilot, FakeClient([])).run("向下滚动三行")
+    assert not result["ok"] and result["task_state"] == "blocked"
+    pilot.finish_task.assert_not_called()
+
+
+def test_unconfirmed_finish_does_not_report_success():
+    pilot = FakeCu()
+    pilot.begin_task = Mock(return_value={"task_id": "uncertain-quick"})
+    pilot.quick_result = {"matched": True, "ok": True}
+    pilot.finish_task = Mock(return_value={"state": "uncertain"})
+    result = Agent(pilot, FakeClient([])).run("向下滚动三行")
+    assert not result["ok"] and result["task_state"] == "uncertain"
 
 
 def test_quick_safety_block_is_final_and_not_handed_to_model():

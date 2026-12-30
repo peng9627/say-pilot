@@ -257,16 +257,17 @@ class VoiceUiBridge:
             )
             return self._voice_loop
 
-    def _toggle_desktop(self) -> dict[str, Any]:
+    def _toggle_desktop(self, starting: bool | None = None) -> dict[str, Any]:
         with self._state_lock:
             was_running = bool(self._desktop_state.get("running"))
             loop = self._voice_loop
-        if loop is not None and was_running and getattr(loop, "running", False):
-            loop.stop()
-            with self._state_lock:
-                self._desktop_state.update({"running": False, "sending": False})
+        running = was_running and bool(getattr(loop, "running", False))
+        if starting is False or (starting is None and running):
+            self._stop_desktop()
             self.snapshot(force=True)
             return {"ok": True, "running": False, "status": "stopped"}
+        if starting is True and running:
+            return {"ok": True, "running": True, "status": "listening", "session_key": DESKTOP_SESSION_KEY}
         loop = self._desktop_loop()
         if loop is None:
             message = self._service_error or "Hub 大脑没有启动"
@@ -387,7 +388,7 @@ class VoiceUiBridge:
 
     def _desktop_command(self, action: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         if action == "toggle":
-            return self._toggle_desktop()
+            return self._toggle_desktop(payload.get("starting"))
         if action == "interrupt":
             interrupted = self._interrupt(DESKTOP_SESSION_KEY)
             return {"ok": interrupted, "interrupted": interrupted}
@@ -431,7 +432,10 @@ class VoiceUiBridge:
             if not key or not thread_id:
                 return {"ok": False, "error": "SESSION_NOT_FOUND", "message": "没有找到语音会话"}
             current = auto.status(key, thread_id=thread_id)
-            if current.get("running"):
+            starting = payload.get("starting")
+            if isinstance(starting, bool) and starting == bool(current.get("running")):
+                result = current
+            elif current.get("running"):
                 result = auto.stop(key, thread_id=thread_id)
             else:
                 result = auto.start(

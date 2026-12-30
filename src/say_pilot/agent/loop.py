@@ -303,6 +303,30 @@ class Agent:
             return None
         return finish(self._task_id)
 
+    def _complete_result(self, out: dict[str, Any]) -> dict[str, Any]:
+        if self._task_id is None:
+            return out
+        out["task_id"] = self._task_id
+        if self._task_failed or not out["ok"] or out.get("error"):
+            out.update(ok=False, task_state="blocked")
+            out.setdefault("error", "ACTION_FAILED")
+            out.setdefault("message", "动作未成功执行")
+            return out
+        try:
+            finished = self._finish_task()
+        except SayPilotError as exc:
+            out.update(ok=False, error=str(exc.code), message=exc.message, hint=exc.hint)
+            return out
+        if isinstance(finished, dict):
+            state = finished.get("state")
+            out.update(task_state=state, task=finished)
+            if finished.get("ok") is False or finished.get("error") or state in {
+                "blocked", "failed", "cancelled", "uncertain", "waiting_user",
+            }:
+                out.update(ok=False, error=finished.get("error") or "TASK_INCOMPLETE",
+                           message=finished.get("message") or "任务未确认完成")
+        return out
+
     def _call_tool(self, name: str, args: dict[str, Any], call_id: str | None = None) -> Any:
         error = validate_tool_arguments(name, args)
         if error is not None:
@@ -342,10 +366,7 @@ class Agent:
                     return self.cu.observe(**cleaned, round_ms=self.round_ms, result_limit=self.max_result_chars)
             fn = getattr(self.cu, name)
             if name in ("act", "quick", "act_sequence"):
-                result = fn(**cleaned, allow_risky=False)
-                if isinstance(result, dict) and (result.get("ok") is False or result.get("error")):
-                    self._task_failed = True
-                return result
+                return fn(**cleaned, allow_risky=False)
             return fn(**cleaned)
         except SayPilotError as e:
             return e.to_dict()
@@ -357,7 +378,7 @@ class Agent:
         try:
             kwargs: dict[str, Any] = {}
             if self._task_id is not None:
-                kwargs.update({"task_id": self._task_id, "action_id": "agent-quick"})
+                kwargs.update({"task_id": self._task_id, "action_id": f"agent-quick-{self._task_id}"})
             self._task_guard()
             quick_fn = self.cu.quick
             try:
@@ -448,26 +469,10 @@ class Agent:
                 "model_calls": 0, "model_ms": [], "model_usage": [],
                 "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
             }
-            if self._task_id is not None:
-                out["task_id"] = self._task_id
-                if self._task_failed:
-                    out["task_state"] = "blocked"
-                    return out
-                try:
-                    finished = self._finish_task()
-                except SayPilotError as exc:
-                    out.update({
-                        "ok": False, "error": str(exc.code),
-                        "message": exc.message, "hint": exc.hint,
-                    })
-                else:
-                    if isinstance(finished, dict):
-                        out["task_state"] = finished.get("state")
-                        out["task"] = finished
             for key in ("error", "message", "hint"):
                 if quick.get(key) is not None:
                     out[key] = quick[key]
-            return out
+            return self._complete_result(out)
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT + (_VISION_PROMPT if self.vision else "")},
@@ -526,23 +531,7 @@ class Agent:
                     "tool_calls": tool_log,
                     "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
                 }
-                if self._task_id is not None:
-                    out["task_id"] = self._task_id
-                    if self._task_failed:
-                        out["task_state"] = "blocked"
-                        return out
-                    try:
-                        finished = self._finish_task()
-                    except SayPilotError as exc:
-                        out.update({
-                            "ok": False, "error": str(exc.code),
-                            "message": exc.message, "hint": exc.hint,
-                        })
-                    else:
-                        if isinstance(finished, dict):
-                            out["task_state"] = finished.get("state")
-                            out["task"] = finished
-                return out
+                return self._complete_result(out)
 
             messages.append({
                 "role": "assistant", "content": content or None, "tool_calls": tool_calls,
@@ -606,6 +595,8 @@ class Agent:
                         # 每一轮都会重发工具历史，成本与计时留在本地日志即可。
                         result = {key: value for key, value in result.items()
                                   if key not in ("estimate", "observe_ms", "elapsed_ms")}
+                if name in ("act", "quick", "act_sequence") and not log["ok"]:
+                    self._task_failed = True
                 tool_log.append(log)
                 messages.append({
                     "role": "tool", "tool_call_id": call_id, "name": name,

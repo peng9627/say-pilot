@@ -28,8 +28,8 @@ from .state import (
     read_json,
     task_log_path,
     task_path,
+    update_active_task,
     valid_task_id,
-    write_json,
 )
 
 _MAX_CAPTURE_CHARS = 8 * 1024 * 1024
@@ -95,14 +95,12 @@ def run_task(task_id: str) -> int:
     permission = permission_value or "request"
     use_appserver = agent == "codex" or (agent == "claude" and permission == "request")
     timestamp = now()
-    task.update({
-        "status": "running",
-        "pid": os.getpid(),
-        "started_at": timestamp,
-        "updated_at": timestamp,
-        "error": "",
-    })
-    write_json(path, task)
+    task = update_active_task(
+        path, task, status="running", pid=os.getpid(),
+        started_at=timestamp, updated_at=timestamp, error="",
+    )
+    if task is None:
+        return 1
 
     log_path = task_log_path(state_dir, task_id)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,9 +138,7 @@ def run_task(task_id: str) -> int:
                 nonlocal session_id
                 if thread_id and thread_id != session_id:
                     session_id = thread_id
-                    task["session_id"] = session_id
-                    task["updated_at"] = now()
-                    write_json(path, task)
+                    update_active_task(path, task, session_id=session_id, updated_at=now())
 
             runner = run_claude_appserver if agent == "claude" else run_codex_appserver
             runner_kwargs: dict[str, Any] = {
@@ -230,9 +226,7 @@ def run_task(task_id: str) -> int:
                         discovered = _event_session_id(agent, line)
                         if discovered and discovered != session_id:
                             session_id = discovered
-                            task["session_id"] = session_id
-                            task["updated_at"] = now()
-                            write_json(path, task)
+                            update_active_task(path, task, session_id=session_id, updated_at=now())
                     return_code = proc.wait()
                 except Exception as exc:  # noqa: BLE001 - 子进程异常统一转任务失败
                     spawn_error = f"执行 {agent} CLI 失败：{exc}"
@@ -269,16 +263,13 @@ def run_task(task_id: str) -> int:
                 else:
                     error = f"{agent} CLI 没有返回内容"
     timestamp = now()
-    task.update({
-        "status": "done" if ok else "failed",
-        "session_id": session_id,
-        "result": answer if ok else "",
-        "error": error,
-        "exit_code": return_code,
-        "finished_at": timestamp,
-        "updated_at": timestamp,
-    })
-    write_json(path, task)
+    task = update_active_task(
+        path, task, status="done" if ok else "failed", session_id=session_id,
+        result=answer if ok else "", error=error, exit_code=return_code,
+        finished_at=timestamp, updated_at=timestamp,
+    )
+    if task is None:
+        return 1
     with log_path.open("a", encoding="utf-8") as log_stream:
         _log_line(log_stream, {
             "type": "hub.turn.end",

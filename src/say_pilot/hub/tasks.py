@@ -12,6 +12,7 @@ from typing import Any
 
 from ..plugin_config import ConfigError
 from ..voice.auto import pid_alive
+from ..voice._process import lifecycle_lock
 from .backends import child_env, find_claude_cli, find_codex_cli
 from .config import (
     DEFAULT_TASK_PERMISSION,
@@ -27,6 +28,7 @@ from .state import (
     task_log_path,
     task_path,
     tasks_dir,
+    update_active_task,
     valid_task_id,
     write_json,
 )
@@ -158,7 +160,7 @@ def refresh_task(cfg: HubConfig, task: dict[str, Any]) -> dict[str, Any]:
         pid = int(task.get("pid") or 0)
         if pid and pid_alive(pid):
             return task
-    created = float(task.get("created_at") or 0)
+    created = float(task.get("updated_at") or task.get("created_at") or 0)
     if not pid and created and (now() - created) < 5.0:
         return task
     time.sleep(0.08)
@@ -173,12 +175,10 @@ def refresh_task(cfg: HubConfig, task: dict[str, Any]) -> dict[str, Any]:
     if task.get("status") in TERMINAL_STATUSES:
         return task
     timestamp = now()
-    task["status"] = "failed"
-    task["error"] = task.get("error") or "worker 进程异常退出，未写入最终状态"
-    task["finished_at"] = timestamp
-    task["updated_at"] = timestamp
-    write_json(path, task)
-    return task
+    return update_active_task(
+        path, task, status="failed", finished_at=timestamp, updated_at=timestamp,
+        error=task.get("error") or "worker 进程异常退出，未写入最终状态",
+    ) or read_json(path)
 
 
 def _refresh_all(cfg: HubConfig) -> list[dict[str, Any]]:
@@ -309,15 +309,6 @@ def start_task(
     target, error = resolve_project(cfg, project)
     if error or target is None:
         return error or {"ok": False, "error": "PROJECT_NOT_FOUND", "message": "项目目录无效"}
-    active = _active_tasks(cfg)
-    if len(active) >= cfg.max_concurrent:
-        return {
-            "ok": False,
-            "error": "TOO_MANY_TASKS",
-            "message": f"已有 {len(active)} 个任务在运行，达到并发上限 {cfg.max_concurrent}",
-            "hint": "等待任务完成或先取消；也可以调高 SAY_PILOT_HUB_MAX_CONCURRENT",
-            "active": [public_task(task, include_result=False) for task in active],
-        }
     cli, error = _resolve_cli(cfg, selected_agent)
     if error or not cli:
         return error or {"ok": False, "error": "CLI_NOT_FOUND", "message": "找不到命令行"}
@@ -351,27 +342,35 @@ def start_task(
             "approval_timeout": cfg.approval_timeout,
         },
     }
-    write_json(task_path(cfg.state_dir, task_id), task)
+    with lifecycle_lock(tasks_dir(cfg.state_dir) / "admission"):
+        active = _active_tasks(cfg)
+        if len(active) >= cfg.max_concurrent:
+            return {
+                "ok": False,
+                "error": "TOO_MANY_TASKS",
+                "message": f"已有 {len(active)} 个任务在运行，达到并发上限 {cfg.max_concurrent}",
+                "hint": "等待任务完成或先取消；也可以调高 SAY_PILOT_HUB_MAX_CONCURRENT",
+                "active": [public_task(item, include_result=False) for item in active],
+            }
+        write_json(task_path(cfg.state_dir, task_id), task)
+    return _launch_task(cfg, task)
+
+
+def _launch_task(cfg: HubConfig, task: dict[str, Any]) -> dict[str, Any]:
+    task_id = task["id"]
+    path = task_path(cfg.state_dir, task_id)
     try:
         pid = _spawn_runner(cfg, task_id)
     except OSError as exc:
-        task["status"] = "failed"
-        task["error"] = f"无法启动 worker：{exc}"
-        task["finished_at"] = now()
-        task["updated_at"] = now()
-        write_json(task_path(cfg.state_dir, task_id), task)
-        return {"ok": False, "error": "SPAWN_FAILED", "message": task["error"], "task": public_task(task)}
-    fresh = read_json(task_path(cfg.state_dir, task_id))
-    if fresh and fresh.get("status") in TERMINAL_STATUSES:
-        return {"ok": True, "task": public_task(fresh, include_result=False)}
-    if fresh and fresh.get("status") == "running":
-        task = fresh
-    task["pid"] = int(task.get("pid") or pid)
-    task["status"] = "running"
-    task["started_at"] = float(task.get("started_at") or now())
-    task["updated_at"] = now()
-    write_json(task_path(cfg.state_dir, task_id), task)
-    return {"ok": True, "task": public_task(task, include_result=False)}
+        message = f"无法启动 worker：{exc}"
+        fresh = update_active_task(
+            path, task, status="failed", error=message, finished_at=now(), updated_at=now(),
+        ) or read_json(path)
+        return {"ok": False, "error": "SPAWN_FAILED", "message": message, "task": public_task(fresh)}
+    fresh = update_active_task(
+        path, task, pid=pid, status="running", started_at=now(), updated_at=now(),
+    ) or read_json(path)
+    return {"ok": True, "task": public_task(fresh, include_result=False)}
 
 
 def get_task(cfg: HubConfig, task_id: str) -> dict[str, Any]:
@@ -468,14 +467,6 @@ def send_task_message(cfg: HubConfig, task_id: str, message: str) -> dict[str, A
             "message": "该任务没有可恢复的会话 id",
             "hint": "可以直接用 hub_start_task 新建任务",
         }
-    active = _active_tasks(cfg, exclude_id=task_id)
-    if len(active) >= cfg.max_concurrent:
-        return {
-            "ok": False,
-            "error": "TOO_MANY_TASKS",
-            "message": f"已有 {len(active)} 个任务在运行，达到并发上限 {cfg.max_concurrent}",
-            "hint": "等待其他任务完成或先取消",
-        }
     timestamp = now()
     history = list(task.get("history") or [])
     history.append({"at": timestamp, "prompt": content})
@@ -492,27 +483,17 @@ def send_task_message(cfg: HubConfig, task_id: str, message: str) -> dict[str, A
         "result": "",
         "error": "",
     })
-    write_json(path, task)
-    try:
-        pid = _spawn_runner(cfg, task_id)
-    except OSError as exc:
-        task["status"] = "failed"
-        task["error"] = f"无法启动 worker：{exc}"
-        task["finished_at"] = now()
-        task["updated_at"] = now()
+    with lifecycle_lock(tasks_dir(cfg.state_dir) / "admission"):
+        active = _active_tasks(cfg, exclude_id=task_id)
+        if len(active) >= cfg.max_concurrent:
+            return {
+                "ok": False,
+                "error": "TOO_MANY_TASKS",
+                "message": f"已有 {len(active)} 个任务在运行，达到并发上限 {cfg.max_concurrent}",
+                "hint": "等待其他任务完成或先取消",
+            }
         write_json(path, task)
-        return {"ok": False, "error": "SPAWN_FAILED", "message": task["error"], "task": public_task(task)}
-    fresh = read_json(path)
-    if fresh and fresh.get("status") in TERMINAL_STATUSES:
-        return {"ok": True, "task": public_task(fresh, include_result=False)}
-    if fresh and fresh.get("status") == "running":
-        task = fresh
-    task["pid"] = int(task.get("pid") or pid)
-    task["status"] = "running"
-    task["started_at"] = float(task.get("started_at") or now())
-    task["updated_at"] = now()
-    write_json(path, task)
-    return {"ok": True, "task": public_task(task, include_result=False)}
+    return _launch_task(cfg, task)
 
 
 def _stop_process(pid: int) -> None:
@@ -560,18 +541,15 @@ def cancel_task(cfg: HubConfig, task_id: str) -> dict[str, Any]:
             "message": f"任务已结束（{task.get('status')}）",
             "task": public_task(task),
         }
-    pid = int(task.get("pid") or 0)
-    _stop_process(pid)
-    fresh = read_json(path)
-    if fresh and fresh.get("status") in TERMINAL_STATUSES:
-        return {"ok": True, "task": public_task(fresh)}
     timestamp = now()
-    task["status"] = "cancelled"
-    task["error"] = task.get("error") or "CANCELLED"
-    task["finished_at"] = timestamp
-    task["updated_at"] = timestamp
-    write_json(path, task)
-    return {"ok": True, "task": public_task(task)}
+    cancelled = update_active_task(
+        path, task, status="cancelled", error="CANCELLED",
+        finished_at=timestamp, updated_at=timestamp,
+    )
+    if cancelled is None:
+        return {"ok": False, "error": "TASK_NOT_RUNNING", "task": public_task(read_json(path))}
+    _stop_process(int(cancelled.get("pid") or 0))
+    return {"ok": True, "task": public_task(cancelled)}
 
 
 def task_log_tail(cfg: HubConfig, task_id: str, max_chars: int = 8000) -> str:

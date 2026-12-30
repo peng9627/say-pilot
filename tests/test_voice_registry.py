@@ -97,7 +97,8 @@ def test_middleware_passes_request_thread_to_tools():
     assert host.calls[0]["session_key"] == voice_session.session_key_for("thread-a")
 
 
-def test_panel_widget_command_is_shared_and_hidden_session_arguments_remain_supported():
+def test_panel_widget_command_is_shared_and_hidden_session_arguments_remain_supported(monkeypatch):
+    monkeypatch.setattr("say_pilot.voice.widget_host._desktop_ui_command", lambda *, panel: None)
     assert widget_command()[-1] == "--panel"
     assert "--panel" not in widget_command(panel=False)
     command = widget_command(panel=False, session_key="alpha", session_label="demo")

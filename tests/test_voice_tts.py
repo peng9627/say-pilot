@@ -6,6 +6,7 @@ import io
 import json
 import shutil
 import sys
+import types
 import urllib.error
 import wave
 from pathlib import Path
@@ -52,6 +53,13 @@ class _FakeResponse:
         return self.body
 
 
+def _patch_tts_popen(monkeypatch, popen):
+    isolated = types.SimpleNamespace(**vars(tts.subprocess))
+    isolated.Popen = popen
+    monkeypatch.setattr(tts, "subprocess", isolated)
+    return isolated
+
+
 def _install_mac_players(monkeypatch, *, say_code: int = 0, afplay_code: int = 0):
     calls: list[list[str]] = []
 
@@ -71,7 +79,7 @@ def _install_mac_players(monkeypatch, *, say_code: int = 0, afplay_code: int = 0
 
     monkeypatch.setattr(tts.sys, "platform", "darwin")
     monkeypatch.setattr(tts.shutil, "which", which)
-    monkeypatch.setattr(tts.subprocess, "Popen", fake_popen)
+    _patch_tts_popen(monkeypatch, fake_popen)
     return calls
 
 
@@ -179,7 +187,7 @@ def test_api_tts_posts_openai_compatible_request_and_plays_returned_wav(
     monkeypatch.setattr(tts.urllib.request, "urlopen", fake_urlopen)
     monkeypatch.setattr(tts.sys, "platform", "darwin")
     monkeypatch.setattr(tts.shutil, "which", which)
-    monkeypatch.setattr(tts.subprocess, "Popen", fake_popen)
+    _patch_tts_popen(monkeypatch, fake_popen)
 
     assert tts.speak("你好") is True
     assert len(requests) == 1
@@ -284,7 +292,7 @@ def test_listener_disappears_before_playback_protects_direct_output(monkeypatch)
         assert echo.should_suppress("alpha") == direct
         return launch(cmd, **kwargs)
 
-    monkeypatch.setattr(tts.subprocess, "Popen", check_playback)
+    _patch_tts_popen(monkeypatch, check_playback)
     assert tts.speak("测试", session_key="alpha")
     assert echo.should_suppress("alpha")
 
@@ -398,7 +406,7 @@ def test_auto_never_replays_a_running_system_player(monkeypatch, platform, failu
     monkeypatch.setattr(tts.sys, "platform", platform)
     monkeypatch.setattr(tts.shutil, "which", lambda name: name)
     monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: False)
-    monkeypatch.setattr(tts.subprocess, "Popen", lambda *args, **kwargs: proc)
+    _patch_tts_popen(monkeypatch, lambda *args, **kwargs: proc)
     monkeypatch.setattr(tts, "_SPEAK_TIMEOUT_SECONDS", 0 if failure == "timeout" else 60)
     monkeypatch.setattr(tts, "_speak_api", lambda *a, **kw: pytest.fail("禁止重复播报"))
 
@@ -429,7 +437,7 @@ def test_auto_does_not_fall_back_after_user_interrupt(isolated_config, monkeypat
 
     monkeypatch.setattr(tts.sys, "platform", "darwin")
     monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
-    monkeypatch.setattr(tts.subprocess, "Popen", lambda cmd, **kwargs: Proc())
+    _patch_tts_popen(monkeypatch, lambda cmd, **kwargs: Proc())
 
     def fail_urlopen(*_args, **_kwargs):
         pytest.fail("用户打断后不应回退到 API")
@@ -522,7 +530,7 @@ def _install_windows_fake_powershell(monkeypatch, *, synth_code=0):
 
     monkeypatch.setattr(tts.sys, "platform", "win32")
     monkeypatch.setattr(tts.shutil, "which", which)
-    monkeypatch.setattr(tts.subprocess, "Popen", fake_popen)
+    _patch_tts_popen(monkeypatch, fake_popen)
     return calls
 
 
@@ -598,8 +606,8 @@ def test_windows_api_tts_plays_returned_wav_via_full_duplex_listener(monkeypatch
     monkeypatch.setattr(tts.urllib.request, "urlopen", lambda *a, **kw: _FakeResponse(wav))
     monkeypatch.setattr(tts.sys, "platform", "win32")
     monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: True)
-    monkeypatch.setattr(
-        tts.subprocess, "Popen", lambda *a, **kw: pytest.fail("不应启动 PowerShell")
+    _patch_tts_popen(
+        monkeypatch, lambda *a, **kw: pytest.fail("不应启动 PowerShell")
     )
     seen = {}
 
@@ -646,7 +654,7 @@ def test_windows_api_tts_falls_back_to_soundplayer_when_listener_disappears(monk
         played["speaking"] = echo.is_speaking()
         return Proc()
 
-    monkeypatch.setattr(tts.subprocess, "Popen", fake_popen)
+    _patch_tts_popen(monkeypatch, fake_popen)
 
     assert tts.speak(
         "你好", config=tts.TtsConfig(provider="api"), session_key="alpha"

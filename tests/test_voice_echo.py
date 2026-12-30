@@ -23,6 +23,12 @@ def isolated_config(tmp_path, monkeypatch):
     return tmp_path
 
 
+def _patch_tts_popen(monkeypatch, popen):
+    isolated = types.SimpleNamespace(**vars(tts.subprocess))
+    isolated.Popen = popen
+    monkeypatch.setattr(tts, "subprocess", isolated)
+
+
 def test_windows_pid_probe_does_not_send_console_control_event(monkeypatch):
     if os.name != "nt":
         pytest.skip("Windows 进程句柄分支")
@@ -55,7 +61,7 @@ def test_speak_marks_echo_window_during_playback_and_tail(monkeypatch):
 
     monkeypatch.setattr(tts.sys, "platform", "darwin")
     monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
-    monkeypatch.setattr(tts.subprocess, "Popen", fake_popen)
+    _patch_tts_popen(monkeypatch, fake_popen)
 
     assert tts.speak("你好") is True
     assert seen["during"] is True
@@ -105,7 +111,7 @@ def test_tts_explicit_session_ignores_other_interrupts(monkeypatch):
 
     monkeypatch.setattr(tts.sys, "platform", "darwin")
     monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
-    monkeypatch.setattr(tts.subprocess, "Popen", lambda *args, **kwargs: Proc())
+    _patch_tts_popen(monkeypatch, lambda *args, **kwargs: Proc())
     assert tts.speak("继续播报", session_key="beta")
 
 
@@ -143,7 +149,7 @@ def test_speak_terminates_playback_when_user_interrupts(monkeypatch):
 
     monkeypatch.setattr(tts.sys, "platform", "darwin")
     monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
-    monkeypatch.setattr(tts.subprocess, "Popen", lambda cmd, **kwargs: Proc())
+    _patch_tts_popen(monkeypatch, lambda cmd, **kwargs: Proc())
 
     assert tts.speak("很长的一段回答") is False
     assert state["terminated"] is True
@@ -160,7 +166,7 @@ def test_previous_interrupt_does_not_cancel_later_speak(monkeypatch):
 
     monkeypatch.setattr(tts.sys, "platform", "darwin")
     monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
-    monkeypatch.setattr(tts.subprocess, "Popen", lambda cmd, **kwargs: Proc())
+    _patch_tts_popen(monkeypatch, lambda cmd, **kwargs: Proc())
 
     assert tts.speak("你好") is True
     assert echo.is_speaking() is True

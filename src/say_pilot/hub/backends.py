@@ -11,6 +11,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from .config import PERMISSION_MODES
@@ -611,6 +612,18 @@ class AgentRunResult:
     stdout: str = field(default="", repr=False)
 
 
+class _CliRun:
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self.proc = proc
+
+    def interrupt(self) -> bool:
+        _terminate(self.proc, grace=0.2)
+        return True
+
+    def stop_process(self) -> None:
+        _terminate(self.proc, grace=0.1)
+
+
 def _terminate(proc: subprocess.Popen, grace: float = 2.0) -> None:
     if proc.poll() is not None:
         return
@@ -658,6 +671,7 @@ def run_once(
     timeout: float,
     codex_last_file: str | Path | None = None,
     env: dict[str, str] | None = None,
+    on_run: Callable[[Any], None] | None = None,
 ) -> AgentRunResult:
     started = time.monotonic()
     kwargs: dict[str, Any] = {
@@ -682,6 +696,11 @@ def run_once(
             error=f"无法启动 {agent} CLI：{exc}",
             elapsed_ms=int((time.monotonic() - started) * 1000),
         )
+    if on_run is not None:
+        try:
+            on_run(_CliRun(proc))
+        except Exception:
+            pass
     timed_out = False
     try:
         stdout, stderr = proc.communicate(input=prompt, timeout=timeout)

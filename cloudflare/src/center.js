@@ -389,7 +389,11 @@ export class HubCenterDurableObject {
     if (!validId(id)) return null;
     const record = await this.storage.get(convKey(id));
     if (!record || typeof record !== "object") return null;
-    const listed = await this.storage.list({ prefix: "msg:" + id + ":", limit: MAX_MESSAGES });
+    const listed = await this.storage.list({
+      prefix: "msg:" + id + ":",
+      limit: MAX_MESSAGES,
+      reverse: true,
+    });
     const messages = [];
     for (const value of [...listed.values()].sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0))) {
       const record = { ...value };
@@ -545,7 +549,7 @@ export class HubCenterDurableObject {
       const value = result[field];
       const prefix = `jobpart:${result.id}:${field}:`;
       const previous = await this.storage.list({ prefix, limit: 100 });
-      if (previous && previous.keys && previous.keys.size) await this.storage.delete([...previous.keys]);
+      if (previous && previous.size) await this.storage.delete([...previous.keys()]);
       delete result[`${field}_chunks`];
       if (!value || typeof value !== "object" || typeof value[property] !== "string") continue;
       const text = value[property];
@@ -564,11 +568,35 @@ export class HubCenterDurableObject {
     await this.storage.put(jobKey(result.id), result);
   }
 
-  async _appendExchange(meta, hostId, conversationId, source, userText, answer, error, atUser, atReply, attachments = [], activities = []) {
+  async _appendExchange(meta, hostId, conversationId, source, userText, answer, error, atUser, atReply, attachments = [], activities = [], inputs = []) {
+    if (Array.isArray(inputs) && inputs.length > 0) {
+      let currentId = conversationId;
+      const entries = inputs.slice(0, 50);
+      for (let index = 0; index < entries.length; index += 1) {
+        const item = entries[index] && typeof entries[index] === "object" ? entries[index] : {};
+        currentId = await this._appendExchange(
+          meta,
+          hostId,
+          currentId,
+          item.source || source,
+          item.text || "",
+          index === entries.length - 1 ? answer : "",
+          index === entries.length - 1 ? error : "",
+          Number(item.at || atUser),
+          atReply,
+          item.attachments || [],
+          index === entries.length - 1 ? activities : [],
+        );
+      }
+      return currentId;
+    }
     const normalizedSource = normalizeSource(source);
     const content = clampText(userText);
     const publicAttachments = publicMetadata(attachments);
     if (!content && !publicAttachments.length) return conversationId;
+    if (validId(conversationId) && (meta.deleted_ids || []).includes(String(conversationId))) {
+      return conversationId;
+    }
     let id = validId(conversationId) ? String(conversationId) : newId("c");
     let record = await this.storage.get(convKey(id));
     let ownerId = "";
@@ -650,7 +678,20 @@ export class HubCenterDurableObject {
     return id;
   }
 
+  async _compactJobIndex(meta) {
+    const retained = [];
+    for (const id of meta.jobs) {
+      if (!validId(id)) continue;
+      const job = await this._getJob(id);
+      if (!job || ["done", "failed", "cancelled"].includes(String(job.status || ""))) continue;
+      retained.push(id);
+    }
+    meta.jobs = retained;
+  }
+
   async _enqueue(meta, kind, payload = {}) {
+    await this._compactJobIndex(meta);
+    if (meta.jobs.length >= MAX_JOBS) return null;
     const job = {
       id: newId("j"),
       kind,
@@ -735,11 +776,16 @@ export class HubCenterDurableObject {
       if (!hostId && meta.hosts.length > 1) {
         return { ok: false, error: "NO_HOST_SELECTED", message: "请先选择电脑。" };
       }
+      await this._compactJobIndex(meta);
+      if (meta.jobs.length >= MAX_JOBS) {
+        return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
+      }
       const job = await this._enqueue(meta, "reset", {
         source,
         host_id: hostId,
         telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
       });
+      if (!job) return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
       return { ok: true, queued: true, job_id: job.id, host_id: hostId };
     });
   }
@@ -784,6 +830,10 @@ export class HubCenterDurableObject {
         })),
         telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
       });
+      if (!job) {
+        if (updateId) meta.telegram_updates = meta.telegram_updates.filter((item) => item !== updateId);
+        return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
+      }
       return {
         ok: true,
         job_id: job.id,
@@ -805,6 +855,7 @@ export class HubCenterDurableObject {
         host_id: hostId,
         telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
       });
+      if (!job) return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
       return { ok: true, queued: true, job_id: job.id, host_id: hostId };
     });
   }
@@ -1020,10 +1071,11 @@ export class HubCenterDurableObject {
       if (!job || typeof job !== "object") {
         return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
       }
+      if (job.status === "done") {
+        if (body.progress) return { ok: true, progress: false, ignored: true, job_id: jobId };
+        return { ok: true, duplicate: true, result: job.result };
+      }
       if (body.progress && typeof body.progress === "object") {
-        if (job.status === "done") {
-          return { ok: true, progress: false, ignored: true, job_id: jobId };
-        }
         const previous = job.progress && typeof job.progress === "object" ? job.progress : {};
         const delta = clampText(body.progress.text, 20000);
         const snapshot = body.progress.snapshot === true;
@@ -1056,6 +1108,7 @@ export class HubCenterDurableObject {
           turn_id: String(body.turn_id || ""),
         };
         await this._putJob(job);
+        meta.jobs = meta.jobs.filter((id) => id !== jobId);
         if (job.telegram && job.telegram.chat_id) {
           const text = "已补充到当前大脑轮次，继续思考中…";
           if (job.telegram.message_id) {
@@ -1077,6 +1130,7 @@ export class HubCenterDurableObject {
         job.finished_at = finished;
         job.result = { ok: true };
         await this._putJob(job);
+        meta.jobs = meta.jobs.filter((id) => id !== jobId);
         if (job.telegram && job.telegram.chat_id) send(job.telegram.chat_id, "已开启新对话。");
         return { ok: true, result: job.result };
       }
@@ -1095,6 +1149,7 @@ export class HubCenterDurableObject {
         job.finished_at = finished;
         job.result = result;
         await this._putJob(job);
+        meta.jobs = meta.jobs.filter((id) => id !== jobId);
         if (job.telegram && job.telegram.chat_id) {
           if (job.telegram.message_id) {
             sends.push({
@@ -1130,6 +1185,7 @@ export class HubCenterDurableObject {
         job.finished_at = finished;
         job.result = result;
         await this._putJob(job);
+        meta.jobs = meta.jobs.filter((id) => id !== jobId);
         if (job.telegram && job.telegram.chat_id) {
           send(job.telegram.chat_id, ok ? result.message : "操作失败：" + (result.message || result.error));
         }
@@ -1138,6 +1194,26 @@ export class HubCenterDurableObject {
       const ok = body.ok !== false;
       const answer = ok ? clampText(body.answer) : "";
       const error = ok ? "" : clampText(body.error || body.message || "处理失败");
+      if (!ok && String(body.error || "") === "SESSION_RESET") {
+        const result = {
+          ok: false,
+          answer: "",
+          error: "SESSION_RESET",
+          message: clampText(body.message || "会话已切换，已丢弃旧轮次。"),
+          conversation_id: String(body.conversation_id || ""),
+          user_at: Number(body.user_at || job.created_at || finished),
+          answer_at: Number(body.answer_at || finished),
+          activities: cleanActivities(body.activities),
+          inputs: Array.isArray(body.inputs) ? body.inputs : [],
+          turn_id: String(body.turn_id || ""),
+        };
+        job.status = "done";
+        job.finished_at = finished;
+        job.result = result;
+        await this._putJob(job);
+        meta.jobs = meta.jobs.filter((id) => id !== jobId);
+        return { ok: true, result };
+      }
       const activities = cleanActivities(body.activities);
       const hostId = job.host_id || meta.hosts[0]?.id || "default";
       const conversationId = await this._appendExchange(
@@ -1152,6 +1228,7 @@ export class HubCenterDurableObject {
         finished,
         job.attachments,
         activities,
+        body.inputs,
       );
       const result = {
         ok,
@@ -1162,11 +1239,14 @@ export class HubCenterDurableObject {
         user_at: Number(body.user_at || job.created_at || finished),
         answer_at: Number(body.answer_at || finished),
         activities,
+        inputs: Array.isArray(body.inputs) ? body.inputs : [],
+        turn_id: String(body.turn_id || ""),
       };
       job.status = "done";
       job.finished_at = finished;
       job.result = result;
       await this._putJob(job);
+      meta.jobs = meta.jobs.filter((id) => id !== jobId);
       if (job.telegram && job.telegram.chat_id) {
         const text = ok ? answer : "处理失败：" + error;
         if (job.telegram.message_id) {
@@ -1227,6 +1307,7 @@ export class HubCenterDurableObject {
         Number(body.answer_at || body.at || nowSeconds()),
         publicAttachments,
         body.activities,
+        body.inputs,
       );
       const broadcast =
         normalizedSource === "telegram"
@@ -1323,11 +1404,22 @@ export class HubCenterDurableObject {
           this._resolveHostId(meta, body) ||
           "",
       );
+      const origin = String(body.origin || "").trim().toLowerCase();
+      await this._compactJobIndex(meta);
+      if (hostId && origin !== "host" && meta.jobs.length >= MAX_JOBS) {
+        return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
+      }
       const keys = [convKey(id)];
-      const listed = await this.storage.list({ prefix: "msg:" + id + ":", limit: MAX_MESSAGES });
-      for (const key of listed.keys()) keys.push(key);
-      const parts = await this.storage.list({ prefix: "msgpart:" + id + ":", limit: MAX_MESSAGES * 20 });
-      for (const key of parts.keys()) keys.push(key);
+      for (const prefix of ["msg:" + id + ":", "msgpart:" + id + ":"]) {
+        let startAfter;
+        for (;;) {
+          const listed = await this.storage.list({ prefix, limit: 100, startAfter });
+          for (const key of listed.keys()) keys.push(key);
+          const page = [...listed.keys()];
+          if (page.length < 100) break;
+          startAfter = page[page.length - 1];
+        }
+      }
       await this.storage.delete(keys);
       meta.conversations = meta.conversations.filter((item) => !item || item.id !== id);
       for (const [owner, conversationId] of Object.entries(meta.active_by_host || {})) {
@@ -1335,7 +1427,6 @@ export class HubCenterDurableObject {
       }
       if (!meta.deleted_ids.includes(id)) meta.deleted_ids.push(id);
       let job = null;
-      const origin = String(body.origin || "").trim().toLowerCase();
       if (hostId && origin !== "host") {
         job = await this._enqueue(meta, "delete", {
           host_id: hostId,
@@ -1343,6 +1434,7 @@ export class HubCenterDurableObject {
           source: normalizeSource(body.source),
           telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
         });
+        if (!job) return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
       }
       this._pruneMeta(meta);
       return {
@@ -1380,6 +1472,7 @@ export class HubCenterDurableObject {
         telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
         ...updates,
       });
+      if (!job) return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
       return { ok: true, job_id: job.id, host_id: hostId };
     });
   }

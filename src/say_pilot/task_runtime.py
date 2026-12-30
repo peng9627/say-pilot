@@ -27,6 +27,7 @@ from typing import Any, Callable, Iterator
 
 from .types import ErrorCode, SayPilotError
 from .voice import barge_in
+from .voice._process import lifecycle_lock
 
 
 def _iso(timestamp: float) -> str:
@@ -674,9 +675,12 @@ class TaskRuntime:
         self._persist_error: str | None = None
         self._persist_dirty = False
         self._persist_permission_hardened = False
-        if self.state_path is not None:
-            with self._lock:
+        self._storage_busy = False
+        self._storage_version: tuple[int, int, int] | None = None
+        if self.state_path is not None and self.state_path.exists():
+            with self._lock, lifecycle_lock(self.state_path):
                 self._load_state_locked()
+                self._storage_version = self._file_version()
 
     # -- 持久化与诊断 -------------------------------------------------------
 
@@ -752,18 +756,52 @@ class TaskRuntime:
             self.dangerous._records.update(snapshot["dangerous"])
 
     @contextmanager
+    def _storage_locked(self) -> Iterator[None]:
+        if self.state_path is None or self._storage_busy:
+            yield
+            return
+        with lifecycle_lock(self.state_path):
+            version = self._file_version()
+            if version != self._storage_version:
+                # 用临时实例校验完整快照，再原地更新仍被执行器引用的任务和回执。
+                loaded = TaskRuntime()
+                loaded.state_path = self.state_path
+                loaded._load_state_locked()
+                for task_id, task in loaded._tasks.items():
+                    previous = self._tasks.get(task_id)
+                    if previous and task.session_id == previous.session_id:
+                        task.goal = previous.goal
+                self._restore_state_snapshot_locked(loaded._state_snapshot_locked())
+                self._persist_saved_at = loaded._persist_saved_at
+                self._storage_version = version
+            self._storage_busy = True
+            try:
+                yield
+            finally:
+                self._storage_busy = False
+
+    def _file_version(self) -> tuple[int, int, int] | None:
+        assert self.state_path is not None
+        try:
+            stat = self.state_path.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+    @contextmanager
     def _mutation_locked(self, *, rollback_exceptions: bool = False) -> Iterator[None]:
         """让业务状态和持久化状态保持同一事务边界。"""
-        snapshot = self._state_snapshot_locked()
-        try:
-            yield
-        except _PersistenceFailure:
-            self._restore_state_snapshot_locked(snapshot)
-            raise
-        except Exception:
-            if rollback_exceptions:
+        with self._storage_locked():
+            snapshot = self._state_snapshot_locked()
+            try:
+                yield
+            except _PersistenceFailure:
                 self._restore_state_snapshot_locked(snapshot)
-            raise
+                raise
+            except Exception:
+                if rollback_exceptions:
+                    self._restore_state_snapshot_locked(snapshot)
+                raise
 
     def persistence_status(self) -> dict[str, Any]:
         return {
@@ -798,7 +836,7 @@ class TaskRuntime:
     def diagnostics(self, session: str | None, task_id: str | None = None) -> dict[str, Any]:
         """返回可供排障的结构摘要，不包含任务正文、标签或模型理由。"""
         sid = _session_key(session)
-        with self._lock:
+        with self._lock, self._storage_locked():
             selected_id = task_id or self._latest.get(sid)
             task = self._tasks.get(selected_id) if selected_id else None
             base: dict[str, Any] = {
@@ -1090,6 +1128,7 @@ class TaskRuntime:
         try:
             payload = self._state_payload_locked()
             self._atomic_write_locked(payload)
+            self._storage_version = self._file_version()
         except Exception as exc:  # noqa: BLE001 - 统一转成可诊断的失败
             self._persist_error = type(exc).__name__
             self._persist_dirty = True
@@ -1105,14 +1144,14 @@ class TaskRuntime:
         self._persist_dirty = False
 
     def persist(self) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._storage_locked():
             self._persist_locked()
             return self.persistence_status()
 
     def get_module_state(self, namespace: str) -> dict[str, Any]:
         """读取模块自己的持久化状态；返回值与账本隔离，避免调用方原地修改。"""
         key = self._module_namespace(namespace)
-        with self._lock:
+        with self._lock, self._storage_locked():
             return copy.deepcopy(self._module_state.get(key, {}))
 
     @_transactional_mutation
@@ -1616,13 +1655,13 @@ class TaskRuntime:
     def active_task(self, session: str | None) -> TaskRecord | None:
         """返回当前活动任务快照，供交互监控决定是否需要让任务失效。"""
         sid = _session_key(session)
-        with self._lock:
+        with self._lock, self._storage_locked():
             return self._active_for(sid)
 
     def active_windows(self, session: str | None) -> list[int]:
         """返回当前任务最近动作涉及的窗口，供前台窗口监控使用。"""
         sid = _session_key(session)
-        with self._lock:
+        with self._lock, self._storage_locked():
             task = self._active_for(sid)
             if task is None:
                 return []
@@ -1655,7 +1694,8 @@ class TaskRuntime:
     # -- 证据 ---------------------------------------------------------------
 
     def current_action_seq(self, session: str | None) -> int:
-        return self._action_seq.get(_session_key(session), 0)
+        with self._lock, self._storage_locked():
+            return self._action_seq.get(_session_key(session), 0)
 
     def _evict_evidence_locked(self, key: tuple[str, str], reason: str) -> None:
         record = self._evidence.pop(key, None)
@@ -1873,7 +1913,8 @@ class TaskRuntime:
             return record
 
     def evidence_for(self, session: str | None, evidence_id: str) -> EvidenceRecord | None:
-        return self._evidence.get((_session_key(session), evidence_id))
+        with self._lock, self._storage_locked():
+            return self._evidence.get((_session_key(session), evidence_id))
 
     # -- 幂等回执 -----------------------------------------------------------
 
@@ -1910,7 +1951,7 @@ class TaskRuntime:
                 ErrorCode.UNRESOLVABLE, "action_id 只能包含字母、数字、_ . : -，长度 1-128",
                 "使用调用方生成的稳定短 ID，例如 act-001",
             )
-        with self._lock:
+        with self._lock, self._storage_locked():
             return self._replay_locked(
                 _session_key(session), action_id, fingerprint, task_id,
             )
@@ -2346,7 +2387,7 @@ class TaskRuntime:
 
     def status(self, session: str | None, task_id: str | None = None) -> dict[str, Any]:
         sid = _session_key(session)
-        with self._lock:
+        with self._lock, self._storage_locked():
             task_id = task_id or self._latest.get(sid)
             if not task_id:
                 return {"task_id": None, "state": None, "epoch": self.ledger.epoch(sid),

@@ -98,6 +98,7 @@ def _normalize_input(value: Any) -> dict[str, Any]:
 def _public_input(record: dict[str, Any]) -> dict[str, Any]:
     return {
         "text": str(record.get("text") or ""),
+        "source": str(record.get("source") or ""),
         "at": float(record.get("at") or 0.0),
         "attachments": attachment_store.public_metadata(record.get("attachments")),
     }
@@ -159,9 +160,9 @@ class HubBrain:
         project: str | None = None,
     ) -> None:
         self.cfg = cfg or HubConfig.load(agent=agent, project=project)
-        self._settings_lock = threading.Lock()
-        self._active_lock = threading.Lock()
+        self._active_lock = threading.RLock()
         self._active: dict[str, Any] | None = None
+        self._queued: list[dict[str, Any]] = []
         self._finished: dict[str, dict[str, Any]] = {}
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._restore_saved_settings()
@@ -169,7 +170,7 @@ class HubBrain:
     @property
     def busy(self) -> bool:
         with self._active_lock:
-            return self._active is not None
+            return self._active is not None or bool(self._queued)
 
     def active_snapshot(self) -> dict[str, Any]:
         with self._active_lock:
@@ -192,6 +193,11 @@ class HubBrain:
     def wait_turn(self, turn_id: str, timeout: float | None = None) -> dict[str, Any]:
         with self._active_lock:
             active = self._active if self._active and self._active.get("turn_id") == str(turn_id) else None
+            if active is None:
+                active = next(
+                    (item for item in self._queued if item.get("turn_id") == str(turn_id)),
+                    None,
+                )
             done = active.get("done") if active else None
             result = active.get("result") if active else None
             if active is None:
@@ -207,16 +213,44 @@ class HubBrain:
 
     def stop(self) -> dict[str, Any]:
         with self._active_lock:
-            active = dict(self._active or {})
-        if not active:
-            return {"ok": True, "stopped": False, "message": "当前没有运行中的大脑轮次。"}
-        with self._active_lock:
-            current = self._active
-            if current is not None and current.get("turn_id") == active.get("turn_id"):
-                if current.get("stop_requested"):
-                    return {"ok": True, "stopped": True, "turn_id": active.get("turn_id", "")}
-                current["stop_requested"] = True
-        run = active.get("run")
+            active = self._active
+            queued = list(self._queued)
+            if not active and not queued:
+                return {"ok": True, "stopped": False, "message": "当前没有运行中的大脑轮次。"}
+            if active is not None and active.get("stop_requested"):
+                for item in queued:
+                    self._finish_locked(item, {
+                        "ok": False,
+                        "error": "BRAIN_STOPPED",
+                        "message": "已停止当前大脑轮次",
+                    })
+                return {"ok": True, "stopped": True, "turn_id": active["turn_id"]}
+            if active is not None:
+                active["stop_requested"] = True
+                run = active.get("run")
+            else:
+                run = None
+            for item in queued:
+                self._finish_locked(item, {
+                    "ok": False,
+                    "error": "BRAIN_STOPPED",
+                    "message": "已停止当前大脑轮次",
+                })
+        self._notify({
+            "type": "brain.stopped",
+            "turn_id": active["turn_id"] if active else "",
+            "source": active.get("source", "") if active else "",
+            "at": now(),
+        })
+        if run is not None:
+            self._interrupt_run(active, run)
+        return {
+            "ok": True,
+            "stopped": True,
+            "turn_id": active["turn_id"] if active else "",
+        }
+
+    def _interrupt_run(self, active: dict[str, Any], run: Any) -> None:
         stopped = False
         if run is not None:
             interrupt = getattr(run, "interrupt", None)
@@ -233,12 +267,6 @@ class HubBrain:
                         stopped = True
                     except Exception:  # noqa: BLE001
                         pass
-        self._notify({
-            "type": "brain.stopped",
-            "turn_id": active.get("turn_id", ""),
-            "source": active.get("source", ""),
-            "at": now(),
-        })
         if run is not None and stopped:
             def force_stop() -> None:
                 time.sleep(0.8)
@@ -257,7 +285,6 @@ class HubBrain:
                 daemon=True,
                 name="say-pilot-brain-stop-watch",
             ).start()
-        return {"ok": True, "stopped": stopped, "turn_id": active.get("turn_id", "")}
 
     def _state_path(self) -> Path:
         return brain_state_path(self.cfg.state_dir)
@@ -333,7 +360,7 @@ class HubBrain:
         workspace: Any = None,
         project: Any = None,
     ) -> dict[str, Any]:
-        with self._settings_lock:
+        with self._active_lock:
             changes: dict[str, Any] = {}
             new_session = False
             if agent is not None:
@@ -413,6 +440,7 @@ class HubBrain:
                 })
                 write_json(self._state_path(), state)
                 conversations.clear_active(updated.state_dir)
+                self._invalidate_active()
             self.cfg = updated
             return {
                 "ok": True,
@@ -422,7 +450,7 @@ class HubBrain:
             }
 
     def reset_session(self) -> dict[str, Any]:
-        with self._settings_lock:
+        with self._active_lock:
             path = self._state_path()
             state = read_json(path)
             state.update({
@@ -435,6 +463,7 @@ class HubBrain:
             })
             write_json(path, state)
             conversations.clear_active(self.cfg.state_dir)
+            self._invalidate_active()
         return {
             "ok": True,
             "reset": True,
@@ -490,19 +519,23 @@ class HubBrain:
         on_run: Callable[[Any], None] | None = None,
         attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
-        if self.cfg.agent == "claude" and self.cfg.brain_permission == "auto-review":
+        with self._active_lock:
+            if self._active is None or self._active.get("thread") is not threading.current_thread():
+                return {"ok": False, "error": "SESSION_RESET", "message": "会话已切换"}
+            cfg = self.cfg
+            mcp_env = self._mcp_env()
+        cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        if cfg.agent == "claude" and cfg.brain_permission == "auto-review":
             return {
                 "ok": False,
                 "error": "BRAIN_PERMISSION_UNSUPPORTED",
                 "message": "Claude 大脑不支持「帮我批准」：Claude CLI 没有自动评审子代理。请把 SAY_PILOT_HUB_BRAIN_PERMISSION 改为 request 或 full-access，或把大脑切成 codex。",
                 "elapsed_ms": 0,
             }
-        mcp_env = self._mcp_env()
         content = _with_attachments(text, attachments)
         prompt = content if session_id else f"{BRAIN_INSTRUCTIONS}\n\n用户消息：\n{content}"
-        if self.cfg.agent == "codex":
-            cli = find_codex_cli(self.cfg.codex_bin)
+        if cfg.agent == "codex":
+            cli = find_codex_cli(cfg.codex_bin)
             if not cli:
                 return {
                     "ok": False,
@@ -510,24 +543,24 @@ class HubBrain:
                     "message": "找不到 codex 命令行",
                     "elapsed_ms": 0,
                 }
-            permission = self.cfg.brain_permission
+            permission = cfg.brain_permission
             approval_policy = "never" if permission == "full-access" else "on-request"
             approvals_reviewer = "auto_review" if permission == "auto-review" else "user"
             sandbox = "danger-full-access" if permission == "full-access" else "workspace-write"
             run = run_codex_appserver(
                 cli,
                 prompt=prompt,
-                cwd=self.cfg.project,
+                cwd=cfg.project,
                 session_id=session_id,
-                model=self.cfg.brain_model,
-                timeout=self.cfg.brain_timeout,
-                approval_timeout=self.cfg.approval_timeout,
-                state_dir=self.cfg.state_dir,
+                model=cfg.brain_model,
+                timeout=cfg.brain_timeout,
+                approval_timeout=cfg.approval_timeout,
+                state_dir=cfg.state_dir,
                 context={
                     "source": "brain",
                     "agent": "codex",
-                    "project": self.cfg.project.name,
-                    "project_path": str(self.cfg.project),
+                    "project": cfg.project.name,
+                    "project_path": str(cfg.project),
                 },
                 env=child_env("codex"),
                 own_session=True,
@@ -540,7 +573,7 @@ class HubBrain:
                 on_run=on_run,
             )
         else:
-            cli = find_claude_cli(self.cfg.claude_bin)
+            cli = find_claude_cli(cfg.claude_bin)
             if not cli:
                 return {
                     "ok": False,
@@ -548,21 +581,21 @@ class HubBrain:
                     "message": "找不到 Claude 桌面应用内置 CLI",
                     "elapsed_ms": 0,
                 }
-            if self.cfg.brain_permission == "request":
+            if cfg.brain_permission == "request":
                 run = run_claude_appserver(
                     cli,
                     prompt=prompt,
-                    cwd=self.cfg.project,
+                    cwd=cfg.project,
                     session_id=session_id,
-                    model=self.cfg.brain_model,
-                    timeout=self.cfg.brain_timeout,
-                    approval_timeout=self.cfg.approval_timeout,
-                    state_dir=self.cfg.state_dir,
+                    model=cfg.brain_model,
+                    timeout=cfg.brain_timeout,
+                    approval_timeout=cfg.approval_timeout,
+                    state_dir=cfg.state_dir,
                     context={
                         "source": "brain",
                         "agent": "claude",
-                        "project": self.cfg.project.name,
-                        "project_path": str(self.cfg.project),
+                        "project": cfg.project.name,
+                        "project_path": str(cfg.project),
                     },
                     env=child_env("claude"),
                     own_session=True,
@@ -576,17 +609,18 @@ class HubBrain:
                     cli,
                     session_id=session_id,
                     brain=True,
-                    permission=self.cfg.brain_permission,
-                    model=self.cfg.brain_model,
+                    permission=cfg.brain_permission,
+                    model=cfg.brain_model,
                     mcp_env=mcp_env,
                 )
                 run = run_once(
                     command,
                     prompt=prompt,
-                    cwd=self.cfg.project,
+                    cwd=cfg.project,
                     agent="claude",
-                    timeout=self.cfg.brain_timeout,
+                    timeout=cfg.brain_timeout,
                     env=child_env("claude"),
+                    on_run=on_run,
                 )
         if run.ok:
             return {
@@ -598,7 +632,7 @@ class HubBrain:
         return {
             "ok": False,
             "error": "BRAIN_TIMEOUT" if run.timed_out else "BRAIN_FAILED",
-            "message": run.error or f"{self.cfg.agent} 没有返回内容",
+            "message": run.error or f"{cfg.agent} 没有返回内容",
             "stderr_tail": run.stderr_tail,
             "exit_code": run.exit_code,
             "session_id": run.session_id or session_id,
@@ -617,6 +651,8 @@ class HubBrain:
         answer_at: float | None = None,
         attachments: list[dict[str, Any]] | None = None,
         activities: list[dict[str, Any]] | None = None,
+        inputs: list[dict[str, Any]] | None = None,
+        turn_id: str = "",
     ) -> None:
         if not (self.cfg.cloud_url and self.cfg.cloud_token):
             return
@@ -632,6 +668,8 @@ class HubBrain:
                 answer_at=answer_at,
                 attachments=attachments,
                 activities=activities,
+                inputs=inputs,
+                turn_id=turn_id,
             )
         except Exception:  # noqa: BLE001 - 云端同步是尽力而为，不影响本地大脑结果
             return
@@ -670,7 +708,7 @@ class HubBrain:
                 conversation_id = conversations.record_exchange(
                     self.cfg.state_dir,
                     conversation_id,
-                    source=source,
+                    source=str(item.get("source") or source),
                     user_text=str(item.get("text") or ""),
                     answer=answer if index == len(content_items) - 1 else "",
                     user_at=float(item.get("at") or 0.0) or first_at,
@@ -692,6 +730,8 @@ class HubBrain:
                 "user_at": first_at,
                 "answer_at": completed_at,
                 "activities": activities,
+                "inputs": [_public_input(item) for item in content_items],
+                "turn_id": active.get("turn_id", ""),
             }
             sync_payload = {
                 "conversation_id": conversation_id,
@@ -702,6 +742,8 @@ class HubBrain:
                 "answer_at": completed_at,
                 "attachments": all_attachments,
                 "activities": activities,
+                "inputs": [_public_input(item) for item in content_items],
+                "turn_id": active.get("turn_id", ""),
             }
             event_payload = {
                 "type": "exchange",
@@ -721,7 +763,7 @@ class HubBrain:
                 recorded_id = conversations.record_exchange(
                     self.cfg.state_dir,
                     conversation_id,
-                    source=source,
+                    source=str(item.get("source") or source),
                     user_text=str(item.get("text") or ""),
                     error=message if index == len(content_items) - 1 else "",
                     user_at=float(item.get("at") or 0.0) or first_at,
@@ -744,6 +786,8 @@ class HubBrain:
                 "user_at": first_at,
                 "answer_at": completed_at,
                 "activities": activities,
+                "inputs": [_public_input(item) for item in content_items],
+                "turn_id": active.get("turn_id", ""),
             }
             for key in ("exit_code", "stderr_tail"):
                 if result.get(key) not in (None, ""):
@@ -757,6 +801,8 @@ class HubBrain:
                 "answer_at": completed_at,
                 "attachments": all_attachments,
                 "activities": activities,
+                "inputs": [_public_input(item) for item in content_items],
+                "turn_id": active.get("turn_id", ""),
             }
             event_payload = {
                 "type": "exchange",
@@ -785,25 +831,98 @@ class HubBrain:
             "activities": activities,
         })
         self._notify(event_payload)
+        self._finish_locked(active, out)
+        return sync_payload
+
+    def _activate_next_locked(self) -> threading.Thread | None:
+        if self._active is not None or not self._queued:
+            return None
+        active = self._queued.pop(0)
+        session_id, turns, conversation_id = self._load_session()
+        active.update({
+            "session_id": session_id,
+            "turns": turns,
+            "conversation_id": conversation_id,
+        })
+        self._active = active
+        thread = threading.Thread(
+            target=self._execute_active,
+            args=(active,),
+            daemon=True,
+            name="say-pilot-brain-turn",
+        )
+        active["thread"] = thread
+        self._notify({
+            "type": "brain.turn.started",
+            "turn_id": active["turn_id"],
+            "source": active.get("source", ""),
+            "client_id": active.get("client_id", ""),
+            "text": str(active.get("inputs", [{}])[0].get("text") or ""),
+            "at": active.get("started_at", now()),
+            "attachments": attachment_store.public_metadata(
+                active.get("inputs", [{}])[0].get("attachments")
+            ),
+        })
+        return thread
+
+    def _start_next(self) -> None:
         with self._active_lock:
-            active["result"] = out
-            active["done"].set()
-            turn_id = str(active.get("turn_id") or "")
-            if turn_id:
-                self._finished[turn_id] = out
-                if len(self._finished) > 100:
-                    for old_id in list(self._finished)[: len(self._finished) - 100]:
-                        self._finished.pop(old_id, None)
-            if self._active is active:
-                self._active = None
-        if active.get("sync", True):
-            self._sync_exchange(**sync_payload)
-        return out
+            thread = self._activate_next_locked()
+        if thread is not None:
+            thread.start()
+
+    def _finish_locked(self, active: dict[str, Any], out: dict[str, Any]) -> None:
+        active["result"] = out
+        self._finished[active["turn_id"]] = out
+        while len(self._finished) > 100:
+            self._finished.pop(next(iter(self._finished)))
+        if self._active is active:
+            self._active = None
+        else:
+            try:
+                self._queued.remove(active)
+            except ValueError:
+                pass
+        active["done"].set()
+
+    def _invalidate_active(self) -> None:
+        active = self._active
+        if active is not None:
+            active["stop_requested"] = True
+            self._finish_locked(active, {
+                "ok": False, "error": "SESSION_RESET", "message": "会话已切换，已丢弃旧轮次。",
+            })
+            run = active.get("run")
+            if run is not None:
+                threading.Thread(target=self._interrupt_run, args=(active, run), daemon=True).start()
+        queued = list(self._queued)
+        for item in queued:
+            self._finish_locked(item, {
+                "ok": False, "error": "SESSION_RESET", "message": "会话已切换，已丢弃旧轮次。",
+            })
 
     def _execute_active(self, active: dict[str, Any]) -> None:
+        try:
+            self._run_turn(active)
+        except Exception as exc:  # 后端或本地存储失败也必须唤醒所有等待方。
+            with self._active_lock:
+                if self._active is not active:
+                    return
+                message = f"轮次异常结束，请核实执行结果。{type(exc).__name__}: {exc}"
+                self._finish_locked(active, {"ok": False, "error": "TURN_FAILED", "message": message})
+            self._notify({
+                "type": "brain.turn.completed", "turn_id": active["turn_id"],
+                "source": active["source"], "client_id": active["client_id"],
+                "ok": False, "error": message, "at": now(),
+            })
+            self._start_next()
+
+    def _run_turn(self, active: dict[str, Any]) -> None:
         session_id = str(active.get("session_id") or "")
 
         def emit(event: dict[str, Any]) -> None:
+            if active["done"].is_set():
+                return
             payload = dict(event)
             backend_turn_id = str(payload.get("turn_id") or "")
             if backend_turn_id and backend_turn_id != active.get("turn_id", ""):
@@ -838,8 +957,12 @@ class HubBrain:
         def on_run(run: Any) -> None:
             with self._active_lock:
                 active["run"] = run
+                stopping = active.get("stop_requested")
                 pending = list(active.get("pending_steers") or [])
                 active["pending_steers"] = []
+            if stopping:
+                self._interrupt_run(active, run)
+                return
             for item in pending:
                 record = _normalize_input(item)
                 try:
@@ -854,9 +977,9 @@ class HubBrain:
         run_options: dict[str, Any] = {"on_event": emit, "on_run": on_run}
         if first.get("attachments"):
             run_options["attachments"] = first["attachments"]
-        result = self._run(first["text"], session_id, **run_options)
+        result = {} if active.get("stop_requested") else self._run(first["text"], session_id, **run_options)
         session_reset = False
-        if not result.get("ok") and session_id and _session_lost(result):
+        if not active.get("stop_requested") and not result.get("ok") and session_id and _session_lost(result):
             session_reset = True
             result = self._run(first["text"], "", **run_options)
         if active.get("stop_requested"):
@@ -864,22 +987,13 @@ class HubBrain:
             result["ok"] = False
             result["error"] = "BRAIN_STOPPED"
             result["message"] = "已停止当前大脑轮次"
-        self._complete_active(active, result, session_reset)
-        fallback = [_normalize_input(item) for item in (active.get("fallback_steers") or [])]
-        fallback = [item for item in fallback if item["text"].strip() or item.get("attachments")]
-        if fallback and not active.get("stop_requested"):
-            self.ask(
-                "\n".join(item["text"] for item in fallback if item["text"].strip()),
-                source=str(active.get("source") or "desktop"),
-                sync=bool(active.get("sync", True)),
-                async_mode=True,
-                client_id=str(active.get("client_id") or ""),
-                attachments=[
-                    attachment
-                    for item in fallback
-                    for attachment in item.get("attachments") or []
-                ],
-            )
+        with self._active_lock:
+            if self._active is not active:
+                return
+            sync_payload = self._complete_active(active, result, session_reset)
+        if active.get("sync", True):
+            self._sync_exchange(**sync_payload)
+        self._start_next()
 
     def ask(
         self,
@@ -896,43 +1010,75 @@ class HubBrain:
         if not content and not items:
             return {"ok": False, "error": "EMPTY_TEXT", "message": "内容不能为空"}
         stamp = now()
-        record = {"text": content, "at": stamp, "attachments": items}
+        record = {"text": content, "source": source, "at": stamp, "attachments": items}
         public_items = attachment_store.public_metadata(items)
         with self._active_lock:
             active = self._active
             if active is not None:
                 run = active.get("run")
                 steered = False
-                if run is not None:
+                if run is not None and callable(getattr(run, "steer", None)):
                     try:
                         steered = bool(run.steer(_with_attachments(content, items)))
                     except Exception:  # noqa: BLE001
                         steered = False
-                else:
-                    active.setdefault("pending_steers", []).append(record)
-                    steered = True
                 if steered:
                     active.setdefault("inputs", []).append(record)
-                else:
-                    active.setdefault("fallback_steers", []).append(record)
-                self._notify({
-                    "type": "brain.steer",
-                    "turn_id": active.get("turn_id", ""),
+                    self._notify({
+                        "type": "brain.steer",
+                        "turn_id": active.get("turn_id", ""),
+                        "source": source,
+                        "text": content,
+                        "at": stamp,
+                        "attachments": public_items,
+                        "client_id": client_id or active.get("client_id", ""),
+                        "accepted": True,
+                        "sent": True,
+                    })
+                    return {
+                        "ok": True,
+                        "accepted": True,
+                        "steered": True,
+                        "running": True,
+                        "turn_id": active.get("turn_id", ""),
+                        "conversation_id": active.get("conversation_id", ""),
+                    }
+                queued_id = "t" + secrets.token_hex(10)
+                queued = {
+                    "turn_id": queued_id,
                     "source": source,
+                    "client_id": client_id,
+                    "inputs": [record],
+                    "session_id": "",
+                    "turns": 0,
+                    "conversation_id": "",
+                    "sync": sync,
+                    "pending_steers": [],
+                    "fallback_steers": [],
+                    "stream_text": "",
+                    "activities": [],
+                    "done": threading.Event(),
+                    "started_at": stamp,
+                }
+                self._queued.append(queued)
+                self._notify({
+                    "type": "brain.turn.queued",
+                    "turn_id": queued_id,
+                    "after_turn_id": active.get("turn_id", ""),
+                    "source": source,
+                    "client_id": client_id,
                     "text": content,
                     "at": stamp,
                     "attachments": public_items,
-                    "client_id": client_id or active.get("client_id", ""),
-                    "accepted": True,
-                    "sent": steered,
                 })
                 return {
                     "ok": True,
                     "accepted": True,
-                    "steered": steered,
-                    "running": True,
-                    "turn_id": active.get("turn_id", ""),
-                    "conversation_id": active.get("conversation_id", ""),
+                    "queued": True,
+                    "running": False,
+                    "steered": False,
+                    "turn_id": queued_id,
+                    "conversation_id": "",
                 }
             session_id, turns, conversation_id = self._load_session()
             turn_id = "t" + secrets.token_hex(10)

@@ -389,6 +389,38 @@ def test_task_state_file_permissions_are_hardened(tmp_path):
     assert payload["schema"] == 1
 
 
+def test_interleaved_runtimes_keep_other_sessions_and_modules(tmp_path):
+    path = tmp_path / "state.json"
+    first = TaskRuntime(state_path=path)
+    second = TaskRuntime(state_path=path)
+
+    alpha = first.begin_task("alpha", "搜索")
+    beta = second.begin_task("beta", "滚动")
+    first.set_module_state("android", {"cursor": 3})
+    second.set_module_state("desktop", {"cursor": 5})
+
+    restored = TaskRuntime(state_path=path)
+    assert restored.status("alpha")["task_id"] == alpha.task_id
+    assert restored.status("beta")["task_id"] == beta.task_id
+    assert restored.get_module_state("android") == {"cursor": 3}
+    assert restored.get_module_state("desktop") == {"cursor": 5}
+
+
+def test_live_receipt_survives_other_process_writing_state(tmp_path):
+    path = tmp_path / "state.json"
+    first = TaskRuntime(state_path=path)
+    task = first.begin_task("one", "继续滚动")
+    execution, _ = first.begin_action(
+        "one", action_id="scroll-1", fingerprint="scroll", task_id=task.task_id,
+    )
+    other = TaskRuntime(state_path=path)
+    other.set_module_state("notes", {"count": 1})
+    first.mark_dispatched(execution)
+    assert first.status("one")["goal"] == "继续滚动"
+    assert other.status("one")["receipts"][0]["stage"] == ReceiptStage.DISPATCHED
+    assert first.get_module_state("notes") == {"count": 1}
+
+
 def test_module_state_roundtrip_is_isolated_from_caller(tmp_path):
     path = tmp_path / "state.json"
     runtime = TaskRuntime(state_path=path)

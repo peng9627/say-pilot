@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import threading
 import time
@@ -14,6 +15,7 @@ from typing import Any
 from . import approvals, conversations
 from . import attachments as attachment_store
 from .config import HubConfig
+from .job_receipts import JobReceipts
 from .state import brain_state_path, read_json, write_json
 
 OUTBOX_LIMIT = 200
@@ -245,6 +247,8 @@ def sync_exchange(
     answer_at: float | None = None,
     attachments: list[dict[str, Any]] | None = None,
     activities: list[dict[str, Any]] | None = None,
+    inputs: list[dict[str, Any]] | None = None,
+    turn_id: str = "",
 ) -> dict[str, Any]:
     if not cfg.cloud_url or not cfg.cloud_token:
         return {"ok": False, "error": "CLOUD_NOT_CONFIGURED"}
@@ -274,6 +278,8 @@ def sync_exchange(
         "answer_at": answer_stamp,
         "attachments": public_attachments,
         "activities": list(activities or [])[-60:],
+        "inputs": list(inputs or []),
+        "turn_id": turn_id,
     }
     client = CloudClient(cfg.cloud_url, cfg.cloud_token)
     try:
@@ -305,7 +311,8 @@ class CloudRelay:
         self._workers: dict[str, threading.Thread] = {}
         self._recent_jobs: dict[str, float] = {}
         self._job_order: list[str] = []
-        self._completed_jobs: set[str] = set()
+        self._receipts = JobReceipts(cfg)
+        self._last_receipt_attempt = 0.0
         self._result_condition = threading.Condition()
         self._progress_condition = threading.Condition()
         self._pending_progress: dict[str, dict[str, Any]] = {}
@@ -571,7 +578,7 @@ class CloudRelay:
             daemon=True,
         )
         job_id = str(job.get("id") or "")
-        if not job_id:
+        if not job_id or job_id in self._workers:
             return
         with self._result_condition:
             self._job_order.append(job_id)
@@ -605,16 +612,50 @@ class CloudRelay:
 
     def _handle_job(self, job: dict[str, Any]) -> None:
         job_id = str(job.get("id") or "")
+        if not job_id:
+            return
         try:
-            self._process_job(job)
+            claimed, saved = self._receipts.claim(job_id)
+            if saved is not None:
+                self._send_job_result(job_id, saved)
+            elif claimed:
+                try:
+                    self._process_job(job)
+                except Exception as exc:  # noqa: BLE001 - 任意工作异常都要回报并释放队列
+                    self._send_job_result(
+                        job_id,
+                        {
+                            "job_id": job_id,
+                            "ok": False,
+                            "error": type(exc).__name__,
+                            "message": f"任务处理异常，请核实执行结果。{exc}",
+                        },
+                    )
         finally:
-            if job_id:
+            with self._result_condition:
                 self._recent_jobs[job_id] = time.monotonic() + 2.0
-                with self._result_condition:
-                    self._completed_jobs.add(job_id)
-                    while self._job_order and self._job_order[0] in self._completed_jobs:
-                        self._job_order.pop(0)
-                    self._result_condition.notify_all()
+                if job_id in self._job_order:
+                    self._job_order.remove(job_id)
+                self._result_condition.notify_all()
+
+    def _deliver_result(self, payload: dict[str, Any]) -> bool:
+        try:
+            response = self.client.result(payload)
+        except (OSError, ValueError):
+            return False
+        if not response or not response.get("ok"):
+            return False
+        self._receipts.acknowledge(payload["job_id"])
+        return True
+
+    def _retry_results(self) -> None:
+        current = time.monotonic()
+        if current - self._last_receipt_attempt < 5.0:
+            return
+        self._last_receipt_attempt = current
+        for payload in self._receipts.pending():
+            if payload["job_id"] not in self._workers and not self._deliver_result(payload):
+                break
 
     def _send_job_result(
         self,
@@ -623,18 +664,19 @@ class CloudRelay:
         *,
         ordered: bool = True,
     ) -> None:
+        self._receipts.save(payload)
         if ordered:
             with self._result_condition:
                 if job_id in self._job_order:
                     index = self._job_order.index(job_id)
                     predecessors = list(self._job_order[:index])
                     deadline = time.monotonic() + 30.0
-                    while any(item not in self._completed_jobs for item in predecessors):
+                    while any(item in self._job_order for item in predecessors):
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break
                         self._result_condition.wait(timeout=min(0.5, remaining))
-        self.client.result(payload)
+        self._deliver_result(payload)
 
     def _process_job(self, job: dict[str, Any]) -> None:
         job_id = str(job.get("id") or "")
@@ -762,17 +804,11 @@ class CloudRelay:
             }
             if local_attachments:
                 ask_options["attachments"] = local_attachments
-            try:
-                result = self.hub.ask(
-                    str(job.get("text") or ""),
-                    **ask_options,
-                )
-            except TypeError:
-                result = self.hub.ask(
-                    str(job.get("text") or ""),
-                    source=str(job.get("source") or "web"),
-                    sync=False,
-                )
+            ask = self.hub.ask
+            params = inspect.signature(ask).parameters
+            if not any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+                ask_options = {key: value for key, value in ask_options.items() if key in params}
+            result = ask(str(job.get("text") or ""), **ask_options)
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
         if result.get("steered"):
@@ -782,7 +818,7 @@ class CloudRelay:
                 ordered=False,
             )
             return
-        if result.get("running") and result.get("turn_id"):
+        if (result.get("running") or result.get("queued")) and result.get("turn_id"):
             wait_turn = getattr(self.hub, "wait_turn", None)
             if callable(wait_turn):
                 final = wait_turn(str(result.get("turn_id")))
@@ -796,6 +832,8 @@ class CloudRelay:
                     "user_at": final.get("user_at"),
                     "answer_at": final.get("answer_at"),
                     "activities": list(final.get("activities") or [])[-60:],
+                    "inputs": list(final.get("inputs") or []),
+                    "turn_id": str(final.get("turn_id") or result.get("turn_id") or ""),
                 })
                 return
         self._send_job_result(job_id, {
@@ -808,6 +846,8 @@ class CloudRelay:
             "user_at": result.get("user_at"),
             "answer_at": result.get("answer_at"),
             "activities": list(result.get("activities") or [])[-60:],
+            "inputs": list(result.get("inputs") or []),
+            "turn_id": str(result.get("turn_id") or ""),
         })
 
     def _drain_outbox(self) -> None:
@@ -855,6 +895,7 @@ class CloudRelay:
         while not self._stop.is_set():
             try:
                 self._reap_worker()
+                self._retry_results()
                 self._drain_outbox()
                 self._drain_deletes()
                 self._import_once()

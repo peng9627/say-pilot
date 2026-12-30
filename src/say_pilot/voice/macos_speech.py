@@ -389,7 +389,7 @@ class MacOSSpeechClient:
         def run() -> None:
             try:
                 _run_helper(["authorize"], timeout_s=min(self.timeout_s + 20.0, 60.0))
-            except SttError:
+            except Exception:  # noqa: BLE001 - 预热失败不影响正式识别
                 pass
 
         threading.Thread(

@@ -81,6 +81,30 @@ def test_desktop_toggle_starts_and_pauses_hub_voice_loop(tmp_path, monkeypatch):
     assert loop.starts == 1
 
 
+def test_explicit_pause_does_not_restart_a_stopped_loop(tmp_path, monkeypatch):
+    bridge, holder = _bridge(tmp_path, monkeypatch)
+    bridge.command({"action": "toggle", "session_key": "desktop"})
+    loop = holder["loop"]
+    loop.active = False
+    loop.on_event({"type": "stopped", "transcript": "停止监听"})
+
+    result = bridge.command({"action": "toggle", "session_key": "desktop", "starting": False})
+
+    assert result["ok"] is True and result["running"] is False
+    assert loop.starts == 1 and not loop.running
+
+
+def test_explicit_start_keeps_an_active_loop_running(tmp_path, monkeypatch):
+    bridge, holder = _bridge(tmp_path, monkeypatch)
+    command = {"action": "toggle", "session_key": "desktop", "starting": True}
+    bridge.command(command)
+    result = bridge.command(command)
+
+    loop = holder["loop"]
+    assert result["ok"] is True and result["running"] is True
+    assert loop.starts == 1 and loop.stops == 0 and loop.running
+
+
 def test_cloud_relay_starts_when_configured(tmp_path, monkeypatch):
     starts = []
 
