@@ -1372,6 +1372,9 @@ class SayPilot:
                 f"{element_id} 没有可用的 DOM 句柄",
                 "重新 get_ui_tree 后再操作",
             )
+        if action == "type_text" and not value:
+            raise SayPilotError(ErrorCode.UNRESOLVABLE, "type_text 需要 value")
+        scroll_delta = coords.parse_scroll(value) if action == "scroll" else None
         drag_end = coords.parse_drag(value) if action == "drag" else None
         ws = self._cdp_ws(port, ref.get("target_id"))
         task_runtime.checkpoint("before_dispatch")
@@ -1391,7 +1394,8 @@ class SayPilot:
             cdp.secondary_click_backend(port, ws, backend, double=True)
             detail = "DOM dblclick"
         elif action == "scroll":
-            dy, dx = coords.parse_scroll(value)
+            assert scroll_delta is not None
+            dy, dx = scroll_delta
             res = cdp.scroll_backend(port, ws, backend, dy, dx)
             # 回读结果决定 detail 说什么：拿不到读数时不能编一个「已滚动」
             if isinstance(res, dict) and res.get("before") and res.get("after"):
@@ -1417,8 +1421,6 @@ class SayPilot:
                     "（起点未回读）"
                 )
         elif action == "type_text":
-            if not value:
-                raise SayPilotError(ErrorCode.UNRESOLVABLE, "type_text 需要 value")
             cdp.type_backend(port, ws, backend, value)
             detail = "DOM value + input/change"
         else:  # pragma: no cover - 已被 _CDP_ACTIONS 拦住

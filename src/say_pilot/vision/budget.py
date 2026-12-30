@@ -59,6 +59,8 @@ class ScreenshotBudget:
         old = self._shots.pop(capture_id, None)
         if old is not None:
             self._bytes -= old.size_bytes
+            if old.path != target:
+                self._unlink(old.path)
         self._shots[capture_id] = item
         self._bytes += item.size_bytes
         now = item.created_at

@@ -1228,6 +1228,20 @@ def test_web_logout_consumes_request_body_before_keepalive_reply(tmp_path, fake_
         server.stop()
 
 
+def test_web_server_bounds_public_connection_resources(tmp_path, fake_clis):
+    from say_pilot.hub import web as web_module
+
+    cfg = _make_cfg(tmp_path, fake_clis)
+    server = HubWebServer(_FakeHub(cfg), cfg, host="127.0.0.1", port=0, users="admin:web-pass")
+    server.start()
+    try:
+        assert isinstance(server._httpd, web_module._BoundedThreadingHTTPServer)
+        assert server._httpd.request_queue_size == web_module.HTTP_MAX_WORKERS
+        assert server._httpd._request_slots._value == web_module.HTTP_MAX_WORKERS
+    finally:
+        server.stop()
+
+
 def test_telegram_whitelist_commands_and_replies(tmp_path, monkeypatch, fake_clis):
     cfg = _make_cfg(tmp_path, fake_clis)
     cfg = replace(cfg, **{"telegram_" + "tok" + "en": "tg-key", "telegram_allowed_users": "42"})

@@ -631,23 +631,42 @@ def _cdp_actions(role: Role, props: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _nodes_to_tree(
-    raw_nodes: list[dict[str, Any]], origin: Rect | None, scale: float
+    raw_nodes: list[dict[str, Any]], origin: Rect | None, scale: float,
+    max_nodes: int = MAX_CDP_NODES,
 ) -> tuple[TreeNode, dict[str, Any]]:
     """把扁平节点表还原成树。返回 (根节点, id → 原始节点)。
 
     CDP 的节点表是扁平的 ``nodeId`` / ``childIds``，且**不保证顺序**，
     所以先建索引再自顶向下组装。
     """
-    by_id: dict[str, dict[str, Any]] = {str(n.get("nodeId")): n for n in raw_nodes}
+    if max_nodes <= 0:
+        raise ValueError("max_nodes must be positive")
+    by_id: dict[str, dict[str, Any]] = {
+        str(n.get("nodeId")): n
+        for n in raw_nodes
+        if isinstance(n, dict) and n.get("nodeId") is not None
+    }
     parent: dict[str, str] = {}
     for nid, n in by_id.items():
         for c in n.get("childIds") or []:
             parent[str(c)] = nid
 
+    roots = [nid for nid in by_id if nid not in parent]
+    if not roots:
+        return TreeNode(element_id="", role=Role.UNKNOWN), {}
+    selected: list[str] = []
+    pending = list(reversed(roots))
+    while pending and len(selected) < max_nodes:
+        nid = pending.pop()
+        if nid in selected or nid not in by_id:
+            continue
+        selected.append(nid)
+        pending.extend(reversed([str(c) for c in by_id[nid].get("childIds") or []]))
+    limited = {nid: by_id[nid] for nid in selected}
     index: dict[str, Any] = {}
 
     def build(nid: str, depth: int) -> TreeNode:
-        n = by_id[nid]
+        n = limited[nid]
         role, raw = _cdp_role(n)
         node = TreeNode(element_id="", role=role, real_role=raw, label=_label_of(n))
         # 未映射角色（paragraph / StaticText / none …）是网页里最多的东西。
@@ -674,12 +693,11 @@ def _nodes_to_tree(
         if depth >= 40:
             return node
         for c in n.get("childIds") or []:
-            node.children.append(build(str(c), depth + 1))
+            child_id = str(c)
+            if child_id in limited:
+                node.children.append(build(child_id, depth + 1))
         return node
 
-    roots = [nid for nid in by_id if nid not in parent]
-    if not roots:
-        return TreeNode(element_id="", role=Role.UNKNOWN), index
     root = build(roots[0], 0)
     return root, index
 
@@ -693,6 +711,9 @@ def fetch_tree(
 ) -> tuple[TreeNode, Session, dict[str, Any]]:
     """采集一个页面 target 的无障碍树。
 
+    ``target_id`` 只接受 ``/json/list`` 返回的页面 ID，始终精确匹配，
+    不把标题或 URL 当作关键字，避免多标签页误认领。
+
     返回 (根节点, 保持打开的 Session, 元信息)。Session 由调用方关闭——
     后续 ``act`` 需要复用同一个连接做 ``DOM.resolveNode`` / ``Runtime.callFunctionOn``。
     """
@@ -704,12 +725,12 @@ def fetch_tree(
             "浏览器可能只开了调试端口但没开页面；或该端口是其他应用的调试端点",
         )
     if target_id is not None:
-        picked = [t for t in targets if target_id in (t.get("id"), t.get("title"), t.get("url"))]
+        picked = [t for t in targets if t.get("id") == target_id]
         if not picked:
             raise SayPilotError(
                 ErrorCode.WINDOW_NOT_FOUND,
                 f"端口 {port} 上没有匹配 {target_id!r} 的页面",
-                "用 list_windows 的 pid 定位浏览器后，按 title/url 关键字选择",
+                "target_id 必须使用 list_targets 返回的页面 ID，页面关闭后请重新观察",
             )
         target = picked[0]
     else:
@@ -721,6 +742,7 @@ def fetch_tree(
         del tree
         raw = sess.call("Accessibility.getFullAXTree")
         nodes = raw.get("nodes") or []
+        raw_node_count = len(nodes)
         if not nodes:
             raise SayPilotError(
                 ErrorCode.UNRESOLVABLE, "该页面返回了空的无障碍树", "页面可能还没加载完"
@@ -730,7 +752,7 @@ def fetch_tree(
         css = metrics.get("cssVisualViewport") or {}
         origin = Rect(float(css.get("pageX", 0)), float(css.get("pageY", 0)),
                       float(css.get("clientWidth", 0)), float(css.get("clientHeight", 0)))
-        root, index = _nodes_to_tree(nodes, origin, 1.0)
+        root, index = _nodes_to_tree(nodes, origin, 1.0, max_nodes=MAX_CDP_NODES)
         if include_boxes:
             _fill_boxes(sess, index, limit=MAX_CDP_NODES)
             _apply_boxes(root, index)
@@ -739,7 +761,9 @@ def fetch_tree(
             "target_id": target.get("id"),
             "title": target.get("title"),
             "url": target.get("url"),
-            "node_count": len(nodes),
+            "node_count": len(index),
+            "raw_node_count": raw_node_count,
+            "truncated": raw_node_count > len(index),
             "css_viewport": origin.to_dict(),
         }
         return root, sess, meta

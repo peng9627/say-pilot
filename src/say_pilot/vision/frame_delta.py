@@ -273,6 +273,12 @@ class FrameDeltaCache:
         )
         candidate = replace(candidate, metadata_bytes=self._metadata_bytes(candidate))
         stored = self._store(candidate)
+        if not stored:
+            # 预算淘汰可能同时清掉旧 base。不能返回引用已不存在的 delta。
+            mode = "base"
+            base_id = None
+            changed = tiles
+            reason = reason or "budget_exceeded"
         return FrameDeltaResult(
             mode=mode,
             frame_id=frame_id,

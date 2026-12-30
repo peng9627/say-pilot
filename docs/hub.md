@@ -233,7 +233,7 @@ Cloudflare Worker 的 Durable Object 保存云端会话历史，本机启动时�
 
 ## 运行方式
 
-hub 不再作为独立桌面 App 打包或安装；桌面端只保留 `say-pilot.app`。hub 继续作为命令行工具使用：
+hub 作为 Python 命令行工具使用，桌面面板只在开发壳或 Python 回退面板中按需启动：
 
 ```bash
 .venv/bin/pip install -e '.[voice]'
@@ -241,7 +241,7 @@ say-pilot-hub check
 say-pilot-hub serve
 ```
 
-hub 的辅助功能、屏幕录制和麦克风权限跟随启动它的宿主进程。由 Codex 或其他桌面宿主启动时使用宿主授权；由 `say-pilot.app` 托管时归 `com.saypilot.desktop`。不要让 hub 通过 launchd 单独常驻后期待继承 Electron 的授权。
+hub 的辅助功能、屏幕录制和麦克风权限跟随启动它的宿主进程。不要让 hub 通过 launchd 单独常驻后期待继承桌面壳的授权。
 
 ## 与旧 tgbot-codex 的关系
 

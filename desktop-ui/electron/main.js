@@ -19,9 +19,6 @@ let nextBridgeCommandId = 0;
 const pendingBridgeCommands = new Map();
 
 function rendererDirectory() {
-  if (app.isPackaged) {
-    return __dirname;
-  }
   return path.resolve(__dirname, '..');
 }
 
@@ -61,7 +58,6 @@ function showMainWindow() {
   setPanelMode('compact');
   sendWindowCommand('compact');
   mainWindow.showInactive();
-  mainWindow.focus();
   setTimeout(function () {
     if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
       return;
@@ -161,22 +157,6 @@ function resolveBridgeLaunch() {
       cwd: path.dirname(executable),
       env: Object.assign({}, process.env),
     };
-  }
-
-  if (app.isPackaged && process.resourcesPath) {
-    const backendDir = path.join(process.resourcesPath, 'say-pilot-ui-bridge');
-    const executable = path.join(
-      backendDir,
-      process.platform === 'win32' ? 'say-pilot-ui-bridge.exe' : 'say-pilot-ui-bridge'
-    );
-    if (fs.existsSync(executable)) {
-      return {
-        command: executable,
-        args: [],
-        cwd: app.getPath('home'),
-        env: Object.assign({}, process.env),
-      };
-    }
   }
 
   const projectRoot = path.resolve(

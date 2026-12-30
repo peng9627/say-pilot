@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -165,13 +166,36 @@ class SessionLedger:
     ) -> HandleRecord:
         with self._lock:
             key = _session_key(session)
+            if (not isinstance(handle_id, str)
+                    or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}", handle_id)):
+                raise SayPilotError(
+                    ErrorCode.UNRESOLVABLE,
+                    "句柄编号格式无效",
+                    "句柄编号只能以字母开头，并包含字母、数字、下划线、点、冒号或短横线",
+                )
+            if (key, handle_id) in self._handles:
+                raise SayPilotError(
+                    ErrorCode.UNRESOLVABLE,
+                    f"句柄 {handle_id} 已在当前会话登记",
+                    "重新观察后使用新的句柄编号，不能覆盖仍有效的句柄",
+                )
+            if not isinstance(channel, str) or not channel.strip():
+                raise SayPilotError(ErrorCode.UNRESOLVABLE, "句柄通道不能为空")
+            try:
+                ttl_value = float(ttl)
+            except (TypeError, ValueError) as exc:
+                raise SayPilotError(ErrorCode.UNRESOLVABLE, "句柄 ttl 必须是正的有限数字") from exc
+            if not math.isfinite(ttl_value) or ttl_value <= 0:
+                raise SayPilotError(ErrorCode.UNRESOLVABLE, "句柄 ttl 必须是正的有限数字")
+            if not isinstance(metadata, (dict, type(None))):
+                raise SayPilotError(ErrorCode.UNRESOLVABLE, "句柄 metadata 必须是对象")
             state = self._state(key)
             now = time.time()
             record = HandleRecord(
                 handle_id=handle_id, session_id=key, epoch=state.epoch, pid=pid,
                 window_id=window_id, channel=channel,
                 target_identity=str(target_identity), created_at=now,
-                expires_at=now + ttl, evidence_id=evidence_id,
+                expires_at=now + ttl_value, evidence_id=evidence_id,
                 metadata=dict(metadata or {}),
             )
             self._handles[(key, handle_id)] = record

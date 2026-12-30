@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 import struct
 import subprocess
 import tempfile
@@ -227,6 +228,7 @@ def _image_size(path: Path) -> tuple[int, int]:
 #: 一次性目录；``drop_shot`` 靠「父目录 == 系统临时目录 + 带这个前缀 + 已空」
 #: 三条一起判断目录是不是我们自己建的，绝不只看名字。
 TEMP_DIR_PREFIX = "say-pilot-"
+_SHOT_FILENAME_RE = re.compile(r"^win\d+_\d+\.(?:png|jpe?g|tiff)$", re.IGNORECASE)
 
 
 #: 截图保留时长（秒）。
@@ -266,7 +268,10 @@ def prune_shots(
     cutoff = time.time() - ttl
     removed = 0
     try:
-        entries = [f for f in out_dir.iterdir() if f.is_file() and f.name.startswith("win")]
+        entries = [
+            f for f in out_dir.iterdir()
+            if f.is_file() and _SHOT_FILENAME_RE.fullmatch(f.name)
+        ]
     except (OSError, FileNotFoundError):
         return 0
 

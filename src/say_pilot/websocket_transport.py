@@ -78,7 +78,12 @@ class WebSocketMCPApp:
                 payload = message.get("text")
                 if payload is None:
                     raw = message.get("bytes")
-                    payload = raw.decode("utf-8") if raw is not None else None
+                    if raw is not None:
+                        try:
+                            payload = raw.decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            await send_stream.send(exc)
+                            continue
                 if payload is None:
                     continue
                 try:
@@ -155,6 +160,10 @@ class WebSocketMCPApp:
                 "code": 1008,
                 "reason": "WebSocket 必须请求 mcp 子协议",
             })
+            return
+        connection = await receive()
+        if connection.get("type") != "websocket.connect":
+            await send({"type": "websocket.close", "code": 1002, "reason": "握手顺序无效"})
             return
         await send({"type": "websocket.accept", "subprotocol": "mcp"})
         await self._run_websocket(receive, send)

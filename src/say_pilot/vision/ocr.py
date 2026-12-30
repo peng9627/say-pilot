@@ -58,6 +58,14 @@ def recognize_region(
     for item in raw or []:
         if not isinstance(item, OCRToken) or not item.text.strip():
             continue
+        try:
+            finite = all(math.isfinite(float(value)) for value in (
+                item.x, item.y, item.width, item.height, item.confidence,
+            ))
+        except (TypeError, ValueError):
+            finite = False
+        if not finite:
+            continue
         if item.confidence < min_confidence:
             continue
         if (item.x < 0 or item.y < 0 or item.width <= 0 or item.height <= 0

@@ -21,17 +21,13 @@ shots/
 # Cloudflare 本地调试
 cloudflare/.wrangler/
 cloudflare/.dev.vars
+cloudflare/node_modules/
 
 # 真机诊断产物（截图与一次性探针脚本，不入库）
 artifacts/
 
 # macOS
 .DS_Store
-
-# Tauri
-desktop-ui/src-tauri/target/
-desktop-ui/src-tauri/gen/
-desktop-ui/src-tauri/icons/icon.png
 
 # Electron
 desktop-ui/electron/node_modules/

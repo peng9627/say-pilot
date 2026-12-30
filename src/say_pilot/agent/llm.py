@@ -157,7 +157,9 @@ async def _post_async(request: urllib.request.Request, timeout: float) -> bytes:
         import httpx as http
 
     try:
-        async with http.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        # 请求头包含 Authorization，禁止跟随重定向，避免密钥被转发到
+        # 配置地址以外的主机。
+        async with http.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             async with client.stream(
                 "POST", request.full_url, content=request.data, headers=dict(request.header_items()),
             ) as response:

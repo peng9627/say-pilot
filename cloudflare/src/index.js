@@ -10,6 +10,10 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_ASK_BODY_BYTES = 30 * 1024 * 1024;
 const MAX_ASK_CHARS = 20000;
 const TEXT_ENCODER = new TextEncoder();
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_LOCK_MS = 60 * 1000;
+const LOGIN_FAILURES = new Map();
 const SOURCE_LABELS = Object.freeze({
   desktop: "本地语音",
   web: "网页",
@@ -154,8 +158,38 @@ function isTelegramSecretValid(request, env) {
 }
 
 async function readJson(request, maxBytes = MAX_BODY_BYTES) {
-  const raw = await request.text();
-  if (TEXT_ENCODER.encode(raw).length > maxBytes) return null;
+  const declaredLength = Number(request.headers.get("content-length") || 0);
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) return null;
+  let raw = "";
+  if (request.body && typeof request.body.getReader === "function") {
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          return null;
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    raw = new TextDecoder().decode(bytes);
+  } else {
+    raw = await request.text();
+    if (TEXT_ENCODER.encode(raw).length > maxBytes) return null;
+  }
   if (!raw.trim()) return {};
   try {
     const value = JSON.parse(raw);
@@ -163,6 +197,34 @@ async function readJson(request, maxBytes = MAX_BODY_BYTES) {
   } catch {
     return null;
   }
+}
+
+function loginClientKey(request, username) {
+  const address = request.headers.get("cf-connecting-ip") || "unknown";
+  return `${address}:${username}`;
+}
+
+function loginThrottle(request, username, success) {
+  const key = loginClientKey(request, username);
+  const now = Date.now();
+  for (const [entryKey, entry] of LOGIN_FAILURES) {
+    if (now - entry.updated_at > LOGIN_WINDOW_MS) LOGIN_FAILURES.delete(entryKey);
+  }
+  const current = LOGIN_FAILURES.get(key);
+  if (current && current.locked_until > now) {
+    return Math.ceil((current.locked_until - now) / 1000);
+  }
+  if (success) {
+    LOGIN_FAILURES.delete(key);
+    return 0;
+  }
+  const next = current && now - current.updated_at <= LOGIN_WINDOW_MS
+    ? { failures: current.failures + 1, updated_at: now, locked_until: current.locked_until }
+    : { failures: 1, updated_at: now, locked_until: 0 };
+  if (next.failures >= LOGIN_MAX_FAILURES) next.locked_until = now + LOGIN_LOCK_MS;
+  LOGIN_FAILURES.set(key, next);
+  while (LOGIN_FAILURES.size > 10000) LOGIN_FAILURES.delete(LOGIN_FAILURES.keys().next().value);
+  return next.locked_until > now ? Math.ceil((next.locked_until - now) / 1000) : 0;
 }
 
 function centerStub(env) {
@@ -186,11 +248,24 @@ async function uploadWebAttachments(env, items) {
   for (const attachment of items) {
     const { response, data } = await callCenterJson(env, "/internal/upload", { attachment });
     if (!response.ok || !data.ok || !data.attachment) {
+      if (uploaded.length) {
+        await callCenterJson(env, "/internal/attachment-delete", {
+          tokens: uploaded.map((item) => item.token),
+        });
+      }
       return { ok: false, error: data.error || "ATTACHMENT_UPLOAD_FAILED", message: data.message || "上传附件失败" };
     }
     uploaded.push(data.attachment);
   }
   return { ok: true, attachments: uploaded };
+}
+
+async function deleteWebAttachments(env, attachments) {
+  const tokens = (Array.isArray(attachments) ? attachments : [])
+    .map((item) => String(item?.token || ""))
+    .filter(Boolean);
+  if (!tokens.length) return;
+  await callCenterJson(env, "/internal/attachment-delete", { tokens });
 }
 
 function setCookieHeader(value, maxAge, secure) {
@@ -209,9 +284,16 @@ async function handleLogin(request, env, url) {
   const credential = String(payload["pass" + "word"] || "");
   const users = parseWebUsers(env.WEB_USERS);
   const expected = users[username];
+  const blockedFor = loginThrottle(request, username, false);
+  if (blockedFor) {
+    return json({ ok: false, error: "LOGIN_RATE_LIMITED", message: "登录尝试过多，请稍后重试" }, 429, {
+      "retry-after": String(blockedFor),
+    });
+  }
   if (!username || !credential || !expected || !constantTimeEqual(credential, expected)) {
     return json({ ok: false, error: "INVALID_CREDENTIALS", message: "用户名或密码不正确" }, 401);
   }
+  loginThrottle(request, username, true);
   const token = await issueSession(env, username, expected);
   if (!token) return json({ ok: false, error: "WEB_SESSION_SECRET_MISSING", message: "服务尚未配置登录签名密钥" }, 503);
   return json({ ok: true, username }, 200, {
@@ -226,26 +308,28 @@ function handleLogout(url) {
 }
 
 async function handleWebApi(request, env, url) {
-  if (!(await currentWebUser(request, env))) {
+  const user = await currentWebUser(request, env);
+  if (!user) {
     return json({ ok: false, error: "UNAUTHORIZED", message: "请先登录" }, 401);
   }
+  const callWeb = (path, payload = {}) => callCenter(env, path, { ...payload, web_user: user });
   const host = String(url.searchParams.get("host") || "").trim();
   if (url.pathname === "/api/hosts" && request.method === "GET") {
-    return callCenter(env, "/internal/hosts");
+    return callWeb("/internal/hosts");
   }
   if (url.pathname === "/api/status" && request.method === "GET") {
-    return callCenter(env, "/internal/status", { host_id: host });
+    return callWeb("/internal/status", { host_id: host });
   }
   if (url.pathname === "/api/conversations" && request.method === "GET") {
-    return callCenter(env, "/internal/conversations", { host_id: host });
+    return callWeb("/internal/conversations", { host_id: host });
   }
   if (url.pathname === "/api/approvals" && request.method === "GET") {
-    return callCenter(env, "/internal/approvals", { host_id: host });
+    return callWeb("/internal/approvals", { host_id: host });
   }
   if (url.pathname === "/api/approvals/decide" && request.method === "POST") {
     const payload = await readJson(request);
     if (!payload) return json({ ok: false, error: "BAD_JSON", message: "请求格式错误" }, 400);
-    return callCenter(env, "/internal/approval-decide", {
+    return callWeb("/internal/approval-decide", {
       id: String(payload.id || "").trim(),
       decision: String(payload.decision || "").trim(),
       host_id: String(payload.host || host || "").trim(),
@@ -257,7 +341,7 @@ async function handleWebApi(request, env, url) {
     if (!payload) return json({ ok: false, error: "BAD_JSON", message: "请求格式错误" }, 400);
     const id = String(payload.id || "").trim();
     if (!id) return json({ ok: false, error: "EMPTY_ID", message: "缺少会话编号" }, 400);
-    return callCenter(env, "/internal/delete", {
+    return callWeb("/internal/delete", {
       conversation_id: id,
       host_id: String(payload.host || host || "").trim(),
       origin: "web",
@@ -266,12 +350,12 @@ async function handleWebApi(request, env, url) {
   }
   if (url.pathname.startsWith("/api/conversations/") && request.method === "GET") {
     const id = decodeURIComponent(url.pathname.slice("/api/conversations/".length));
-    return callCenter(env, "/internal/conversation", { id });
+    return callWeb("/internal/conversation", { id });
   }
   if (url.pathname === "/api/new" && request.method === "POST") {
     const payload = await readJson(request);
     if (!payload) return json({ ok: false, error: "BAD_JSON", message: "请求格式错误" }, 400);
-    return callCenter(env, "/internal/new", {
+    return callWeb("/internal/new", {
       host_id: String(payload.host || host || "").trim(),
       source: "web",
     });
@@ -286,17 +370,25 @@ async function handleWebApi(request, env, url) {
     if (text.length > MAX_ASK_CHARS) return json({ ok: false, error: "TEXT_TOO_LONG", message: "消息过长" }, 400);
     const uploaded = await uploadWebAttachments(env, checked.attachments);
     if (!uploaded.ok) return json(uploaded, 400);
-    return callCenter(env, "/internal/ask", {
-      text,
-      attachments: uploaded.attachments,
-      source: "web",
-      host_id: String(payload.host || host || "").trim(),
-    });
+    try {
+      const response = await callWeb("/internal/ask", {
+        text,
+        attachments: uploaded.attachments,
+        source: "web",
+        host_id: String(payload.host || host || "").trim(),
+      });
+      const result = await response.clone().json().catch(() => null);
+      if (!response.ok || !result?.ok) await deleteWebAttachments(env, uploaded.attachments);
+      return response;
+    } catch (error) {
+      await deleteWebAttachments(env, uploaded.attachments);
+      throw error;
+    }
   }
   if (url.pathname === "/api/stop" && request.method === "POST") {
     const payload = await readJson(request);
     if (!payload) return json({ ok: false, error: "BAD_JSON", message: "请求格式错误" }, 400);
-    return callCenter(env, "/internal/stop", {
+    return callWeb("/internal/stop", {
       host_id: String(payload.host || host || "").trim(),
       source: "web",
     });
@@ -311,11 +403,11 @@ async function handleWebApi(request, env, url) {
     for (const key of ["agent", "brain_model", "workspace", "project"]) {
       if (Object.prototype.hasOwnProperty.call(payload, key)) centerPayload[key] = payload[key];
     }
-    return callCenter(env, "/internal/settings", centerPayload);
+    return callWeb("/internal/settings", centerPayload);
   }
   if (url.pathname.startsWith("/api/jobs/") && request.method === "GET") {
     const id = decodeURIComponent(url.pathname.slice("/api/jobs/".length));
-    return callCenter(env, "/internal/job", { id });
+    return callWeb("/internal/job", { id });
   }
   return json({ ok: false, error: "NOT_FOUND", message: "未找到该路径" }, 404);
 }
@@ -330,6 +422,7 @@ async function handleAgent(request, env, url) {
   const routes = {
     "/agent/poll": "/internal/poll",
     "/agent/result": "/internal/result",
+    "/agent/stop": "/internal/stop",
     "/agent/exchange": "/internal/exchange",
     "/agent/import": "/internal/import",
     "/agent/delete": "/internal/delete",
@@ -745,7 +838,8 @@ export default {
       }
       return json({ ok: false, error: "NOT_FOUND", message: "未找到该路径" }, 404);
     } catch (error) {
-      return json({ ok: false, error: "INTERNAL_ERROR", message: String(error?.message || error) }, 500);
+      console.error("say-pilot worker request failed", error);
+      return json({ ok: false, error: "INTERNAL_ERROR", message: "服务暂时不可用，请稍后重试" }, 500);
     }
   },
 };

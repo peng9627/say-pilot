@@ -430,31 +430,34 @@ def _win_click(point: Point, button: str = "left", count: int = 1) -> None:
 
 def _win_drag(start: Point, end: Point, button: str = "left") -> None:
     """与 mac 版同样的约束：先小幅移动，中间用带按键状态的移动，终点抬起。"""
+    if button not in _WIN_BUTTONS:
+        raise SayPilotError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            f"不支持的鼠标按钮 {button!r}",
+            "可用：left / right / middle",
+        )
     _win_move(start)
     time.sleep(PRE_DRAG_SETTLE_SEC)
-    down, up = (
-        (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP)
-        if button == "left"
-        else (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP)
-    )
-    _send(_mouse_input(start.x, start.y, down))
-    time.sleep(CLICK_GAP_SEC)
+    down, up = _WIN_BUTTONS[button]
+    pressed = False
+    try:
+        _send(_mouse_input(start.x, start.y, down))
+        pressed = True
+        time.sleep(CLICK_GAP_SEC)
 
-    steps = max(2, DRAG_STEPS)
-    for i in range(1, steps + 1):
-        t = i / steps
-        x = start.x + (end.x - start.x) * t
-        y = start.y + (end.y - start.y) * t
-        # 带 MOUSEEVENTF_MOVE 且按键仍处于按下状态 = 拖拽帧。
-        # 坐标必须走 ``_move_input`` 归一化：``MOUSEEVENTF_ABSOLUTE`` 的坐标空间
-        # 是 0..65535（映射到主屏），直接塞像素值会被当成「屏幕左上角附近」，
-        # 拖拽轨迹会整个塌到角落——而按下/抬起在各自事件里带坐标、不受影响，
-        # 于是表现为「按下了、抬起在终点，中间什么都没拖到」。
-        _send(_move_input(Point(x, y)))
-        _user32().SetCursorPos(int(round(x)), int(round(y)))
-        time.sleep(DRAG_STEP_GAP_SEC)
-
-    _send(_mouse_input(end.x, end.y, up))
+        steps = max(2, DRAG_STEPS)
+        for i in range(1, steps + 1):
+            barge_in.check()
+            t = i / steps
+            x = start.x + (end.x - start.x) * t
+            y = start.y + (end.y - start.y) * t
+            # 带 MOUSEEVENTF_MOVE 且按键仍处于按下状态 = 拖拽帧。
+            _send(_move_input(Point(x, y)))
+            _user32().SetCursorPos(int(round(x)), int(round(y)))
+            time.sleep(DRAG_STEP_GAP_SEC)
+    finally:
+        if pressed:
+            _send(_mouse_input(end.x, end.y, up))
 
 
 def _key_input(vk: int, scan: int = 0, flags: int = 0, unicode_char: int = 0) -> _INPUT:
@@ -674,6 +677,7 @@ def _win_type_text(text: str) -> None:
         return
     chunk = 64
     for i in range(0, len(encoded), chunk):
+        barge_in.check()
         part = encoded[i : i + chunk]
         events: list[_INPUT] = []
         for ch in part:
@@ -707,6 +711,7 @@ def _surrogates(code: int) -> tuple[int, int]:
 #: 滚轮单位。macOS 的 line 单位约 10px/格，一格 wheel delta = 1 line。
 #: ``scroll()`` 每格发 ``SCROLL_LINES_PER_TICK`` 条 line，避免单次大位移被阻尼吃掉。
 SCROLL_LINES_PER_TICK = 3
+MAX_SCROLL_AMOUNT = 1000
 
 #: CGEvent 里的 scroll phase 字段。合成事件默认 phase=0（无相位），macOS 的
 #: 事件路由会把它当「孤立事件」处理：首个事件常被用于把指针附着到目标视图而丢失，
@@ -1201,6 +1206,11 @@ def parse_scroll(value: str | None) -> tuple[int, int]:
             raise SayPilotError(
                 ErrorCode.ACTION_UNSUPPORTED, f"scroll 数量不是整数：{amount!r}"
             ) from e
+        if n <= 0 or n > MAX_SCROLL_AMOUNT:
+            raise SayPilotError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                f"scroll 数量必须在 1 到 {MAX_SCROLL_AMOUNT} 之间：{amount!r}",
+            )
         if axis in ("down", "up"):
             return (n if axis == "down" else -n), 0
         if axis in ("right", "left"):

@@ -343,18 +343,19 @@ def diff_window(
             unknown=True, note=f"截图失败，无法判断界面是否变化：{e.message}",
         )
 
-    ratio, _ = compare_samples(before[1], after[1])
-    # 临时截图不清理会每次动作泄漏两份 PNG（几百 KB ~ 数 MB）。
-    # 自拍的 before 与 after 都要删；外面传进来的 before 由调用方自己删。
-    _dispose(after[0])
-    if owns_before:
-        _dispose(before[0])
-    return DiffResult(
-        changed=ratio > change_ratio,
-        ratio=ratio,
-        sample=size,
-        capture_ms=(time.perf_counter() - started) * 1000,
-    )
+    try:
+        ratio, _ = compare_samples(before[1], after[1])
+        return DiffResult(
+            changed=ratio > change_ratio,
+            ratio=ratio,
+            sample=size,
+            capture_ms=(time.perf_counter() - started) * 1000,
+        )
+    finally:
+        # compare_samples 失败时也必须释放自建截图，避免异常路径持续泄漏文件。
+        _dispose(after[0])
+        if owns_before:
+            _dispose(before[0])
 
 
 def take_before(window_id: int, size: int = DEFAULT_SAMPLE) -> tuple[Path, list[int]] | None:

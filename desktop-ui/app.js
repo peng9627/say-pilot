@@ -43,6 +43,25 @@
   };
 
   let collapseTimer = null;
+  let nativeEventCleanup = [];
+
+  function clearNativeEventListeners() {
+    const cleanup = nativeEventCleanup;
+    nativeEventCleanup = [];
+    for (const remove of cleanup) {
+      try {
+        remove();
+      } catch (_error) {
+        // 页面卸载时监听器可能已经由宿主清理，忽略重复清理即可。
+      }
+    }
+  }
+
+  function rememberNativeEventCleanup(remove) {
+    if (typeof remove === "function") {
+      nativeEventCleanup.push(remove);
+    }
+  }
 
   function currentSession() {
     return state.sessions.get(state.selectedKey) || null;
@@ -260,12 +279,8 @@
     return bridge && typeof bridge.invoke === "function" ? bridge : null;
   }
 
-  function isTauri() {
-    return Boolean(window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
-  }
-
   function hasNativeBridge() {
-    return Boolean(electronBridge() || isTauri());
+    return Boolean(electronBridge());
   }
 
   function invoke(command, payload) {
@@ -273,10 +288,7 @@
     if (bridge) {
       return bridge.invoke(command, payload || {});
     }
-    if (!isTauri()) {
-      return Promise.resolve(null);
-    }
-    return window.__TAURI__.core.invoke(command, payload || {});
+    return Promise.resolve(null);
   }
 
   function finishWindowDrag(event) {
@@ -459,22 +471,17 @@
   }
 
   async function connect() {
+    clearNativeEventListeners();
     const bridge = electronBridge();
     if (bridge && typeof bridge.onBridgeEvent === "function") {
       if (typeof bridge.onWindowCommand === "function") {
-        bridge.onWindowCommand((command) => {
+        rememberNativeEventCleanup(bridge.onWindowCommand((command) => {
           if (command === "compact") {
             resetToCompact();
           }
-        });
+        }));
       }
-      bridge.onBridgeEvent(handleBridgeEvent);
-      await send("snapshot", {});
-      return;
-    }
-    const listen = window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen;
-    if (isTauri() && listen) {
-      await listen("bridge-event", handleBridgeEvent);
+      rememberNativeEventCleanup(bridge.onBridgeEvent(handleBridgeEvent));
       await send("snapshot", {});
       return;
     }
@@ -482,6 +489,8 @@
     state.connected = true;
     render();
   }
+
+  window.addEventListener("beforeunload", clearNativeEventListeners, { once: true });
 
   function showActionFailure(error, fallback) {
     state.actionError = `${fallback}：${error && error.message ? error.message : error}`;

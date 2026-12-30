@@ -120,6 +120,63 @@ test("迟到的同步不能复活已删除会话", async () => {
   assert.equal((await center.conversation({ id: "chat" })).ok, false);
 });
 
+test("网页用户只能读取和删除自己创建的会话与任务", async () => {
+  const { center } = await setup();
+  const aliceJob = await center.ask({ web_user: "alice", source: "web", text: "alice" });
+  const alicePoll = await center.poll({ agent });
+  await center.result({ job_id: alicePoll.job.id, ok: true, answer: "a", conversation_id: "alice-chat" });
+  const bobJob = await center.ask({ web_user: "bob", source: "web", text: "bob" });
+  assert.equal((await center.conversations({ web_user: "alice" })).conversations.map((item) => item.id).join(), "alice-chat");
+  assert.equal((await center.conversation({ id: "alice-chat", web_user: "bob" })).ok, false);
+  assert.equal((await center.deleteConversation({ id: "alice-chat", web_user: "bob", origin: "web" })).ok, false);
+  assert.equal((await center.job({ id: bobJob.job_id, web_user: "alice" })).ok, false);
+});
+
+test("附件删除和过期清理会移除元数据及分块", async () => {
+  const { center, storage } = await setup();
+  const uploaded = await center.upload({ attachment: {
+    name: "note.txt",
+    mime: "text/plain",
+    data: "data:text/plain;base64,SGk=",
+  } });
+  const token = uploaded.attachment.token;
+  assert.ok(storage.data.has(`upload:${token}`));
+  assert.equal((await center.deleteUpload({ tokens: [token] })).ok, true);
+  assert.equal(storage.data.has(`upload:${token}`), false);
+  await storage.put(`upload:${token}`, {
+    token,
+    name: "note.txt",
+    mime: "text/plain",
+    size: 2,
+    kind: "text",
+    chunks: 1,
+    created_at: 1,
+  });
+  await storage.put(`upload:${token}:0`, "SGk=");
+  await center._pruneUploads(true);
+  assert.equal(storage.data.has(`upload:${token}`), false);
+  assert.equal(storage.data.has(`upload:${token}:0`), false);
+});
+
+test("网页用户只能看到并操作自己认领的主机", async () => {
+  const { center } = await setup();
+  assert.equal((await center.hosts({ web_user: "alice" })).hosts.length, 1);
+  assert.equal((await center.hosts({ web_user: "bob" })).hosts.length, 1);
+  assert.equal((await center.settings({ web_user: "alice", host_id: "host", agent: "codex" })).ok, true);
+  assert.equal((await center.hosts({ web_user: "bob" })).hosts.length, 0);
+  assert.equal((await center.status({ web_user: "bob", host_id: "host" })).host_id, "");
+  assert.equal((await center.settings({ web_user: "bob", host_id: "host", agent: "codex" })).ok, false);
+  assert.equal((await center.status({ web_user: "alice", host_id: "host" })).host_id, "host");
+});
+
+test("读取未认领任务不会抢占网页主机权限", async () => {
+  const { center } = await setup();
+  const { job_id } = await center.ask({ source: "desktop", text: "本机任务" });
+  assert.equal((await center.job({ id: job_id, web_user: "alice" })).ok, true);
+  const host = (await center.hosts({ web_user: "bob" })).hosts[0];
+  assert.equal(host.host_id, "host");
+});
+
 test("空闲轮询无需重新读取 200 个已完成任务", async () => {
   const { center, storage } = await setup();
   for (let index = 0; index < 200; index++) {

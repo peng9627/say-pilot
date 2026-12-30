@@ -21,12 +21,24 @@
 
 from __future__ import annotations
 
+import math
+
 from ..types import SayPilotError, ErrorCode, Point, Rect, Role
 
 #: 模型给出的坐标被当成「一个点」时的默认包围盒半径（逻辑点）。
 #: 25pt ≈ 一颗 44pt 触控目标的四分之一，足够让中心点落在原指位置，
 #: 同时不会被 EDGE_MARGIN 误判为越界。
 DEFAULT_POINT_RADIUS = 12.0
+
+
+def _finite(value: float | int, name: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, f"{name} 必须是有限数字") from exc
+    if not math.isfinite(number):
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, f"{name} 必须是有限数字")
+    return number
 
 
 def clamp_rect_to_window(rect: Rect, window: Rect, radius: float = DEFAULT_POINT_RADIUS) -> Rect:
@@ -37,8 +49,22 @@ def clamp_rect_to_window(rect: Rect, window: Rect, radius: float = DEFAULT_POINT
     正确做法是把框收缩到窗口内，并把中心点拉到窗口可视区内部——
     这样点击仍然落在用户看得见的地方，语义等价。
     """
+    radius_value = _finite(radius, "radius")
+    if radius_value <= 0:
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, "radius 必须大于 0")
+    rect = Rect(
+        x=_finite(rect.x, "x"), y=_finite(rect.y, "y"),
+        width=_finite(rect.width, "width"), height=_finite(rect.height, "height"),
+    )
+    window = Rect(
+        x=_finite(window.x, "window.x"), y=_finite(window.y, "window.y"),
+        width=_finite(window.width, "window.width"),
+        height=_finite(window.height, "window.height"),
+    )
+    if window.width <= 0 or window.height <= 0:
+        raise SayPilotError(ErrorCode.OUT_OF_BOUNDS, "窗口尺寸无效")
     if rect.width <= 0 or rect.height <= 0:
-        rect = Rect(rect.x, rect.y, radius * 2, radius * 2)
+        rect = Rect(rect.x, rect.y, radius_value * 2, radius_value * 2)
     x = max(rect.x, window.x)
     y = max(rect.y, window.y)
     x2 = min(rect.x + rect.width, window.x + window.width)
@@ -53,7 +79,15 @@ def clamp_rect_to_window(rect: Rect, window: Rect, radius: float = DEFAULT_POINT
 
 
 def point_to_rect(p: Point, radius: float = DEFAULT_POINT_RADIUS) -> Rect:
-    return Rect(x=p.x - radius, y=p.y - radius, width=radius * 2, height=radius * 2)
+    radius_value = _finite(radius, "radius")
+    if radius_value <= 0:
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, "radius 必须大于 0")
+    return Rect(
+        x=_finite(p.x, "x") - radius_value,
+        y=_finite(p.y, "y") - radius_value,
+        width=radius_value * 2,
+        height=radius_value * 2,
+    )
 
 
 def resolve_box(
@@ -68,9 +102,18 @@ def resolve_box(
         raise SayPilotError(
             ErrorCode.UNRESOLVABLE, "必须给出 x / y 坐标", "坐标为全局逻辑坐标"
         )
-    if width is None or height is None or width <= 0 or height <= 0:
-        return point_to_rect(Point(float(x), float(y)), radius)
-    return Rect(x=float(x), y=float(y), width=float(width), height=float(height))
+    x_value = _finite(x, "x")
+    y_value = _finite(y, "y")
+    radius_value = _finite(radius, "radius")
+    if radius_value <= 0:
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, "radius 必须大于 0")
+    if width is None or height is None:
+        return point_to_rect(Point(x_value, y_value), radius_value)
+    width_value = _finite(width, "width")
+    height_value = _finite(height, "height")
+    if width_value <= 0 or height_value <= 0:
+        return point_to_rect(Point(x_value, y_value), radius_value)
+    return Rect(x=x_value, y=y_value, width=width_value, height=height_value)
 
 
 def as_target_spec(
@@ -82,7 +125,8 @@ def as_target_spec(
     但不能盲信：非法值一律退化成 Role.UNKNOWN，避免污染 RISKY 判定与降级逻辑。
     """
     r = _coerce_role(role)
-    return ("", r, label or "", bounds, max(0.0, min(1.0, confidence)))
+    confidence_value = _finite(confidence, "confidence")
+    return ("", r, label or "", bounds, max(0.0, min(1.0, confidence_value)))
 
 
 _ROLE_WORDS = {

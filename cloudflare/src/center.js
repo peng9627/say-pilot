@@ -9,6 +9,8 @@ const MAX_EXCHANGE_IDS = 500;
 const MAX_HOSTS = 50;
 const MAX_DELETED_IDS = 500;
 const MAX_HISTORY_MESSAGES = 30;
+const UPLOAD_TTL_SECONDS = 60 * 60;
+const MAX_UPLOAD_RECORDS = 500;
 import { publicMetadata, validateAttachments } from "./attachments.js";
 const ONLINE_WINDOW_SECONDS = 45;
 const MAX_ACTIVITY_ITEMS = 60;
@@ -151,6 +153,10 @@ function msgPartKey(id, seq, index) {
   return `msgpart:${id}:${String(seq).padStart(8, "0")}:${String(index).padStart(4, "0")}`;
 }
 
+function uploadKey(token) {
+  return `upload:${token}`;
+}
+
 function clampActivityDetail(value, depth = 0) {
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "number") return value;
@@ -190,6 +196,7 @@ export class HubCenterDurableObject {
     this.env = env;
     this.storage = state.storage;
     this.storageMutex = Promise.resolve();
+    this.lastUploadPruneAt = 0;
   }
 
   async fetch(request) {
@@ -201,7 +208,7 @@ export class HubCenterDurableObject {
       if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
     }
     if (path === "/internal/status") return json(await this.status(body));
-    if (path === "/internal/hosts") return json(await this.hosts());
+    if (path === "/internal/hosts") return json(await this.hosts(body));
     if (path === "/internal/conversations") return json(await this.conversations(body));
     if (path === "/internal/conversation") return json(await this.conversation(body));
     if (path === "/internal/new") return json(await this.newConversation(body));
@@ -213,6 +220,7 @@ export class HubCenterDurableObject {
     if (path === "/internal/exchange") return json(await this.exchange(body));
     if (path === "/internal/upload") return json(await this.upload(body));
     if (path === "/internal/attachment") return json(await this.attachment(body));
+    if (path === "/internal/attachment-delete") return json(await this.deleteUpload(body));
     if (path === "/internal/import") return json(await this.importConversations(body));
     if (path === "/internal/delete") return json(await this.deleteConversation(body));
     if (path === "/internal/settings") return json(await this.settings(body));
@@ -324,19 +332,54 @@ export class HubCenterDurableObject {
     return (meta.hosts || []).find((host) => host && host.id === id) || null;
   }
 
+  _normalizeWebOwner(value) {
+    return String(value || "").trim().slice(0, 120);
+  }
+
+  _hostWebOwners(host) {
+    if (!host || typeof host !== "object") return [];
+    const raw = Array.isArray(host.web_users)
+      ? host.web_users
+      : (host.web_owner ? [host.web_owner] : []);
+    return [...new Set(raw.map((value) => this._normalizeWebOwner(value)).filter(Boolean))];
+  }
+
+  _hostAllowed(host, owner) {
+    const webOwner = this._normalizeWebOwner(owner);
+    return !webOwner || this._hostWebOwners(host).length === 0 || this._hostWebOwners(host).includes(webOwner);
+  }
+
+  _claimHost(meta, hostId, owner) {
+    const webOwner = this._normalizeWebOwner(owner);
+    if (!webOwner) return true;
+    const host = this._findHost(meta, hostId);
+    if (!host || !this._hostAllowed(host, webOwner)) return false;
+    const owners = this._hostWebOwners(host);
+    if (!owners.includes(webOwner)) host.web_users = [...owners, webOwner];
+    return true;
+  }
+
   _resolveHostId(meta, body = {}) {
+    const owner = this._normalizeWebOwner(body.web_user);
     const explicit = this._normalizeHostId(body.host_id || body.host || "");
-    if (explicit) return this._findHost(meta, explicit) ? explicit : "";
+    if (explicit) {
+      const host = this._findHost(meta, explicit);
+      return host && this._hostAllowed(host, owner) ? explicit : "";
+    }
     const telegramUser = String(body.telegram_user_id || body.user_id || "").trim();
     if (telegramUser) {
       const selected = this._normalizeHostId(meta.telegram_hosts?.[telegramUser] || "");
-      if (selected && this._findHost(meta, selected)) return selected;
-      const online = this._hosts(meta).filter((host) => this._hostOnline(host));
+      const selectedHost = selected ? this._findHost(meta, selected) : null;
+      if (selectedHost && this._hostAllowed(selectedHost, owner)) {
+        return selected;
+      }
+      const online = this._hosts(meta).filter((host) => this._hostOnline(host) && this._hostAllowed(host, owner));
       if (online.length === 1) return online[0].id;
-      if ((meta.hosts || []).length === 1) return meta.hosts[0].id;
+      const available = this._hosts(meta).filter((host) => this._hostAllowed(host, owner));
+      if (available.length === 1) return available[0].id;
       return "";
     }
-    return this._hosts(meta)[0]?.id || "";
+    return this._hosts(meta).find((host) => this._hostAllowed(host, owner))?.id || "";
   }
 
   _noHostMessage(meta) {
@@ -424,7 +467,32 @@ export class HubCenterDurableObject {
     }
   }
 
+  async _deleteUpload(token) {
+    const listed = await this.storage.list({ prefix: `${uploadKey(token)}:` });
+    const keys = [uploadKey(token), ...listed.keys()];
+    if (keys.length) await this.storage.delete(keys);
+  }
+
+  async _pruneUploads(force = false) {
+    const now = nowSeconds();
+    if (!force && now - this.lastUploadPruneAt < 60) return;
+    this.lastUploadPruneAt = now;
+    const listed = await this.storage.list({ prefix: "upload:", limit: MAX_UPLOAD_RECORDS * 20 });
+    const records = [];
+    for (const [key, value] of listed.entries()) {
+      if (!/^upload:u[A-Za-z0-9_-]{8,48}$/.test(key) || !value || typeof value !== "object") continue;
+      records.push({ token: String(value.token || key.slice("upload:".length)), created_at: Number(value.created_at || 0) });
+    }
+    const stale = records.filter((item) => item.created_at <= 0 || now - item.created_at > UPLOAD_TTL_SECONDS);
+    const keep = records
+      .filter((item) => !stale.includes(item))
+      .sort((left, right) => right.created_at - left.created_at);
+    stale.push(...keep.slice(MAX_UPLOAD_RECORDS));
+    for (const item of stale) await this._deleteUpload(item.token);
+  }
+
   async upload(body = {}) {
+    await this._pruneUploads();
     const raw = body.attachment && typeof body.attachment === "object" ? body.attachment : body;
     const checked = validateAttachments([raw]);
     if (!checked.ok) return checked;
@@ -434,7 +502,7 @@ export class HubCenterDurableObject {
     const chunkSize = 60000;
     const chunks = [];
     for (let offset = 0; offset < data.length; offset += chunkSize) chunks.push(data.slice(offset, offset + chunkSize));
-    await this.storage.put(`upload:${token}`, {
+    await this.storage.put(uploadKey(token), {
       token,
       name: item.name,
       mime: item.mime,
@@ -450,15 +518,25 @@ export class HubCenterDurableObject {
   }
 
   async attachment(body = {}) {
+    await this._pruneUploads();
     const token = String(body.token || "");
     if (!/^u[A-Za-z0-9_-]{8,48}$/.test(token)) return { ok: false, error: "NOT_FOUND", message: "没有找到这个附件" };
-    const meta = await this.storage.get(`upload:${token}`);
+    const meta = await this.storage.get(uploadKey(token));
     if (!meta || typeof meta !== "object") return { ok: false, error: "NOT_FOUND", message: "没有找到这个附件" };
     const parts = [];
     for (let index = 0; index < Number(meta.chunks || 0); index += 1) {
       parts.push(String(await this.storage.get(`upload:${token}:${index}`) || ""));
     }
     return { ok: true, attachment: { ...meta, data: parts.join("") } };
+  }
+
+  async deleteUpload(body = {}) {
+    const tokens = Array.isArray(body.tokens) ? body.tokens : [body.token];
+    for (const raw of tokens.slice(0, 10)) {
+      const token = String(raw || "");
+      if (/^u[A-Za-z0-9_-]{8,48}$/.test(token)) await this._deleteUpload(token);
+    }
+    return { ok: true };
   }
 
   _rememberHostIdentity(meta, hostId, hostName) {
@@ -568,7 +646,8 @@ export class HubCenterDurableObject {
     await this.storage.put(jobKey(result.id), result);
   }
 
-  async _appendExchange(meta, hostId, conversationId, source, userText, answer, error, atUser, atReply, attachments = [], activities = [], inputs = []) {
+  async _appendExchange(meta, hostId, conversationId, source, userText, answer, error, atUser, atReply, attachments = [], activities = [], inputs = [], owner = "") {
+    const webOwner = this._normalizeWebOwner(owner);
     if (Array.isArray(inputs) && inputs.length > 0) {
       let currentId = conversationId;
       const entries = inputs.slice(0, 50);
@@ -586,6 +665,8 @@ export class HubCenterDurableObject {
           atReply,
           item.attachments || [],
           index === entries.length - 1 ? activities : [],
+          [],
+          webOwner,
         );
       }
       return currentId;
@@ -608,6 +689,7 @@ export class HubCenterDurableObject {
       record = {
         id,
         host_id: ownerId,
+        ...(webOwner ? { owner: webOwner } : {}),
         title: titleFrom(content || publicAttachments.map((item) => item.name).join("、")),
         sources: [],
         created_at: Number(atUser || now),
@@ -615,8 +697,10 @@ export class HubCenterDurableObject {
         next_seq: 0,
         message_count: 0,
       };
-    } else if (!record.host_id) {
-      record.host_id = ownerId;
+    } else {
+      if (!record.host_id) record.host_id = ownerId;
+      if (webOwner && record.owner && record.owner !== webOwner) return conversationId;
+      if (webOwner && !record.owner) record.owner = webOwner;
     }
     const sequence = Number(record.next_seq || 0);
     await this._putMessage(id, {
@@ -664,6 +748,7 @@ export class HubCenterDurableObject {
     const summary = {
       id,
       host_id: record.host_id,
+      ...(record.owner ? { owner: record.owner } : {}),
       title: record.title,
       sources: [...record.sources],
       created_at: record.created_at,
@@ -698,6 +783,7 @@ export class HubCenterDurableObject {
       status: "pending",
       created_at: nowSeconds(),
       ...payload,
+      ...(this._normalizeWebOwner(payload.owner) ? { owner: this._normalizeWebOwner(payload.owner) } : {}),
     };
     await this._putJob(job);
     meta.jobs.push(job.id);
@@ -706,9 +792,14 @@ export class HubCenterDurableObject {
   }
 
   async status(body = {}) {
-    const meta = await this._readMeta();
-    const hostId = this._resolveHostId(meta, body);
-    const host = this._findHost(meta, hostId);
+    const read = async (meta) => {
+      const hostId = this._resolveHostId(meta, body);
+      const host = this._findHost(meta, hostId);
+      return { hostId, host, activeId: host ? String(meta.active_by_host?.[host.id] || "") : "" };
+    };
+    const selected = await read(await this._readMeta());
+    const hostId = selected?.hostId || "";
+    const host = selected?.host;
     if (!host) {
       return {
         ok: true,
@@ -730,21 +821,36 @@ export class HubCenterDurableObject {
     return {
       ok: true,
       ...this._hostView(host),
-      active_id: meta.active_by_host[host.id] || "",
+      active_id: selected.activeId || "",
     };
   }
 
-  async hosts() {
+  async hosts(body = {}) {
+    const owner = this._normalizeWebOwner(body.web_user);
     const meta = await this._readMeta();
-    return { ok: true, hosts: this._hosts(meta).map((host) => this._hostView(host)) };
+    return {
+      ok: true,
+      hosts: this._hosts(meta)
+        .filter((host) => this._hostAllowed(host, owner))
+        .map((host) => this._hostView(host)),
+    };
   }
 
   async conversations(body = {}) {
+    const owner = this._normalizeWebOwner(body.web_user);
     const meta = await this._readMeta();
     const explicit = String(body.host_id || body.host || "").trim();
-    const hostId = explicit ? this._resolveHostId(meta, body) : this._resolveHostId(meta, body);
+    const hostId = this._resolveHostId(meta, body);
+    if (owner && !hostId && (explicit || (meta.hosts || []).length > 0)) {
+      return { ok: true, host_id: "", active_id: "", conversations: [] };
+    }
     const ordered = [...meta.conversations]
       .filter((item) => {
+        if (owner && item.owner && item.owner !== owner) return false;
+        if (owner && !item.owner) {
+          const itemHost = this._findHost(meta, item.host_id || "");
+          if (itemHost && !this._hostAllowed(itemHost, owner)) return false;
+        }
         if (!hostId) return !explicit;
         return item.host_id === hostId || (!item.host_id && (meta.hosts || []).length <= 1);
       })
@@ -762,6 +868,19 @@ export class HubCenterDurableObject {
     if (!validId(id)) return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
     const record = await this._getConversationRecord(id);
     if (!record) return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
+    const owner = this._normalizeWebOwner(body.web_user);
+    const meta = owner ? await this._readMeta() : null;
+    const summary = meta?.conversations?.find((item) => item && item.id === id);
+    const knownOwner = this._normalizeWebOwner(record.owner || summary?.owner || "");
+    if (owner && knownOwner && knownOwner !== owner) {
+      return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
+    }
+    if (owner && !knownOwner) {
+      const host = this._findHost(meta, record.host_id || summary?.host_id || "");
+      if (host && !this._hostAllowed(host, owner)) {
+        return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
+      }
+    }
     return { ok: true, conversation: record };
   }
 
@@ -769,6 +888,9 @@ export class HubCenterDurableObject {
     const source = normalizeSource(body.source) === "telegram" ? "telegram" : "web";
     return this._mutate(async (meta) => {
       const hostId = this._resolveHostId(meta, body);
+      if (body.web_user && hostId && !this._claimHost(meta, hostId, body.web_user)) {
+        return { ok: false, error: "NO_HOST_SELECTED", message: "没有权限操作这台电脑。" };
+      }
       if (!hostId && source === "telegram") {
         return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
       }
@@ -783,6 +905,7 @@ export class HubCenterDurableObject {
       const job = await this._enqueue(meta, "reset", {
         source,
         host_id: hostId,
+        owner: this._normalizeWebOwner(body.web_user),
         telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
       });
       if (!job) return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
@@ -802,6 +925,9 @@ export class HubCenterDurableObject {
     const updateId = Number(body.update_id || 0);
     return this._mutate(async (meta) => {
       const hostId = this._resolveHostId(meta, body);
+      if (body.web_user && hostId && !this._claimHost(meta, hostId, body.web_user)) {
+        return { ok: false, error: "NO_HOST_SELECTED", message: "没有权限操作这台电脑。" };
+      }
       const host = this._findHost(meta, hostId);
       if (updateId && meta.telegram_updates.includes(updateId)) {
         return {
@@ -820,6 +946,7 @@ export class HubCenterDurableObject {
         text,
         source,
         host_id: hostId,
+        owner: this._normalizeWebOwner(body.web_user),
         attachments: checked.attachments.map((item) => ({
           id: item.id || "",
           token: String(item.token || ""),
@@ -847,12 +974,16 @@ export class HubCenterDurableObject {
   async stop(body = {}) {
     return this._mutate(async (meta) => {
       const hostId = this._resolveHostId(meta, body);
+      if (body.web_user && hostId && !this._claimHost(meta, hostId, body.web_user)) {
+        return { ok: false, error: "NO_HOST_SELECTED", message: "没有权限操作这台电脑。" };
+      }
       if (!hostId) {
         return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
       }
       const job = await this._enqueue(meta, "stop", {
         source: normalizeSource(body.source),
         host_id: hostId,
+        owner: this._normalizeWebOwner(body.web_user),
         telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
       });
       if (!job) return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
@@ -867,8 +998,15 @@ export class HubCenterDurableObject {
     if (!job || typeof job !== "object") {
       return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
     }
+    const owner = this._normalizeWebOwner(body.web_user);
+    if (owner && job.owner && job.owner !== owner) {
+      return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
+    }
     const meta = await this._readMeta();
     const host = this._findHost(meta, job.host_id || this._resolveHostId(meta, {}));
+    if (owner && host && !this._hostAllowed(host, owner)) {
+      return { ok: false, error: "NOT_FOUND", message: "没有找到这个任务" };
+    }
     return {
       ok: true,
       online: !!(host && this._hostOnline(host)),
@@ -992,9 +1130,14 @@ export class HubCenterDurableObject {
   }
 
   async approvals(body = {}) {
+    const owner = this._normalizeWebOwner(body.web_user);
     const meta = await this._readMeta();
+    const explicit = this._normalizeHostId(body.host_id || body.host || "");
     const hostId = this._resolveHostId(meta, body);
-    const hosts = hostId ? [this._findHost(meta, hostId)].filter(Boolean) : this._hosts(meta);
+    if (owner && explicit && !hostId) return { ok: true, approvals: [] };
+    const hosts = hostId
+      ? [this._findHost(meta, hostId)].filter(Boolean)
+      : this._hosts(meta).filter((host) => this._hostAllowed(host, owner));
     const now = nowSeconds();
     const approvals = [];
     for (const host of hosts) {
@@ -1022,13 +1165,17 @@ export class HubCenterDurableObject {
     else if (["decline", "deny", "reject", "rejected", "no"].includes(raw)) decision = "decline";
     if (!decision) return { ok: false, error: "INVALID_DECISION", message: "审批决定只能是允许或拒绝" };
     return this._mutate(async (meta) => {
+      const owner = this._normalizeWebOwner(body.web_user);
       let host = this._findHost(meta, this._resolveHostId(meta, body));
+      if (host && owner && !this._claimHost(meta, host.id, owner)) host = null;
       let entry = host ? (host.approvals || []).find((item) => item && item.id === approvalId) : null;
       if (!entry) {
         for (const candidate of meta.hosts || []) {
+          if (owner && !this._hostAllowed(candidate, owner)) continue;
           const found = (candidate.approvals || []).find((item) => item && item.id === approvalId);
           if (found) {
             host = candidate;
+            if (owner && !this._claimHost(meta, host.id, owner)) continue;
             entry = found;
             break;
           }
@@ -1229,6 +1376,7 @@ export class HubCenterDurableObject {
         job.attachments,
         activities,
         body.inputs,
+        job.owner,
       );
       const result = {
         ok,
@@ -1396,6 +1544,20 @@ export class HubCenterDurableObject {
       if ((!stored || typeof stored !== "object") && !summary) {
         return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
       }
+      const webOwner = this._normalizeWebOwner(body.web_user);
+      const recordOwner = this._normalizeWebOwner(
+        (stored && stored.owner) || (summary && summary.owner) || "",
+      );
+      if (webOwner && recordOwner && recordOwner !== webOwner) {
+        return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
+      }
+      if (webOwner && !recordOwner) {
+        if (stored && typeof stored === "object") {
+          stored.owner = webOwner;
+          await this.storage.put(convKey(id), stored);
+        }
+        if (summary) summary.owner = webOwner;
+      }
       const hostId = this._normalizeHostId(
         (stored && stored.host_id) ||
           (summary && summary.host_id) ||
@@ -1404,6 +1566,9 @@ export class HubCenterDurableObject {
           this._resolveHostId(meta, body) ||
           "",
       );
+      if (webOwner && hostId && !this._claimHost(meta, hostId, webOwner)) {
+        return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
+      }
       const origin = String(body.origin || "").trim().toLowerCase();
       await this._compactJobIndex(meta);
       if (hostId && origin !== "host" && meta.jobs.length >= MAX_JOBS) {
@@ -1432,6 +1597,7 @@ export class HubCenterDurableObject {
           host_id: hostId,
           conversation_id: id,
           source: normalizeSource(body.source),
+          owner: webOwner,
           telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
         });
         if (!job) return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
@@ -1464,11 +1630,15 @@ export class HubCenterDurableObject {
     }
     return this._mutate(async (meta) => {
       const hostId = this._resolveHostId(meta, body);
+      if (body.web_user && hostId && !this._claimHost(meta, hostId, body.web_user)) {
+        return { ok: false, error: "NO_HOST_SELECTED", message: "没有权限操作这台电脑。" };
+      }
       if (!hostId) return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
       const source = normalizeSource(body.source);
       const job = await this._enqueue(meta, "settings", {
         host_id: hostId,
         source,
+        owner: this._normalizeWebOwner(body.web_user),
         telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
         ...updates,
       });
@@ -1478,29 +1648,36 @@ export class HubCenterDurableObject {
   }
 
   async history(body = {}) {
-    const meta = await this._readMeta();
-    const hostId = this._resolveHostId(meta, body);
-    const host = this._findHost(meta, hostId);
-    if (!host) return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
-    const conversationId = String(meta.active_by_host?.[host.id] || "");
-    const record = conversationId ? await this._getConversationRecord(conversationId) : null;
-    const requested = Number(body.limit || MAX_HISTORY_MESSAGES);
-    const limit = Number.isFinite(requested)
-      ? Math.max(1, Math.min(MAX_HISTORY_MESSAGES, Math.floor(requested)))
-      : MAX_HISTORY_MESSAGES;
-    return {
-      ok: true,
-      host: this._hostView(host),
-      conversation: record
-        ? {
-            id: record.id,
-            host_id: record.host_id || host.id,
-            title: record.title || "新对话",
-            message_count: Number(record.message_count || 0),
-          }
-        : null,
-      messages: record ? record.messages.slice(-limit) : [],
+    const owner = this._normalizeWebOwner(body.web_user);
+    const read = async (meta) => {
+      const hostId = this._resolveHostId(meta, body);
+      const host = this._findHost(meta, hostId);
+      if (!host) return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
+      const conversationId = String(meta.active_by_host?.[host.id] || "");
+      const record = conversationId ? await this._getConversationRecord(conversationId) : null;
+      if (owner && record?.owner && record.owner !== owner) {
+        return { ok: true, host: this._hostView(host), conversation: null, messages: [] };
+      }
+      const requested = Number(body.limit || MAX_HISTORY_MESSAGES);
+      const limit = Number.isFinite(requested)
+        ? Math.max(1, Math.min(MAX_HISTORY_MESSAGES, Math.floor(requested)))
+        : MAX_HISTORY_MESSAGES;
+      return {
+        ok: true,
+        host: this._hostView(host),
+        conversation: record
+          ? {
+              id: record.id,
+              host_id: record.host_id || host.id,
+              title: record.title || "新对话",
+              message_count: Number(record.message_count || 0),
+            }
+          : null,
+        messages: record ? record.messages.slice(-limit) : [],
+      };
     };
+    const result = await read(await this._readMeta());
+    return result || { ok: false, error: "NO_HOST_SELECTED", message: "没有权限操作这台电脑。" };
   }
 
   async telegramState(body) {

@@ -29,6 +29,40 @@ MAX_ASK_BODY_BYTES = 30 * 1024 * 1024
 MAX_ASK_CHARS = 20000
 LOGIN_FAIL_LIMIT = 10
 LOGIN_FAIL_WINDOW = 300.0
+HTTP_REQUEST_TIMEOUT = 30.0
+HTTP_MAX_WORKERS = 64
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """限制并发连接并为慢请求设置读写超时，避免公网监听被慢连接耗尽线程。"""
+
+    daemon_threads = True
+    request_queue_size = HTTP_MAX_WORKERS
+
+    def __init__(self, server_address: tuple[str, int], handler_class: type[BaseHTTPRequestHandler]) -> None:
+        super().__init__(server_address, handler_class)
+        self._request_slots = threading.BoundedSemaphore(HTTP_MAX_WORKERS)
+
+    def get_request(self):  # type: ignore[no-untyped-def]
+        request, client_address = super().get_request()
+        request.settimeout(HTTP_REQUEST_TIMEOUT)
+        return request, client_address
+
+    def process_request(self, request, client_address):  # type: ignore[no-untyped-def]
+        if not self._request_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):  # type: ignore[no-untyped-def]
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
 
 
 def parse_web_users(raw: str) -> dict[str, str]:
@@ -144,6 +178,10 @@ class HubWebServer:
         except (ValueError, UnicodeDecodeError):
             return None
         with self._lock:
+            now = time.time()
+            for revoked, entry in list(self._sessions.items()):
+                if float(entry.get("expires", 0.0)) <= now:
+                    self._sessions.pop(revoked, None)
             if token in self._sessions:
                 return None
             expected = self._sign(f"{encoded}.{expires_raw}", account)
@@ -162,7 +200,13 @@ class HubWebServer:
         if expires <= time.time():
             return
         with self._lock:
+            now = time.time()
+            for revoked, entry in list(self._sessions.items()):
+                if float(entry.get("expires", 0.0)) <= now:
+                    self._sessions.pop(revoked, None)
             self._sessions[token] = {"expires": expires}
+            while len(self._sessions) > 10000:
+                self._sessions.pop(next(iter(self._sessions)))
 
     def _login_blocked(self, ip: str) -> bool:
         cutoff = time.time() - LOGIN_FAIL_WINDOW
@@ -470,8 +514,7 @@ class HubWebServer:
     def start(self) -> int:
         if self._httpd is not None:
             return self.port
-        httpd = ThreadingHTTPServer((self.host, self.port), self._make_handler())
-        httpd.daemon_threads = True
+        httpd = _BoundedThreadingHTTPServer((self.host, self.port), self._make_handler())
         self._httpd = httpd
         self.port = int(httpd.server_address[1])
         thread = threading.Thread(

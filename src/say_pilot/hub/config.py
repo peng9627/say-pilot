@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import socket
 from dataclasses import dataclass
@@ -104,7 +105,7 @@ def _parse_int(value: str, name: str, default: int, low: int, high: int) -> int:
         number = int(raw)
     except ValueError as exc:
         raise ConfigError(f"配置项 {name} 必须是整数", f"{name} 取 {low} 到 {high}") from exc
-    if number < low or number > high:
+    if not math.isfinite(number) or number < low or number > high:
         raise ConfigError(f"配置项 {name} 超出范围", f"{name} 取 {low} 到 {high}")
     return number
 

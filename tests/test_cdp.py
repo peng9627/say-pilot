@@ -109,6 +109,25 @@ def test_nodes_to_tree_rebuilds_hierarchy():
     assert set(index) == {"1", "2", "3"}
 
 
+def test_nodes_to_tree_enforces_total_node_limit():
+    nodes = [_n("1", "RootWebArea", children=["2"])]
+    for index in range(2, 8):
+        nodes.append(_n(str(index), "generic", children=[str(index + 1)] if index < 7 else []))
+    root, index = cdp._nodes_to_tree(nodes, None, 1.0, max_nodes=3)
+    assert root.real_role == "RootWebArea"
+    assert len(index) == 3
+
+
+def test_fetch_tree_target_id_requires_exact_page_id(monkeypatch):
+    monkeypatch.setattr(cdp, "list_targets", lambda port, timeout=1.5: [{
+        "id": "TAB-1", "title": "Example Domain", "url": "https://example.com",
+        "webSocketDebuggerUrl": "ws://unused",
+    }])
+    with pytest.raises(SayPilotError) as ei:
+        cdp.fetch_tree(9222, "Example Domain")
+    assert ei.value.code is ErrorCode.WINDOW_NOT_FOUND
+
+
 def test_nodes_to_tree_carries_properties():
     nodes = [
         _n("1", "RootWebArea", children=["2"]),

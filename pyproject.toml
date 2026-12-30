@@ -16,13 +16,15 @@ dependencies = [
     # Intel Mac + 内网环境：该版本有 cp311-abi3 universal2 wheel，
     # 可避免回退到需要 Rust 工具链的源码编译。
     "cryptography==48.0.1; sys_platform == 'darwin'",
-    # mcp 2.x：FastMCP 已更名为 mcp.server.mcpserver.MCPServer
-    "mcp>=2.0.0",
+    # mcp 2.x：FastMCP 已更名为 mcp.server.mcpserver.MCPServer。
+    # 限制在同一大版本，避免 MCP 3.x 的 API 变化破坏传输层兼容性。
+    "mcp>=2.0.0,<3",
+    # WebSocket transport 和 agent portal 直接使用 anyio，不能只依赖 mcp 的间接声明。
+    "anyio>=4.0,<5",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
-package = ["pyinstaller>=6"]
+dev = ["pytest>=8.0", "httpx2>=2.18,<3", "starlette>=1.11,<2"]
 # 语音输入（实时麦克风采集）：macOS CoreAudio / Windows WASAPI 同一份代码。
 # 没装也能用：文件转写（--file）、文本 agent 与 MCP 工具不受影响。
 voice = [

@@ -24,6 +24,7 @@ _DELETE_LOCK = threading.Lock()
 _PROGRESS_FLUSH_INTERVAL = 2.0
 _PROGRESS_TEXT_LIMIT = 20000
 _PROGRESS_PENDING_LIMIT = 20000
+_MAX_CLOUD_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
 class CloudClient:
@@ -47,7 +48,20 @@ class CloudClient:
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout if timeout is None else timeout) as response:
-                raw = response.read().decode("utf-8", errors="replace")
+                declared_length = int(response.headers.get("Content-Length") or 0)
+                if declared_length > _MAX_CLOUD_RESPONSE_BYTES:
+                    return {"ok": False, "error": "CLOUD_RESPONSE_TOO_LARGE"}
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = response.read(min(64 * 1024, _MAX_CLOUD_RESPONSE_BYTES - total + 1))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_CLOUD_RESPONSE_BYTES:
+                        return {"ok": False, "error": "CLOUD_RESPONSE_TOO_LARGE"}
+                    chunks.append(chunk)
+                raw = b"".join(chunks).decode("utf-8", errors="replace")
             data = json.loads(raw)
             return data if isinstance(data, dict) else {"ok": False, "error": "CLOUD_BAD_RESPONSE"}
         except (OSError, ValueError, urllib.error.URLError) as exc:
@@ -462,6 +476,7 @@ class CloudRelay:
     def start(self) -> threading.Thread:
         if self._thread and self._thread.is_alive():
             return self._thread
+        self._stop.clear()
         with self._progress_condition:
             self._pending_progress.clear()
             self._progress_running = True

@@ -36,23 +36,6 @@ def _desktop_ui_command(*, panel: bool) -> list[str] | None:
                 candidate = executable
         return [str(candidate)]
     project_root = Path(__file__).resolve().parents[2].parent
-    binary_name = "say-pilot-ui.exe" if sys.platform == "win32" else "say-pilot-ui"
-    if sys.platform == "darwin":
-        packaged = (
-            project_root / "dist" / "say-pilot.app"
-            / "Contents" / "MacOS" / "say-pilot"
-        )
-        if packaged.is_file():
-            return [str(packaged)]
-    else:
-        packaged_pattern = (
-            "say-pilot-win32-*/say-pilot.exe"
-            if sys.platform == "win32"
-            else "say-pilot-linux-*/say-pilot"
-        )
-        for candidate in sorted((project_root / "dist").glob(packaged_pattern)):
-            if candidate.is_file():
-                return [str(candidate)]
     electron_dir = project_root / "desktop-ui" / "electron"
     if sys.platform == "darwin":
         electron = electron_dir / "node_modules" / "electron" / "dist" / "Electron.app" / "Contents" / "MacOS" / "Electron"
@@ -62,10 +45,6 @@ def _desktop_ui_command(*, panel: bool) -> list[str] | None:
         electron = electron_dir / "node_modules" / "electron" / "dist" / "electron"
     if electron.is_file():
         return [str(electron), str(electron_dir)]
-    for profile in ("release", "debug"):
-        candidate = project_root / "desktop-ui" / "src-tauri" / "target" / profile / binary_name
-        if candidate.is_file():
-            return [str(candidate)]
     return None
 
 

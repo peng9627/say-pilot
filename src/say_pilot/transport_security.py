@@ -116,6 +116,11 @@ def validate_loopback_request(
             raise LoopbackPolicyError(f"不接受重复的 {name} 头")
 
     header_host = _header(headers, "Host")
+    if host is not None and header_host:
+        explicit_name, explicit_port = _host_port(str(host))
+        header_name, header_port = _host_port(header_host)
+        if explicit_name != header_name or explicit_port != header_port:
+            raise LoopbackPolicyError("显式 Host 与请求 Host 头不匹配")
     actual_host = str(host or header_host).strip()
     if not actual_host:
         raise LoopbackPolicyError("缺少 Host 头")

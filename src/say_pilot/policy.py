@@ -250,13 +250,32 @@ def _compile(patterns: list[str]) -> list[re.Pattern]:
 
 
 def _merge(base: dict, extra: dict) -> dict:
+    if not isinstance(base, dict) or not isinstance(extra, dict):
+        raise SayPilotError(ErrorCode.INTERNAL, "危险动作清单必须是对象")
+
+    def normalize(values: Any, key: str) -> list[str]:
+        if values is None:
+            return []
+        if not isinstance(values, list):
+            raise SayPilotError(
+                ErrorCode.INTERNAL, f"危险动作清单字段 {key} 必须是字符串数组",
+            )
+        normalized: list[str] = []
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                raise SayPilotError(
+                    ErrorCode.INTERNAL,
+                    f"危险动作清单字段 {key} 不得包含空值或非字符串",
+                )
+            normalized.append(value.strip())
+        return normalized
     out = {
-        "words": list(base.get("words") or []),
-        "patterns": list(base.get("patterns") or []),
-        "allow": list(base.get("allow") or []),
+        "words": normalize(base.get("words"), "words"),
+        "patterns": normalize(base.get("patterns"), "patterns"),
+        "allow": normalize(base.get("allow"), "allow"),
     }
     for key in ("words", "patterns", "allow"):
-        for v in extra.get(key) or []:
+        for v in normalize(extra.get(key), key):
             if v not in out[key]:
                 out[key].append(v)
     return out
