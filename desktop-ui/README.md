@@ -1,12 +1,14 @@
 # say-pilot 桌面界面
 
-界面是同一套原生 HTML/CSS/JavaScript。仓库保留 Electron 开发壳用于本地调试，桌面安装包构建已移除。语音桥接、MCP 和技能继续由 Python 负责。
+界面是同一套原生 HTML/CSS/JavaScript。仓库使用 Electron 作为桌面壳，支持开发预览和 Electron 应用打包。语音桥接、MCP 和技能继续由 Python 负责。
 
 ## 本地预览
 
-在 `desktop-ui/electron` 目录安装 Electron 依赖后，可以运行 `npm start` 预览界面。预览壳通过 stdin/stdout JSONL 与 Python `say_pilot.voice.ui_bridge` 通信。
+在 `desktop-ui/electron` 目录安装 Electron 依赖后，可以运行 `npm start` 预览界面，运行 `npm run package` 生成 Electron 应用。预览壳和打包应用都通过 stdin/stdout JSONL 与 Python `say_pilot.voice.ui_bridge` 通信。
 
-仓库不再提供 Electron + PyInstaller 或 Tauri 的打包脚本、配置和产物。需要桌面面板时，运行环境会优先使用外部 `SAY_PILOT_DESKTOP_UI`，找不到时回退到 Python Tk 面板。
+也可以在仓库根目录运行 `python scripts/build_desktop_ui.py`，它会调用同一条 Electron 打包命令，并按当前系统选择平台和架构。
+
+Electron 打包只包含桌面界面和 Electron 运行时，不把 Python 或 PyInstaller 打进应用。运行打包结果前，需要设置 `SAY_PILOT_PROJECT_ROOT` 指向 say-pilot 项目根目录，并准备好可用的 Python 环境。Tauri 和独立 Python 打包链路仍不提供。
 
 ## 交互
 

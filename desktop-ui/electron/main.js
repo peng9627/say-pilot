@@ -19,6 +19,9 @@ let nextBridgeCommandId = 0;
 const pendingBridgeCommands = new Map();
 
 function rendererDirectory() {
+  if (app.isPackaged) {
+    return __dirname;
+  }
   return path.resolve(__dirname, '..');
 }
 
@@ -159,8 +162,12 @@ function resolveBridgeLaunch() {
     };
   }
 
+  const configuredProjectRoot = String(process.env.SAY_PILOT_PROJECT_ROOT || '').trim();
+  if (!configuredProjectRoot && app.isPackaged) {
+    throw new Error('打包版 Electron 需要设置 SAY_PILOT_PROJECT_ROOT 指向 say-pilot 项目根目录');
+  }
   const projectRoot = path.resolve(
-    String(process.env.SAY_PILOT_PROJECT_ROOT || '').trim() || path.resolve(__dirname, '..', '..')
+    configuredProjectRoot || path.resolve(__dirname, '..', '..')
   );
   const localPython = firstExisting([
     process.platform === 'win32'

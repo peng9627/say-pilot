@@ -5,9 +5,11 @@
   "description": "say-pilot compact voice desktop UI",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "package": "node package.mjs"
   },
   "devDependencies": {
+    "@electron/packager": "20.3.1",
     "electron": "44.13.3"
   }
 }
