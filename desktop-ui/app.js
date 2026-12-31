@@ -6,6 +6,8 @@
     selectedKey: "",
     detailOpen: false,
     pointerInside: false,
+    panelTransitioning: false,
+    pendingPointerLeave: null,
     hoverSuppressed: false,
     connected: false,
     preview: false,
@@ -30,6 +32,7 @@
   /** @type {Record<string, any>} */
   const elements = {
     app: document.getElementById("app"),
+    compactBar: document.querySelector(".compact-bar"),
     brandButton: document.getElementById("brandButton"),
     messageButton: document.getElementById("messageButton"),
     messageText: document.getElementById("messageText"),
@@ -84,6 +87,7 @@
   };
 
   let collapseTimer = null;
+  let panelTransitionTimer = null;
   let nativeEventCleanup = [];
 
   function clearNativeEventListeners() {
@@ -580,6 +584,41 @@
     if (state.detailOpen === nextOpen) {
       return;
     }
+    if (panelTransitionTimer !== null) {
+      window.clearTimeout(panelTransitionTimer);
+    }
+    state.panelTransitioning = true;
+    state.pendingPointerLeave = null;
+    panelTransitionTimer = window.setTimeout(() => {
+      panelTransitionTimer = null;
+      state.panelTransitioning = false;
+      const pendingLeave = state.pendingPointerLeave;
+      state.pendingPointerLeave = null;
+      if (!pendingLeave) {
+        return;
+      }
+      if (!hasNativeBridge()) {
+        state.pointerInside = false;
+        scheduleAutoCollapse();
+        return;
+      }
+      invoke("get_window_position").then((position) => {
+        const width = state.detailOpen ? 440 : 320;
+        const height = state.detailOpen ? 780 : 48;
+        const left = state.detailOpen ? Number(position.x) : Number(position.x) + 120;
+        const inside = pendingLeave.screenX >= left
+          && pendingLeave.screenX <= left + width
+          && pendingLeave.screenY >= Number(position.y)
+          && pendingLeave.screenY <= Number(position.y) + height;
+        state.pointerInside = inside;
+        if (!inside) {
+          scheduleAutoCollapse();
+        }
+      }).catch(() => {
+        state.pointerInside = false;
+        scheduleAutoCollapse();
+      });
+    }, 560);
     state.detailOpen = nextOpen;
     elements.detailPanel.setAttribute("aria-hidden", String(!nextOpen));
     elements.detailPanel.inert = !nextOpen;
@@ -791,6 +830,12 @@
 
   function resetToCompact() {
     cancelAutoCollapse();
+    if (panelTransitionTimer !== null) {
+      window.clearTimeout(panelTransitionTimer);
+      panelTransitionTimer = null;
+    }
+    state.panelTransitioning = false;
+    state.pendingPointerLeave = null;
     state.pointerInside = false;
     state.hoverSuppressed = true;
     state.detailOpen = false;
@@ -1279,29 +1324,61 @@
   elements.dragHandle.addEventListener("pointerup", finishWindowDrag);
   elements.dragHandle.addEventListener("pointercancel", finishWindowDrag);
   elements.dragHandle.addEventListener("lostpointercapture", finishWindowDrag);
-  elements.app.addEventListener("pointerenter", (event) => {
+  function handlePointerEnter(event) {
     if (state.windowDrag || event.target === elements.dragHandle) {
       return;
     }
     state.pointerInside = true;
+    state.pendingPointerLeave = null;
     if (state.hoverSuppressed) {
       return;
     }
     cancelAutoCollapse();
     setDetailOpen(true);
+  }
+
+  function handlePointerLeave(event) {
+    if (state.panelTransitioning) {
+      state.pendingPointerLeave = {
+        screenX: event.screenX,
+        screenY: event.screenY,
+      };
+      return;
+    }
+    state.pointerInside = false;
+    state.hoverSuppressed = false;
+    scheduleAutoCollapse();
+  }
+
+  elements.compactBar.addEventListener("pointerenter", handlePointerEnter);
+  elements.detailPanel.addEventListener("pointerenter", (event) => {
+    if (!state.detailOpen) {
+      return;
+    }
+    handlePointerEnter(event);
+  });
+  elements.app.addEventListener("pointerenter", (event) => {
+    if (state.detailOpen) {
+      handlePointerEnter(event);
+    }
   });
   elements.app.addEventListener("pointermove", (event) => {
     if (state.windowDrag || event.target === elements.dragHandle || state.hoverSuppressed || (!event.movementX && !event.movementY)) {
       return;
     }
+    if (!state.detailOpen && !elements.compactBar.contains(event.target)) {
+      return;
+    }
     cancelAutoCollapse();
     setDetailOpen(true);
   });
-  elements.app.addEventListener("pointerleave", () => {
-    state.pointerInside = false;
-    state.hoverSuppressed = false;
-    scheduleAutoCollapse();
+  elements.compactBar.addEventListener("pointerleave", (event) => {
+    if (state.detailOpen && elements.app.contains(event.relatedTarget)) {
+      return;
+    }
+    handlePointerLeave(event);
   });
+  elements.app.addEventListener("pointerleave", handlePointerLeave);
   elements.app.addEventListener("focusout", () => {
     if (!state.pointerInside) {
       scheduleAutoCollapse();

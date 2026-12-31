@@ -10,31 +10,33 @@
   <body>
     <main id="app" class="app" data-island-state="idle" aria-label="say-pilot 语音控制">
       <section class="compact-bar" aria-label="语音状态">
-        <button id="brandButton" class="brand-button" type="button" aria-label="打开详情">
-          <span class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 32 32" focusable="false">
-              <path d="M16 4.5c-4.1 0-7.4 2.6-8.4 6.2A6.7 6.7 0 0 0 9 24h13.6a6.1 6.1 0 0 0 .4-12.2A7.2 7.2 0 0 0 16 4.5Z" fill="currentColor" opacity=".24"/>
-              <path d="M12.8 17.2a3.2 3.2 0 0 1 0-2.4l2-4.1c.4-.8 1.5-.8 1.9 0l2 4.1a3.2 3.2 0 0 1 0 2.4l-2 4.1c-.4.8-1.5.8-1.9 0l-2-4.1Z" fill="currentColor"/>
-              <path d="M8.8 15.7a7.5 7.5 0 0 0 0 1.5M23.2 15.7a7.5 7.5 0 0 1 0 1.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
-            </svg>
+        <div class="compact-controls">
+          <button id="brandButton" class="brand-button" type="button" aria-label="打开详情">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 32 32" focusable="false">
+                <path d="M16 4.5c-4.1 0-7.4 2.6-8.4 6.2A6.7 6.7 0 0 0 9 24h13.6a6.1 6.1 0 0 0 .4-12.2A7.2 7.2 0 0 0 16 4.5Z" fill="currentColor" opacity=".24"/>
+                <path d="M12.8 17.2a3.2 3.2 0 0 1 0-2.4l2-4.1c.4-.8 1.5-.8 1.9 0l2 4.1a3.2 3.2 0 0 1 0 2.4l-2 4.1c-.4.8-1.5.8-1.9 0l-2-4.1Z" fill="currentColor"/>
+                <path d="M8.8 15.7a7.5 7.5 0 0 0 0 1.5M23.2 15.7a7.5 7.5 0 0 1 0 1.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+              </svg>
+            </span>
+          </button>
+          <button id="messageButton" class="message-button" type="button" aria-label="打开详情">
+            <span id="messageText" class="message-text">等待会话 · 点击图标查看详情</span>
+          </button>
+          <span class="drag-handle" aria-hidden="true"></span>
+          <span id="statusDot" class="status-dot" aria-hidden="true"></span>
+          <span class="activity-wave" aria-hidden="true">
+            <i></i>
+            <i></i>
+            <i></i>
+            <i></i>
           </span>
-        </button>
-        <button id="messageButton" class="message-button" type="button" aria-label="打开详情">
-          <span id="messageText" class="message-text">等待会话 · 点击图标查看详情</span>
-        </button>
-        <span class="drag-handle" aria-hidden="true"></span>
-        <span id="statusDot" class="status-dot" aria-hidden="true"></span>
-        <span class="activity-wave" aria-hidden="true">
-          <i></i>
-          <i></i>
-          <i></i>
-          <i></i>
-        </span>
-        <button id="toggleButton" class="toggle-button" type="button" aria-label="开始监听" title="开始监听">
-          <span id="toggleIcon" class="toggle-icon" aria-hidden="true">▶</span>
-        </button>
-        <button id="compactHideButton" class="compact-hide-button" type="button" aria-label="隐藏到顶部状态栏" title="隐藏到顶部状态栏">−</button>
-        <button id="compactQuitButton" class="compact-quit-button" type="button" aria-label="退出 say-pilot" title="退出 say-pilot">×</button>
+          <button id="toggleButton" class="toggle-button" type="button" aria-label="开始监听" title="开始监听">
+            <span id="toggleIcon" class="toggle-icon" aria-hidden="true">▶</span>
+          </button>
+          <button id="compactHideButton" class="compact-hide-button" type="button" aria-label="隐藏到顶部状态栏" title="隐藏到顶部状态栏">−</button>
+          <button id="compactQuitButton" class="compact-quit-button" type="button" aria-label="退出 say-pilot" title="退出 say-pilot">×</button>
+        </div>
       </section>
 
       <section id="detailPanel" class="detail-panel" aria-hidden="true" inert aria-label="语音详情">

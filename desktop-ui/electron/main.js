@@ -25,7 +25,7 @@ let quitting = false;
 let allowQuit = false;
 let nextBridgeCommandId = 0;
 const pendingBridgeCommands = new Map();
-let panelAnimation = null;
+let compactShrinkTimer = null;
 const ALLOWED_BRIDGE_ACTIONS = new Set([
   'toggle', 'interrupt', 'close_session',
   'start_local_web', 'stop_local_web', 'toggle_local_web', 'open_local_web',
@@ -47,9 +47,9 @@ function rendererDirectory() {
 function initialBounds() {
   const area = screen.getPrimaryDisplay().workArea;
   return {
-    x: Math.max(area.x, Math.round(area.x + area.width - COMPACT_SIZE.width - 16)),
+    x: Math.max(area.x, Math.round(area.x + area.width - DETAIL_SIZE.width - 16)),
     y: Math.max(area.y, Math.round(area.y + 12)),
-    width: COMPACT_SIZE.width,
+    width: DETAIL_SIZE.width,
     height: COMPACT_SIZE.height,
   };
 }
@@ -533,18 +533,21 @@ function setPanelMode(mode) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
-  if (panelAnimation) {
-    clearInterval(panelAnimation);
-    panelAnimation = null;
+  const nextMode = mode === 'detail' ? 'detail' : 'compact';
+  if (compactShrinkTimer !== null) {
+    clearTimeout(compactShrinkTimer);
+    compactShrinkTimer = null;
   }
-  const size = mode === 'detail' ? DETAIL_SIZE : COMPACT_SIZE;
+  const size = {
+    width: DETAIL_SIZE.width,
+    height: nextMode === 'detail' ? DETAIL_SIZE.height : COMPACT_SIZE.height,
+  };
   const bounds = mainWindow.getBounds();
   const area = screen.getDisplayMatching(bounds).workArea;
   const maxX = Math.max(area.x, area.x + area.width - size.width);
   const maxY = Math.max(area.y, area.y + area.height - size.height);
-  const rightEdge = bounds.x + bounds.width;
   const next = {
-    x: Math.min(Math.max(rightEdge - size.width, area.x), maxX),
+    x: Math.min(Math.max(bounds.x, area.x), maxX),
     y: Math.min(Math.max(bounds.y, area.y), maxY),
     width: size.width,
     height: size.height,
@@ -558,33 +561,23 @@ function setPanelMode(mode) {
     mainWindow.setBounds(next, false);
     return;
   }
-
-  const startedAt = Date.now();
-  const tick = function () {
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      if (panelAnimation) {
-        clearInterval(panelAnimation);
-        panelAnimation = null;
+  if (nextMode === 'compact' && mainWindow.isVisible()) {
+    compactShrinkTimer = setTimeout(function () {
+      compactShrinkTimer = null;
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return;
       }
-      return;
-    }
-    const progress = Math.min(1, (Date.now() - startedAt) / PANEL_ANIMATION_MS);
-    const eased = 1 - Math.pow(1 - progress, 3);
-    const current = {
-      x: Math.round(bounds.x + (next.x - bounds.x) * eased),
-      y: Math.round(bounds.y + (next.y - bounds.y) * eased),
-      width: Math.round(bounds.width + (next.width - bounds.width) * eased),
-      height: Math.round(bounds.height + (next.height - bounds.height) * eased),
-    };
-    mainWindow.setBounds(current, false);
-    if (progress >= 1) {
-      clearInterval(panelAnimation);
-      panelAnimation = null;
-      mainWindow.setBounds(next, false);
-    }
-  };
-  panelAnimation = setInterval(tick, 16);
-  tick();
+      const current = mainWindow.getBounds();
+      mainWindow.setBounds({
+        x: current.x,
+        y: current.y,
+        width: DETAIL_SIZE.width,
+        height: COMPACT_SIZE.height,
+      }, false);
+    }, PANEL_ANIMATION_MS);
+    return;
+  }
+  mainWindow.setBounds(next, false);
 }
 
 function registerIpc() {
@@ -665,7 +658,7 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     x: initialBounds().x,
     y: initialBounds().y,
-    width: COMPACT_SIZE.width,
+    width: DETAIL_SIZE.width,
     height: COMPACT_SIZE.height,
     frame: false,
     transparent: true,
