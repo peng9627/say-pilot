@@ -1,22 +1,41 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, screen, systemPreferences } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, screen, systemPreferences, dialog } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
 
 const COMPACT_SIZE = { width: 320, height: 48 };
-const DETAIL_SIZE = { width: 440, height: 600 };
+const DETAIL_SIZE = { width: 440, height: 780 };
+const PANEL_ANIMATION_MS = 560;
+const FALLBACK_TRAY_ICON =
+  'iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAAAd0lEQVR4nGNgGGyAEZ9k8YOj/5H5vQrWONUzEmMAOsBmIBOphuBSw0SqIbjUsjAQAHNs4uDslCOLcKpjIsc12PRghBEu12DjIwO8BpECmKhuUC+WtIEeuClofGQ9VHMRI7oAsbHXi+YDDBfhy08MeNRQLdMOPgAAS/QvSeTddiAAAAAASUVORK5CYII=';
 
 let mainWindow = null;
+let historyWindow = null;
+let settingsWindow = null;
 let tray = null;
 let bridgeChild = null;
 let bridgeStderr = '';
+let bridgeStartupError = null;
+let bridgeRestartTimer = null;
+let bridgeRestartAttempts = 0;
 let quitting = false;
 let allowQuit = false;
 let nextBridgeCommandId = 0;
 const pendingBridgeCommands = new Map();
+let panelAnimation = null;
+const ALLOWED_BRIDGE_ACTIONS = new Set([
+  'toggle', 'interrupt', 'close_session',
+  'start_local_web', 'stop_local_web', 'toggle_local_web', 'open_local_web',
+  'snapshot', 'get_settings', 'settings', 'apply_settings', 'save_settings',
+  'ask', 'send_exchange', 'exchange', 'steer', 'brain_steer',
+  'open_cloud_web', 'stop_brain',
+  'list_conversations', 'conversation_list', 'get_conversation', 'conversation_detail',
+  'delete_conversation', 'decide_approval', 'approval_decide', 'close_window',
+  'select_directory',
+]);
 
 function rendererDirectory() {
   if (app.isPackaged) {
@@ -42,6 +61,9 @@ function createTrayIcon() {
     : path.join(directory, 'tray-icon.svg');
   let image = nativeImage.createFromPath(iconPath);
   if (image.isEmpty()) {
+    image = nativeImage.createFromDataURL('data:image/png;base64,' + FALLBACK_TRAY_ICON);
+  }
+  if (image.isEmpty()) {
     throw new Error('无法加载状态栏图标');
   }
   image = image.resize({ width: 18, height: 18 });
@@ -54,13 +76,84 @@ function sendWindowCommand(command) {
   }
 }
 
+function openHistoryWindow() {
+  if (historyWindow && !historyWindow.isDestroyed()) {
+    if (historyWindow.isMinimized()) {
+      historyWindow.restore();
+    }
+    historyWindow.show();
+    historyWindow.focus();
+    return;
+  }
+  historyWindow = new BrowserWindow({
+    width: 980,
+    height: 680,
+    minWidth: 720,
+    minHeight: 480,
+    title: '大脑聊天记录',
+    backgroundColor: '#0b1220',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  historyWindow.once('ready-to-show', function () {
+    historyWindow.show();
+    historyWindow.focus();
+  });
+  historyWindow.on('closed', function () {
+    historyWindow = null;
+  });
+  historyWindow.loadFile(path.join(rendererDirectory(), 'history.html'));
+}
+
+function openSettingsWindow() {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    if (settingsWindow.isMinimized()) {
+      settingsWindow.restore();
+    }
+    settingsWindow.show();
+    settingsWindow.focus();
+    return;
+  }
+  settingsWindow = new BrowserWindow({
+    width: 760,
+    height: 620,
+    minWidth: 620,
+    minHeight: 500,
+    title: 'say-pilot 设置',
+    backgroundColor: '#0b1220',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  settingsWindow.once('ready-to-show', function () {
+    settingsWindow.show();
+    settingsWindow.focus();
+  });
+  settingsWindow.on('closed', function () {
+    settingsWindow = null;
+  });
+  settingsWindow.loadFile(path.join(rendererDirectory(), 'settings.html'));
+}
+
 function showMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
   setPanelMode('compact');
   sendWindowCommand('compact');
-  mainWindow.showInactive();
+  mainWindow.show();
+  mainWindow.focus();
   setTimeout(function () {
     if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
       return;
@@ -114,8 +207,17 @@ function createTray() {
 }
 
 function broadcast(payload) {
+  let delivered = false;
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('bridge-event', payload);
+    delivered = true;
+  }
+  if (historyWindow && !historyWindow.isDestroyed()) {
+    historyWindow.webContents.send('bridge-event', payload);
+    delivered = true;
+  }
+  if (payload && payload.fatal && !delivered) {
+    bridgeStartupError = payload;
   }
 }
 
@@ -150,6 +252,76 @@ function firstExisting(candidates) {
   return '';
 }
 
+function runtimeProjectRoot() {
+  const configPath = path.join(app.getAppPath(), 'app-runtime-config.json');
+  try {
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    return typeof config.projectRoot === 'string' ? config.projectRoot.trim() : '';
+  } catch (_error) {
+    return '';
+  }
+}
+
+function bundledPythonRoot() {
+  if (!app.isPackaged) {
+    return '';
+  }
+  const candidates = [
+    path.join(process.resourcesPath, 'python-src'),
+    path.join(app.getAppPath(), 'python-src'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'say_pilot', 'voice', 'ui_bridge.py'))) {
+      return candidate;
+    }
+  }
+  return '';
+}
+
+function bundledBridgeExecutable() {
+  if (!app.isPackaged) {
+    return '';
+  }
+  const executable = process.platform === 'win32'
+    ? 'say-pilot-ui-bridge.exe'
+    : 'say-pilot-ui-bridge';
+  const candidates = [
+    path.join(process.resourcesPath, 'say-pilot-ui-bridge', executable),
+    path.join(app.getAppPath(), 'say-pilot-ui-bridge', executable),
+  ];
+  return firstExisting(candidates);
+}
+
+function bundledAgentExecutable(name) {
+  if (!app.isPackaged) {
+    return '';
+  }
+  const root = path.join(process.resourcesPath, 'electron-agent-bundles', name);
+  return firstExisting([
+    path.join(root, name),
+    path.join(root, 'bin', name),
+    path.join(root, 'Contents', 'MacOS', name),
+    path.join(root, `${name}.app`, 'Contents', 'MacOS', name),
+    path.join(root, 'CodexCLI.app', 'Contents', 'MacOS', name),
+    path.join(root, 'claude.app', 'Contents', 'MacOS', name),
+  ]);
+}
+
+function bridgeEnvironment(projectRoot) {
+  const env = Object.assign({}, process.env, {
+    SAY_PILOT_PROJECT_ROOT: projectRoot,
+  });
+  const codex = bundledAgentExecutable('codex');
+  const claude = bundledAgentExecutable('claude');
+  if (codex) {
+    env.SAY_PILOT_HUB_CODEX_BIN = codex;
+  }
+  if (claude) {
+    env.SAY_PILOT_HUB_CLAUDE_BIN = claude;
+  }
+  return env;
+}
+
 function resolveBridgeLaunch() {
   const override = String(process.env.SAY_PILOT_DESKTOP_BRIDGE || '').trim();
   if (override && fs.existsSync(override)) {
@@ -162,36 +334,54 @@ function resolveBridgeLaunch() {
     };
   }
 
-  const configuredProjectRoot = String(process.env.SAY_PILOT_PROJECT_ROOT || '').trim();
-  if (!configuredProjectRoot && app.isPackaged) {
-    throw new Error('打包版 Electron 需要设置 SAY_PILOT_PROJECT_ROOT 指向 say-pilot 项目根目录');
+  const bundledBridge = bundledBridgeExecutable();
+  if (bundledBridge) {
+    return {
+      command: bundledBridge,
+      args: [],
+      cwd: app.getPath('userData'),
+      env: bridgeEnvironment(app.getPath('userData')),
+    };
   }
-  const projectRoot = path.resolve(
-    configuredProjectRoot || path.resolve(__dirname, '..', '..')
-  );
+
+  const configuredProjectRoot = String(
+    process.env.SAY_PILOT_PROJECT_ROOT || runtimeProjectRoot()
+  ).trim();
+  const projectRoot = configuredProjectRoot
+    ? path.resolve(configuredProjectRoot)
+    : (app.isPackaged ? '' : path.resolve(__dirname, '..', '..'));
+  const sourceRoot = projectRoot
+    ? path.join(projectRoot, 'src')
+    : bundledPythonRoot();
+  if (!sourceRoot) {
+    throw new Error('找不到内置 Python 源码，请设置 SAY_PILOT_PROJECT_ROOT 指向 say-pilot 项目根目录');
+  }
+  const bridgeModule = path.join(sourceRoot, 'say_pilot', 'voice', 'ui_bridge.py');
+  if (!fs.existsSync(bridgeModule)) {
+    throw new Error('找不到语音桥接模块：' + bridgeModule);
+  }
   const localPython = firstExisting([
+    process.env.SAY_PILOT_PYTHON,
     process.platform === 'win32'
       ? path.join(projectRoot, '.venv', 'Scripts', 'python.exe')
       : path.join(projectRoot, '.venv', 'bin', 'python'),
-    process.env.SAY_PILOT_PYTHON,
   ]);
   const python = localPython || (process.platform === 'win32' ? 'python' : 'python3');
-  const pythonPath = [path.join(projectRoot, 'src'), process.env.PYTHONPATH]
-    .filter(Boolean)
-    .join(path.delimiter);
   return {
     command: python,
     args: ['-m', 'say_pilot.voice.ui_bridge'],
-    cwd: projectRoot,
-    env: Object.assign({}, process.env, {
-      PYTHONPATH: pythonPath,
-      SAY_PILOT_PROJECT_ROOT: projectRoot,
+    cwd: projectRoot || app.getPath('userData'),
+    env: Object.assign(bridgeEnvironment(projectRoot || app.getPath('userData')), {
+      PYTHONPATH: [sourceRoot, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
       SAY_PILOT_PYTHON: python,
     }),
   };
 }
 
 function spawnBridge() {
+  if (bridgeChild) {
+    return;
+  }
   let launch;
   try {
     launch = resolveBridgeLaunch();
@@ -234,6 +424,7 @@ function spawnBridge() {
   child.on('error', function (error) {
     rejectBridgeCommands('无法启动语音后台：' + error.message);
     broadcast({ type: 'error', fatal: true, message: '无法启动语音后台：' + error.message });
+    scheduleBridgeRestart();
   });
   child.on('exit', function (code, signal) {
     if (bridgeChild === child) {
@@ -248,8 +439,25 @@ function spawnBridge() {
         fatal: true,
         message: '语音后台已退出（' + String(signal || code) + '）' + suffix,
       });
+      scheduleBridgeRestart();
     }
   });
+}
+
+function scheduleBridgeRestart() {
+  if (quitting || bridgeRestartTimer || bridgeRestartAttempts >= 3) {
+    return;
+  }
+  const delays = [500, 1500, 4000];
+  const delay = delays[bridgeRestartAttempts] || delays[delays.length - 1];
+  bridgeRestartAttempts += 1;
+  bridgeRestartTimer = setTimeout(function () {
+    bridgeRestartTimer = null;
+    if (!quitting) {
+      spawnBridge();
+    }
+  }, delay);
+  bridgeRestartTimer.unref();
 }
 
 function sendBridge(payload) {
@@ -325,6 +533,10 @@ function setPanelMode(mode) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
+  if (panelAnimation) {
+    clearInterval(panelAnimation);
+    panelAnimation = null;
+  }
   const size = mode === 'detail' ? DETAIL_SIZE : COMPACT_SIZE;
   const bounds = mainWindow.getBounds();
   const area = screen.getDisplayMatching(bounds).workArea;
@@ -337,7 +549,42 @@ function setPanelMode(mode) {
     width: size.width,
     height: size.height,
   };
-  mainWindow.setBounds(next, false);
+  if (!mainWindow.isVisible() || (
+    bounds.x === next.x &&
+    bounds.y === next.y &&
+    bounds.width === next.width &&
+    bounds.height === next.height
+  )) {
+    mainWindow.setBounds(next, false);
+    return;
+  }
+
+  const startedAt = Date.now();
+  const tick = function () {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      if (panelAnimation) {
+        clearInterval(panelAnimation);
+        panelAnimation = null;
+      }
+      return;
+    }
+    const progress = Math.min(1, (Date.now() - startedAt) / PANEL_ANIMATION_MS);
+    const eased = 1 - Math.pow(1 - progress, 3);
+    const current = {
+      x: Math.round(bounds.x + (next.x - bounds.x) * eased),
+      y: Math.round(bounds.y + (next.y - bounds.y) * eased),
+      width: Math.round(bounds.width + (next.width - bounds.width) * eased),
+      height: Math.round(bounds.height + (next.height - bounds.height) * eased),
+    };
+    mainWindow.setBounds(current, false);
+    if (progress >= 1) {
+      clearInterval(panelAnimation);
+      panelAnimation = null;
+      mainWindow.setBounds(next, false);
+    }
+  };
+  panelAnimation = setInterval(tick, 16);
+  tick();
 }
 
 function registerIpc() {
@@ -350,6 +597,25 @@ function registerIpc() {
     if (command === 'hide_window') {
       hideMainWindow();
       return { ok: true };
+    }
+    if (command === 'open_history_window') {
+      openHistoryWindow();
+      return { ok: true };
+    }
+    if (command === 'open_settings_window') {
+      openSettingsWindow();
+      return { ok: true };
+    }
+    if (command === 'select_directory') {
+      const owner = BrowserWindow.fromWebContents(_event.sender) || mainWindow;
+      const result = await dialog.showOpenDialog(owner, {
+        title: '选择目录',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      return {
+        ok: !result.canceled && result.filePaths.length > 0,
+        path: result.canceled ? '' : String(result.filePaths[0] || ''),
+      };
     }
     if (command === 'get_window_position') {
       if (!mainWindow || mainWindow.isDestroyed()) {
@@ -374,6 +640,9 @@ function registerIpc() {
       const body = Object.assign({}, args.payload || {}, {
         action: String(args.action || ''),
       });
+      if (!ALLOWED_BRIDGE_ACTIONS.has(body.action)) {
+        return { ok: false, error: 'INVALID_BRIDGE_ACTION', message: '不允许的后台命令' };
+      }
       if (body.action === 'toggle' && body.starting !== false) {
         const permission = await ensureMicrophonePermission();
         if (!permission.ok) {
@@ -415,7 +684,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       backgroundThrottling: false,
     },
   });
@@ -431,6 +700,12 @@ function createWindow() {
     mainWindow.showInactive();
     updateTrayMenu();
   });
+  mainWindow.webContents.on('did-finish-load', function () {
+    if (bridgeStartupError && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('bridge-event', bridgeStartupError);
+      bridgeStartupError = null;
+    }
+  });
   mainWindow.on('show', updateTrayMenu);
   mainWindow.on('hide', updateTrayMenu);
   mainWindow.on('closed', function () {
@@ -445,6 +720,7 @@ function shutdownBridge() {
   if (!child) {
     return Promise.resolve();
   }
+  /** @type {Promise<void>} */
   return new Promise(function (resolve) {
     let settled = false;
     const finish = function () {
@@ -504,8 +780,8 @@ if (!hasLock) {
       app.dock.hide();
     }
     registerIpc();
-    spawnBridge();
     createTray();
+    spawnBridge();
     createWindow();
   });
 }

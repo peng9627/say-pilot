@@ -311,7 +311,7 @@ codex plugin add say-pilot@say-pilot
 
 [freefall](https://github.com/walidboulanouar/freefall) 的启发是固定句式不进模型、说话中提前转写、模型选择与桌面执行解耦；[opensky](https://github.com/saadkamal/opensky) 的启发是语音停顿处先转写、未命中就继续让模型规划、本地 whisper.cpp 端点与 15 秒内的滚动续作。两者均为 MIT 项目；这里按当前 Python 架构重新实现思路，没有复制其应用代码。
 
-本轮保留 Electron 开发壳和 Electron 应用打包，未提供 Swift 桌面壳、常驻屏幕流、图形审批界面、workflow 录制或随包分发的语音模型。Electron 应用只打包界面和运行时，Python 语音桥接仍由外部项目环境提供。快命令能省去模型往返，批量调用能减少工具往返，提前转写能缩短句尾等待。仓库尚无统一硬件环境下的延迟基准。
+本轮保留 Electron 开发壳和 Electron 应用打包，未提供 Swift 桌面壳、常驻屏幕流、workflow 录制或随包分发的语音模型。Electron 界面已经提供图形审批、会话历史和设置入口。Electron 打包会用 PyInstaller 把 Python 语音桥接编译进应用，构建机缺少 PyInstaller 时才回退到源码模式；Codex 和 Claude 命令行程序仍按宿主应用的许可与登录状态处理，默认不随包复制。快命令能省去模型往返，批量调用能减少工具往返，提前转写能缩短句尾等待。仓库尚无统一硬件环境下的延迟基准。
 
 自动化测试覆盖模拟音频、原生缓冲区、播放完成回调、会话隔离和协作式取消。默认确认插话至少需要 160 毫秒的有效人声。扬声器外放时的回声、真人插话到停声的总延迟，以及不同麦克风和耳机组合的表现都需要在目标设备实测。插话会取消内置 Agent 正在等待的模型请求，但断开连接不保证服务端停止计算。已发出的键鼠事件无法撤回，MCP 也无法强制终止外部宿主的推理。验证范围见 [DESIGN.md §16](./DESIGN.md)。
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from say_pilot.voice import ui_bridge
+from say_pilot.hub import conversations
 
 
 class FakeLoop:
@@ -60,6 +61,19 @@ def test_snapshot_always_contains_pinned_desktop_session(tmp_path, monkeypatch, 
     assert rows[0]["kind"] == "desktop"
     assert rows[0]["pinned"] is True
     assert rows[0]["running"] is False
+
+
+def test_desktop_session_label_includes_agent_and_project(tmp_path, monkeypatch):
+    bridge, _ = _bridge(tmp_path, monkeypatch)
+    project = tmp_path / "demo"
+    cfg = SimpleNamespace(project=project, agent="codex", cloud_url="", cloud_token="")
+    bridge._configure_hub(cfg, SimpleNamespace(name="fake-hub"))
+
+    row = bridge._desktop_row()
+
+    assert row["project"] == "codex · demo"
+    assert row["agent"] == "codex"
+    assert row["project_path"] == str(project)
 
 
 def test_desktop_toggle_starts_and_pauses_hub_voice_loop(tmp_path, monkeypatch):
@@ -141,6 +155,82 @@ def test_cloud_relay_starts_when_configured(tmp_path, monkeypatch):
     assert cloud["running"] is True
 
 
+def test_cloud_web_command_opens_configured_url(tmp_path, monkeypatch):
+    class FakeRelay:
+        def __init__(self, cfg, hub):
+            self.cfg = cfg
+
+        def start(self):
+            return SimpleNamespace(is_alive=lambda: True)
+
+        def stop(self):
+            return None
+
+    opened = []
+    monkeypatch.setattr(ui_bridge.webbrowser, "open", lambda url: opened.append(url) or True)
+    cfg = SimpleNamespace(
+        project=tmp_path,
+        cloud_url="https://cloud.example.test",
+        cloud_token="token",
+        web_users="",
+    )
+    hub = SimpleNamespace(cfg=cfg)
+    bridge = ui_bridge.VoiceUiBridge(start_services=False, cloud_relay_factory=FakeRelay, hub=hub)
+    bridge._configure_hub(cfg, hub)
+
+    result = bridge.command({"action": "open_cloud_web"})
+
+    assert result["ok"] is True
+    assert opened == [cfg.cloud_url]
+
+
+def test_delete_conversation_syncs_cloud_record(tmp_path, monkeypatch):
+    class FakeRelay:
+        def __init__(self, cfg, hub):
+            self.cfg = cfg
+
+        def start(self):
+            return SimpleNamespace(is_alive=lambda: True)
+
+        def stop(self):
+            return None
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    conversation_id = conversations.record_exchange(
+        state_dir,
+        "",
+        source="desktop",
+        user_text="要删除的问题",
+        answer="要删除的回答",
+    )
+    synced = []
+
+    def fake_sync_delete(cfg, conversation_id, *, host_id=""):
+        synced.append((conversation_id, host_id))
+        return {"ok": True}
+
+    monkeypatch.setattr("say_pilot.hub.cloud.sync_delete", fake_sync_delete)
+    cfg = SimpleNamespace(
+        project=tmp_path,
+        state_dir=state_dir,
+        cloud_url="https://cloud.example.test",
+        cloud_token="token",
+        host_id="host-1",
+        web_users="",
+    )
+    hub = SimpleNamespace(cfg=cfg)
+    bridge = ui_bridge.VoiceUiBridge(start_services=False, cloud_relay_factory=FakeRelay, hub=hub)
+    bridge._configure_hub(cfg, hub)
+
+    result = bridge.command({"action": "delete_conversation", "conversation_id": conversation_id})
+
+    assert result["ok"] is True
+    assert result["cloud_sync"]["ok"] is True
+    assert synced == [(conversation_id, "host-1")]
+    assert conversations.get_conversation(state_dir, conversation_id) is None
+
+
 def test_desktop_state_tracks_transcript_stream_and_answer(tmp_path, monkeypatch, capsys):
     bridge, holder = _bridge(tmp_path, monkeypatch)
     bridge.command({"action": "toggle", "session_key": "desktop"})
@@ -165,3 +255,43 @@ def test_desktop_state_tracks_transcript_stream_and_answer(tmp_path, monkeypatch
 
     loop.on_event({"type": "stopped", "transcript": "停止监听"})
     assert bridge._desktop_row()["running"] is False
+
+
+def test_settings_commands_round_trip_through_bridge(tmp_path, monkeypatch):
+    monkeypatch.setattr(ui_bridge.registry, "visible_sessions", lambda: [])
+
+    class FakeHub:
+        def __init__(self):
+            self.values = {
+                "agent": "codex",
+                "brain_model": "",
+                "workspace": str(tmp_path),
+                "project": str(tmp_path),
+                "state_dir": str(tmp_path / "state"),
+            }
+
+        def settings(self):
+            return dict(self.values)
+
+        def apply_settings(self, **kwargs):
+            self.values.update({key: str(value) for key, value in kwargs.items()})
+            return {"ok": True, "settings": self.settings(), "new_session": True}
+
+    bridge = ui_bridge.VoiceUiBridge(start_services=False, hub=FakeHub())
+
+    current = bridge.command({"action": "get_settings"})
+    assert current["ok"] is True
+    assert current["settings"]["agent"] == "codex"
+    assert current["settings"]["state_dir"].endswith("/state")
+
+    changed = bridge.command({
+        "action": "apply_settings",
+        "agent": "claude",
+        "brain_model": "claude-sonnet",
+        "workspace": str(tmp_path),
+        "project": str(tmp_path),
+        "state_dir": str(tmp_path / "next-state"),
+    })
+    assert changed["ok"] is True
+    assert changed["settings"]["agent"] == "claude"
+    assert changed["settings"]["state_dir"].endswith("/next-state")

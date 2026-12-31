@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>say-pilot 设置</title>
+    <link rel="stylesheet" href="settings.css">
+  </head>
+  <body>
+    <main class="settings-window" aria-labelledby="settingsTitle">
+      <header class="settings-header">
+        <div>
+          <p class="settings-kicker">SAY-PILOT</p>
+          <h1 id="settingsTitle">大脑设置</h1>
+        </div>
+        <span class="settings-caption">保存后立即生效，切换大脑或路径会开启新会话</span>
+      </header>
+      <form id="settingsForm" novalidate>
+        <label class="settings-field">
+          <span>大脑</span>
+          <select id="agentInput" name="agent">
+            <option value="codex">Codex</option>
+            <option value="claude">Claude</option>
+          </select>
+        </label>
+        <label class="settings-field">
+          <span>模型</span>
+          <input id="modelInput" name="brain_model" type="text" maxlength="120" placeholder="留空使用默认模型">
+        </label>
+        <label class="settings-field">
+          <span>工作区</span>
+          <div class="settings-path-row">
+            <input id="workspaceInput" name="workspace" type="text" required spellcheck="false">
+            <button class="path-button" type="button" data-pick-target="workspace">选择</button>
+          </div>
+        </label>
+        <label class="settings-field">
+          <span>项目</span>
+          <div class="settings-path-row">
+            <input id="projectInput" name="project" type="text" spellcheck="false" placeholder="留空使用工作区目录">
+            <button class="path-button" type="button" data-pick-target="project">选择</button>
+          </div>
+        </label>
+        <label class="settings-field">
+          <span>状态目录</span>
+          <div class="settings-path-row">
+            <input id="stateDirInput" name="state_dir" type="text" required spellcheck="false">
+            <button class="path-button" type="button" data-pick-target="stateDir">选择</button>
+          </div>
+        </label>
+        <p id="settingsError" class="settings-message error" role="alert" hidden></p>
+        <p id="settingsStatus" class="settings-message status" role="status" aria-live="polite"></p>
+        <footer class="settings-actions">
+          <button id="cancelButton" class="secondary-button" type="button">关闭</button>
+          <button id="saveButton" class="primary-button" type="submit">保存设置</button>
+        </footer>
+      </form>
+    </main>
+    <script src="settings.js"></script>
+  </body>
+</html>

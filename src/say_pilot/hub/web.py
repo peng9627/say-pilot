@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import queue
 import secrets
@@ -481,15 +482,32 @@ class HubWebServer:
                     return
                 local_attachments = list(saved.get("attachments") or [])
                 if not text and not local_attachments:
+                    attachment_store.cleanup_saved(local_attachments)
                     self._send_json(400, {"ok": False, "error": "EMPTY_TEXT", "message": "消息不能为空"})
                     return
                 if len(text) > MAX_ASK_CHARS:
+                    attachment_store.cleanup_saved(local_attachments)
                     self._send_json(400, {"ok": False, "error": "TEXT_TOO_LONG", "message": f"消息超过 {MAX_ASK_CHARS} 字符"})
                     return
                 try:
-                    result = owner.hub.ask(text, source="web", async_mode=True, client_id="web", attachments=local_attachments)
-                except TypeError:
-                    result = owner.hub.ask(text, source="web")
+                    asker = owner.hub.ask
+                    parameters = inspect.signature(asker).parameters
+                    accepts_kwargs = any(
+                        parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters.values()
+                    )
+                    options = {
+                        "source": "web",
+                        "async_mode": True,
+                        "client_id": "web",
+                        "attachments": local_attachments,
+                    }
+                    if not accepts_kwargs:
+                        options = {key: value for key, value in options.items() if key in parameters}
+                    result = asker(text, **options)
+                except Exception:
+                    attachment_store.cleanup_saved(local_attachments)
+                    raise
                 self._send_json(200, result)
 
             def _handle_approval_decision(self, payload: dict[str, Any]) -> None:
@@ -528,6 +546,12 @@ class HubWebServer:
         return self.port
 
     def stop(self) -> None:
+        remove_listener = getattr(self.hub, "remove_listener", None)
+        if callable(remove_listener):
+            try:
+                remove_listener(self._on_hub_event)
+            except (ValueError, KeyError):
+                pass
         httpd = self._httpd
         self._httpd = None
         if httpd is not None:

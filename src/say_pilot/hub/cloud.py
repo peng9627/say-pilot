@@ -531,8 +531,8 @@ class CloudRelay:
             and state.get("project") == str(cfg.project)
         )
         return {
-            "host_id": self.cfg.host_id,
-            "host_name": self.cfg.host_name,
+            "host_id": cfg.host_id,
+            "host_name": cfg.host_name,
             "agent": cfg.agent,
             "brain_model": cfg.brain_model,
             "project": Path(str(cfg.project)).name,
@@ -607,10 +607,11 @@ class CloudRelay:
         if self._imported or time.monotonic() - self._last_import_attempt < 30.0:
             return
         self._last_import_attempt = time.monotonic()
-        snapshot = conversations.list_conversations(self.cfg.state_dir, limit=50)
+        cfg = self._hub_cfg()
+        snapshot = conversations.list_conversations(cfg.state_dir, limit=50)
         items: list[dict[str, Any]] = []
         for summary in snapshot.get("conversations", []):
-            conversation = conversations.get_conversation(self.cfg.state_dir, str(summary.get("id") or ""))
+            conversation = conversations.get_conversation(cfg.state_dir, str(summary.get("id") or ""))
             if conversation:
                 items.append(conversation)
         if not items:
@@ -618,8 +619,8 @@ class CloudRelay:
             return
         result = self.client.import_conversations(
             items,
-            host_id=self.cfg.host_id,
-            host_name=self.cfg.host_name,
+            host_id=cfg.host_id,
+            host_name=cfg.host_name,
             active_id=str(snapshot.get("active_id") or ""),
         )
         if result.get("ok"):
@@ -708,7 +709,7 @@ class CloudRelay:
         if kind == "delete":
             conversation_id = str(job.get("conversation_id") or "")
             try:
-                deleted = conversations.delete_conversation(self.cfg.state_dir, conversation_id)
+                deleted = conversations.delete_conversation(self._hub_cfg().state_dir, conversation_id)
                 self._send_job_result(job_id, {
                     "job_id": job_id,
                     "ok": True,
@@ -825,6 +826,7 @@ class CloudRelay:
                 ask_options = {key: value for key, value in ask_options.items() if key in params}
             result = ask(str(job.get("text") or ""), **ask_options)
         except Exception as exc:  # noqa: BLE001
+            attachment_store.cleanup_saved(local_attachments)
             result = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
         if result.get("steered"):
             self._send_job_result(
@@ -837,6 +839,8 @@ class CloudRelay:
             wait_turn = getattr(self.hub, "wait_turn", None)
             if callable(wait_turn):
                 final = wait_turn(str(result.get("turn_id")))
+                if not final.get("ok") and not final.get("conversation_id"):
+                    attachment_store.cleanup_saved(local_attachments)
                 self._send_job_result(job_id, {
                     "job_id": job_id,
                     "ok": bool(final.get("ok")),
@@ -851,6 +855,8 @@ class CloudRelay:
                     "turn_id": str(final.get("turn_id") or result.get("turn_id") or ""),
                 })
                 return
+        if not result.get("ok"):
+            attachment_store.cleanup_saved(local_attachments)
         self._send_job_result(job_id, {
             "job_id": job_id,
             "ok": bool(result.get("ok")),
@@ -866,14 +872,15 @@ class CloudRelay:
         })
 
     def _drain_outbox(self) -> None:
-        if not (self.cfg.cloud_url and self.cfg.cloud_token):
+        cfg = self._hub_cfg()
+        if not (cfg.cloud_url and cfg.cloud_token):
             return
         current = time.monotonic()
         if current - self._last_outbox_attempt < 5.0:
             return
         self._last_outbox_attempt = current
         with _OUTBOX_LOCK:
-            pending = _read_outbox(self.cfg)
+            pending = _read_outbox(cfg)
         if not pending:
             return
         delivered: set[str] = set()
@@ -892,13 +899,14 @@ class CloudRelay:
         with _OUTBOX_LOCK:
             remaining = [
                 item
-                for item in _read_outbox(self.cfg)
+                for item in _read_outbox(cfg)
                 if str(item.get("exchange_id") or "") not in delivered
             ]
-            _write_outbox(self.cfg, remaining)
+            _write_outbox(cfg, remaining)
 
     def _drain_deletes(self) -> None:
-        if not (self.cfg.cloud_url and self.cfg.cloud_token):
+        cfg = self._hub_cfg()
+        if not (cfg.cloud_url and cfg.cloud_token):
             return
         current = time.monotonic()
         if current - self._last_delete_attempt < 5.0:

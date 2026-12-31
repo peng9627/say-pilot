@@ -7,6 +7,7 @@ import binascii
 import os
 import re
 import secrets
+import time
 from pathlib import Path
 from typing import Any
 
@@ -149,6 +150,7 @@ def decode_and_save(state_dir: Path, items: Any) -> dict[str, Any]:
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(data)
         except OSError as exc:
+            cleanup_saved(saved)
             return _error("ATTACHMENT_SAVE_FAILED", f"保存附件失败：{exc}")
         saved.append({
             "id": identifier,
@@ -159,6 +161,51 @@ def decode_and_save(state_dir: Path, items: Any) -> dict[str, Any]:
             "path": str(target),
         })
     return {"ok": True, "attachments": saved}
+
+
+def cleanup_saved(items: Any) -> None:
+    """删除尚未写入聊天记录的附件，避免失败重试留下孤立文件。"""
+    if not isinstance(items, list):
+        return
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        path = Path(str(item.get("path") or ""))
+        if not path.name or path.parent.name != str(item.get("id") or ""):
+            continue
+        try:
+            path.unlink(missing_ok=True)
+            path.parent.rmdir()
+        except OSError:
+            continue
+
+
+def cleanup_expired(state_dir: Path, referenced_ids: set[str], *, ttl_seconds: float = 7 * 24 * 3600) -> int:
+    """删除超过保留期且未被聊天记录引用的附件目录。"""
+    root = Path(state_dir) / "attachments"
+    if root.is_symlink() or not root.is_dir():
+        return 0
+    keep = {str(identifier) for identifier in referenced_ids if _ID_RE.fullmatch(str(identifier))}
+    cutoff = time.time() - max(0.0, float(ttl_seconds))
+    removed = 0
+    try:
+        folders = list(root.iterdir())
+    except OSError:
+        return 0
+    for folder in folders:
+        if folder.is_symlink() or not folder.is_dir() or not _ID_RE.fullmatch(folder.name) or folder.name in keep:
+            continue
+        try:
+            if folder.stat().st_mtime > cutoff:
+                continue
+            for child in folder.iterdir():
+                if child.is_file() and not child.is_symlink():
+                    child.unlink(missing_ok=True)
+            folder.rmdir()
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def describe_for_prompt(items: Any) -> str:
@@ -187,7 +234,9 @@ __all__ = [
     "MAX_ATTACHMENT_BYTES",
     "MAX_ATTACHMENT_COUNT",
     "MAX_ATTACHMENT_TOTAL_BYTES",
+    "cleanup_expired",
     "decode_and_save",
+    "cleanup_saved",
     "describe_for_prompt",
     "normalize_metadata",
     "public_metadata",

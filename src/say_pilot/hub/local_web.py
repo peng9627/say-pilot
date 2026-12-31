@@ -16,13 +16,17 @@ class LocalWebService:
         server_factory: Callable[[Any, Any], Any] | None = None,
     ) -> None:
         self.hub = hub
-        self.cfg = getattr(hub, "cfg", None)
+        self._cfg = getattr(hub, "cfg", None)
         self._server_factory = server_factory
         self._server: Any | None = None
         self._lock = threading.Lock()
         self._running = False
         self._url = ""
         self._error = ""
+
+    @property
+    def cfg(self) -> Any:
+        return getattr(self.hub, "cfg", None) or self._cfg
 
     @property
     def configured(self) -> bool:
@@ -80,6 +84,7 @@ class LocalWebService:
             finally:
                 self._running = False
                 self._url = ""
+                self._server = None
 
 
 __all__ = ["LocalWebService"]

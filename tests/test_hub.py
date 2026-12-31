@@ -8,6 +8,7 @@ import http.cookiejar
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1331,6 +1332,32 @@ def test_voice_loop_emits_events_and_speaks(tmp_path, monkeypatch, fake_clis):
     assert asked_sources == ["desktop"]
 
 
+def test_streaming_speech_cancel_skips_queued_chunks(monkeypatch):
+    from say_pilot.hub import voice as hub_voice
+
+    started = threading.Event()
+    release = threading.Event()
+    spoken: list[str] = []
+
+    def fake_speak(text: str, **kwargs):
+        spoken.append(text)
+        started.set()
+        release.wait(1)
+        return True
+
+    monkeypatch.setattr(hub_voice, "speak", fake_speak)
+    monkeypatch.setattr(hub_voice.echo, "interrupt", lambda owner=None: 0.0)
+    stream = hub_voice._StreamingSpeech("desktop")
+    stream.feed("turn-1", "第一句。第二句。")
+    assert started.wait(1)
+    stream.cancel("turn-1")
+    release.set()
+    stream.wait_idle(2)
+
+    assert spoken == ["第一句。"]
+    assert "turn-1" not in stream._states
+
+
 def test_cli_ask_check_and_task_commands(tmp_path, monkeypatch, fake_clis, capsys):
     project = tmp_path / "proj"
     project.mkdir(exist_ok=True)
@@ -2318,6 +2345,32 @@ def test_cloud_relay_applies_settings_and_deletes(tmp_path):
     relay._handle_job({"id": "d2", "kind": "delete", "conversation_id": "c-missing"})
     missing = relay.client.results[-1]
     assert missing["ok"] is True and missing["deleted"] is False
+
+
+def test_brain_apply_settings_changes_state_dir(tmp_path, monkeypatch):
+    from say_pilot.hub.brain import HubBrain
+    from say_pilot.hub.config import HubConfig
+    from say_pilot.plugin_config import load_config
+
+    config_path = tmp_path / "say-pilot.conf"
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(config_path))
+    old_state = tmp_path / "old-state"
+    old_state.mkdir()
+    cfg = HubConfig(
+        agent="codex",
+        project=tmp_path,
+        workspace=tmp_path,
+        state_dir=old_state,
+    )
+    brain = HubBrain(cfg)
+
+    new_state = tmp_path / "new-state"
+    result = brain.apply_settings(state_dir=str(new_state))
+
+    assert result["ok"] is True and result["new_session"] is True
+    assert brain.cfg.state_dir == new_state.resolve()
+    assert new_state.is_dir()
+    assert load_config(config_path).values["SAY_PILOT_HUB_STATE_DIR"] == str(new_state.resolve())
 
 
 def _wait_pending_approval(state_dir: Path, timeout: float = 10.0) -> list[dict]:

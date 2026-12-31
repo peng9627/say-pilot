@@ -350,6 +350,7 @@ class HubBrain:
             "brain_model": self.cfg.brain_model,
             "workspace": str(self.cfg.workspace),
             "project": str(self.cfg.project),
+            "state_dir": str(self.cfg.state_dir),
         }
 
     def apply_settings(
@@ -359,6 +360,7 @@ class HubBrain:
         brain_model: Any = None,
         workspace: Any = None,
         project: Any = None,
+        state_dir: Any = None,
     ) -> dict[str, Any]:
         with self._active_lock:
             changes: dict[str, Any] = {}
@@ -406,6 +408,33 @@ class HubBrain:
                 if target_workspace != self.cfg.project:
                     changes["project"] = target_workspace
                     new_session = True
+            if state_dir is not None:
+                raw_state_dir = str(state_dir).strip()
+                if not raw_state_dir:
+                    return {
+                        "ok": False,
+                        "error": "INVALID_STATE_DIR",
+                        "message": "状态目录路径不能为空。",
+                    }
+                candidate_state = Path(raw_state_dir).expanduser()
+                if not candidate_state.is_absolute():
+                    return {
+                        "ok": False,
+                        "error": "INVALID_STATE_DIR",
+                        "message": "状态目录必须是绝对路径。",
+                    }
+                try:
+                    candidate_state.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    return {
+                        "ok": False,
+                        "error": "STATE_DIR_NOT_WRITABLE",
+                        "message": f"无法创建状态目录：{exc}",
+                    }
+                resolved_state = candidate_state.resolve()
+                if resolved_state != self.cfg.state_dir:
+                    changes["state_dir"] = resolved_state
+                    new_session = True
             if not changes:
                 return {"ok": True, "settings": self.settings(), "new_session": False}
             updated = replace(self.cfg, **changes)
@@ -414,6 +443,7 @@ class HubBrain:
                 "brain_model": updated.brain_model,
                 "workspace": str(updated.workspace),
                 "project": str(updated.project),
+                "state_dir": str(updated.state_dir),
             }
             try:
                 written = update_config({
@@ -421,15 +451,17 @@ class HubBrain:
                     "SAY_PILOT_HUB_BRAIN_MODEL": updated.brain_model,
                     "SAY_PILOT_HUB_WORKSPACE": str(updated.workspace),
                     "SAY_PILOT_HUB_PROJECT": str(updated.project),
+                    "SAY_PILOT_HUB_STATE_DIR": str(updated.state_dir),
                 })
             except ConfigError as exc:
                 message = str(exc)
                 if exc.hint:
                     message = f"{message}。{exc.hint}"
                 return {"ok": False, "error": "CONFIG_WRITE_FAILED", "message": message}
-            write_json(self._settings_path(), saved)
+            write_json(Path(updated.state_dir) / "brain-settings.json", saved)
             if new_session:
-                state = read_json(self._state_path())
+                target_state_path = brain_state_path(updated.state_dir)
+                state = read_json(target_state_path)
                 state.update({
                     "agent": updated.agent,
                     "project": str(updated.project),
@@ -438,7 +470,7 @@ class HubBrain:
                     "conversation_id": "",
                     "updated_at": now(),
                 })
-                write_json(self._state_path(), state)
+                write_json(target_state_path, state)
                 conversations.clear_active(updated.state_dir)
                 self._invalidate_active()
             self.cfg = updated
@@ -547,6 +579,8 @@ class HubBrain:
             approval_policy = "never" if permission == "full-access" else "on-request"
             approvals_reviewer = "auto_review" if permission == "auto-review" else "user"
             sandbox = "danger-full-access" if permission == "full-access" else "workspace-write"
+            child_environment = child_env("codex")
+            child_environment["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] = "Codex"
             run = run_codex_appserver(
                 cli,
                 prompt=prompt,
@@ -562,7 +596,7 @@ class HubBrain:
                     "project": cfg.project.name,
                     "project_path": str(cfg.project),
                 },
-                env=child_env("codex"),
+                env=child_environment,
                 own_session=True,
                 brain=True,
                 mcp_env=mcp_env,

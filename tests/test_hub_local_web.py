@@ -46,7 +46,7 @@ def _hub(web_users: str = "admin:test-pass") -> SimpleNamespace:
     return SimpleNamespace(cfg=SimpleNamespace(web_users=web_users))
 
 
-def test_local_web_service_reuses_server_after_stop() -> None:
+def test_local_web_service_recreates_server_after_stop() -> None:
     created: list[_FakeServer] = []
 
     def factory(_hub: object, _cfg: object) -> _FakeServer:
@@ -65,8 +65,28 @@ def test_local_web_service_reuses_server_after_stop() -> None:
     assert service.running is False
     assert service.url == ""
     assert service.start() == "http://127.0.0.1:8765/"
-    assert len(created) == 1
-    assert created[0].start_calls == 2
+    assert len(created) == 2
+    assert created[0].start_calls == 1
+    assert created[1].start_calls == 1
+
+
+def test_local_web_service_uses_new_config_after_stop() -> None:
+    old_cfg = SimpleNamespace(web_users="admin:old", web_port=1)
+    new_cfg = SimpleNamespace(web_users="admin:new", web_port=2)
+    hub = SimpleNamespace(cfg=old_cfg)
+    configs: list[object] = []
+
+    def factory(_hub: object, cfg: object) -> _FakeServer:
+        configs.append(cfg)
+        return _FakeServer()
+
+    service = LocalWebService(hub, server_factory=factory)
+    service.start()
+    service.stop()
+    hub.cfg = new_cfg
+    service.start()
+
+    assert configs == [old_cfg, new_cfg]
 
 
 def test_local_web_service_retries_same_server_after_start_error() -> None:

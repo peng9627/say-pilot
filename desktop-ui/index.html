@@ -8,7 +8,7 @@
     <link rel="stylesheet" href="styles.css">
   </head>
   <body>
-    <main id="app" class="app" aria-label="say-pilot 语音控制">
+    <main id="app" class="app" data-island-state="idle" aria-label="say-pilot 语音控制">
       <section class="compact-bar" aria-label="语音状态">
         <button id="brandButton" class="brand-button" type="button" aria-label="打开详情">
           <span class="brand-mark" aria-hidden="true">
@@ -24,6 +24,12 @@
         </button>
         <span class="drag-handle" aria-hidden="true"></span>
         <span id="statusDot" class="status-dot" aria-hidden="true"></span>
+        <span class="activity-wave" aria-hidden="true">
+          <i></i>
+          <i></i>
+          <i></i>
+          <i></i>
+        </span>
         <button id="toggleButton" class="toggle-button" type="button" aria-label="开始监听" title="开始监听">
           <span id="toggleIcon" class="toggle-icon" aria-hidden="true">▶</span>
         </button>
@@ -45,6 +51,18 @@
         </div>
 
         <div id="detailStatus" class="detail-status" role="status" aria-live="polite">已暂停</div>
+
+        <section id="approvalCard" class="detail-card approval-card" aria-label="待审批" hidden>
+          <div class="card-label-row">
+            <span class="card-label">待审批</span>
+            <span id="approvalMeta" class="card-meta"></span>
+          </div>
+          <div id="approvalText" class="body-text approval-text"></div>
+          <div class="approval-actions">
+            <button id="approvalAcceptButton" class="primary-button" type="button">允许</button>
+            <button id="approvalDeclineButton" class="danger-button" type="button">拒绝</button>
+          </div>
+        </section>
 
         <section class="detail-card live-card" aria-label="实时输入">
           <div class="card-label-row">
@@ -70,11 +88,79 @@
           <p id="responseText" class="body-text muted">等待大脑回复</p>
         </section>
 
+        <section id="activityCard" class="detail-card activity-card" aria-label="大脑进度" hidden>
+          <div class="card-label-row">
+            <span class="card-label">大脑进度</span>
+            <span id="activityMeta" class="card-meta"></span>
+          </div>
+          <div id="activityText" class="body-text activity-list"></div>
+        </section>
+
+        <section id="externalCard" class="detail-card external-card" aria-label="外部会话更新" hidden>
+          <div class="card-label-row">
+            <span class="card-label">外部会话更新</span>
+            <span id="externalMeta" class="card-meta"></span>
+          </div>
+          <p id="externalText" class="body-text external-text"></p>
+        </section>
+
+        <section class="detail-card exchange-card" aria-label="发送文字和附件">
+          <div class="card-label-row">
+            <span class="card-label">发送给大脑</span>
+            <span id="exchangeStatus" class="card-meta"></span>
+          </div>
+          <textarea id="exchangeInput" class="exchange-input" rows="3" placeholder="输入文字，或添加附件后发送…" aria-label="发送给大脑的文字"></textarea>
+          <div class="exchange-controls">
+            <label class="secondary-button exchange-file-label" for="exchangeAttachmentInput">添加附件</label>
+            <input id="exchangeAttachmentInput" class="exchange-file-input" type="file" multiple accept=".bmp,.c,.cpp,.csv,.gif,.go,.heic,.jpeg,.jpg,.js,.jsx,.json,.md,.pdf,.png,.py,.rs,.text,.ts,.tsx,.txt,.webp,.yaml,.yml">
+            <span id="exchangeAttachmentNames" class="exchange-attachment-names muted">未选择附件</span>
+            <button id="exchangeSendButton" class="primary-button" type="button">发送</button>
+          </div>
+        </section>
+
+        <section class="detail-card local-web-card" aria-label="本地网页">
+          <div class="card-label-row">
+            <span class="card-label">本地网页</span>
+            <span id="localWebStatus" class="card-meta">未开启</span>
+          </div>
+          <div class="exchange-controls">
+            <button id="localWebToggleButton" class="secondary-button" type="button">打开本地网页</button>
+            <button id="localWebOpenButton" class="secondary-button" type="button" disabled>打开浏览器</button>
+          </div>
+        </section>
+
+        <section class="detail-card cloud-web-card" aria-label="云端网页">
+          <div class="card-label-row">
+            <span class="card-label">云端网页</span>
+            <span id="cloudWebStatus" class="card-meta">未配置</span>
+          </div>
+          <div class="exchange-controls">
+            <button id="cloudWebOpenButton" class="secondary-button" type="button" disabled>打开云端网页</button>
+          </div>
+        </section>
+
+        <section class="detail-card history-card" aria-label="大脑聊天记录">
+          <div class="card-label-row">
+            <span class="card-label">大脑聊天记录</span>
+            <span id="historyMeta" class="card-meta"></span>
+          </div>
+          <button id="historyWindowButton" class="secondary-button history-window-button" type="button">在独立窗口查看</button>
+          <select id="historySelect" class="history-select" aria-label="选择聊天记录" disabled>
+            <option value="">还没有聊天记录</option>
+          </select>
+          <button id="historyDeleteButton" class="history-delete-button" type="button" disabled>删除当前记录</button>
+          <div id="historyMessages" class="history-messages" aria-live="polite">
+            <p class="history-empty muted">还没有聊天记录</p>
+          </div>
+        </section>
+
         <div id="detailError" class="detail-error" role="alert" hidden></div>
 
         <footer class="detail-actions">
           <button id="detailToggleButton" class="primary-button" type="button">开始监听</button>
           <button id="interruptButton" class="secondary-button" type="button">打断朗读</button>
+          <button id="stopBrainButton" class="secondary-button" type="button">停止大脑</button>
+          <button id="settingsButton" class="secondary-button" type="button">设置</button>
           <button id="closeSessionButton" class="danger-button" type="button">关闭会话</button>
         </footer>
       </section>
