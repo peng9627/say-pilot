@@ -190,3 +190,107 @@ test("空闲轮询无需重新读取 200 个已完成任务", async () => {
   assert.equal((await center.poll({ agent })).job, null);
   assert.ok(storage.reads < 20, "空闲时读取记录数 " + storage.reads);
 });
+
+test("电脑选择失效时，消息和重置不能误交给另一台电脑", async () => {
+  const { center } = await setup();
+  const target = { host_id: "previous-host", web_user: "alice", source: "web" };
+  assert.equal((await center.ask({ ...target, text: "任务" })).error, "NO_HOST_SELECTED");
+  assert.equal((await center.newConversation(target)).error, "NO_HOST_SELECTED");
+  assert.equal((await center.poll({ agent })).job, null);
+});
+
+test("删除早于首次同步时，补发和旧快照不能复活会话或再次转发消息", async () => {
+  const { center } = await setup();
+  const forwarded = [];
+  center._telegramRecipients = () => ["1"];
+  center._deliverTelegram = async items => forwarded.push(...items);
+  await center.deleteConversation({ id: "old", host_id: agent.host_id, origin: "host" });
+  await center.exchange({ conversation_id: "old", user_text: "迟到", answer: "回复" });
+  await center.importConversations({ active_id: "old", conversations: [{ id: "old" }] });
+  assert.equal((await center.conversation({ id: "old" })).ok, false);
+  assert.equal((await center.status()).active_id, "");
+  assert.deepEqual(forwarded, []);
+});
+
+test("重置请求失败时保留活动会话并显示真实结果", async () => {
+  const { center } = await setup();
+  await center.exchange({ conversation_id: "chat", user_text: "问题", answer: "回复" });
+  const { job_id } = await center.newConversation({ source: "web" });
+  await center.poll({ agent });
+  await center.result({ job_id, ok: false, error: "OSError", message: "无法重置" });
+  const { job } = await center.job({ id: job_id });
+  assert.equal(job.result.ok, false);
+  assert.equal(job.result.message, "无法重置");
+  assert.equal((await center.status()).active_id, "chat");
+  const reset = await center.newConversation({ source: "web" });
+  await center.poll({ agent });
+  await center.result({ job_id: reset.job_id, ok: true });
+  assert.equal((await center.status()).active_id, "");
+});
+
+for (const editOk of [true, false]) {
+  test("Telegram 长回复完整交付，编辑占位消息" + (editOk ? "成功" : "失败"), async t => {
+    const { center } = await setup();
+    const parts = [];
+    center.env.TELEGRAM_BOT_TOKEN = "mock";
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      const ok = !url.endsWith("/editMessageText") || editOk;
+      if (ok) parts.push(JSON.parse(init.body).text);
+      return Response.json({ ok }, { status: ok ? 200 : 400 });
+    });
+    const { job_id } = await center.ask({
+      source: "telegram", text: "问题", telegram: { chat_id: 123, message_id: 21 },
+    });
+    await center.poll({ agent });
+    const answer = "我".repeat(3899) + "🎯" + "好".repeat(4600);
+    await center.result({ job_id, progress: { text: answer } });
+    assert.equal(parts.length, editOk ? 1 : 0, "进度只更新占位消息");
+    parts.length = 0;
+    await center.result({ job_id, ok: true, answer });
+    assert.equal(parts.length, 3);
+    assert.ok(parts.every(part => part.length <= 3900 && !/[\ud800-\udbff]$/.test(part)));
+    assert.equal(parts.join("") === answer, true);
+  });
+}
+
+test("桌面新建会话只清当前电脑的活动指针，Web 和 Telegram 仍可回看旧记录", async () => {
+  const { center } = await setup();
+  const target = { host_id: agent.host_id };
+  await center.exchange({ ...target, conversation_id: "old", user_text: "旧话题", answer: "旧回复" });
+  await center.exchange({ host_id: "other", conversation_id: "second", user_text: "另一台电脑" });
+  await center.poll({ agent: { ...agent, conversation_id: "" } }); // 旧客户端没有重置标记
+  assert.equal((await center.status(target)).active_id, "old");
+  const reset = { agent: { ...agent, conversation_id: "", reset_conversation_id: "old" } };
+  await center.poll(reset);
+  assert.equal((await center.status(target)).active_id, "");
+  assert.equal((await center.history(target)).conversation, null);
+  const list = await center.conversations(target);
+  assert.equal(list.active_id, "");
+  assert.equal(list.conversations[0].id, "old");
+  assert.equal((await center.status({ host_id: "other" })).active_id, "second");
+
+  await center.importConversations({ ...target, active_id: "old", conversations: [{ id: "old" }] });
+  assert.equal((await center.status(target)).active_id, "");
+  await center.exchange({ ...target, conversation_id: "fresh", user_text: "新话题" });
+  await center.poll(reset); // 重试上次轮询
+  await center.exchange({ ...target, conversation_id: "old", user_text: "离线补发" });
+  assert.equal((await center.status(target)).active_id, "fresh");
+  assert.deepEqual((await center.conversation({ id: "old" })).conversation.messages.map(m => m.text),
+    ["旧话题", "旧回复", "离线补发"]);
+});
+
+test("新旧客户端迟到的重置回执与旧任务完成都不能覆盖新对话", async () => {
+  for (const marker of [{}, { reset_conversation_id: "old" }]) {
+    const { center } = await setup();
+    await center.exchange({ conversation_id: "old", user_text: "旧话题" });
+    const ask = await center.ask({ text: "旧追问" });
+    await center.poll({ agent });
+    const reset = await center.newConversation();
+    await center.poll({ agent });
+    await center.exchange({ conversation_id: "new", user_text: "新话题" });
+    await center.result({ job_id: reset.job_id, ok: true, ...marker });
+    await center.result({ job_id: ask.job_id, ok: true, conversation_id: "old", answer: "迟到的回答" });
+    assert.equal((await center.status()).active_id, "new");
+    assert.equal((await center.history()).conversation.id, "new");
+  }
+});

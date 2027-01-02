@@ -21,6 +21,7 @@
     stateDir: elements.stateDir,
   };
   let removeBridgeEvent = null;
+  let editing = false;
 
   function showMessage(element, message) {
     element.textContent = String(message || "");
@@ -44,8 +45,9 @@
   }
 
   function setBusy(busy) {
-    elements.save.disabled = Boolean(busy);
-    elements.cancel.disabled = Boolean(busy);
+    for (const field of elements.form.querySelectorAll("input, select, button")) {
+      field.disabled = Boolean(busy);
+    }
     elements.form.setAttribute("aria-busy", String(Boolean(busy)));
   }
 
@@ -56,7 +58,7 @@
       if (!result || result.ok === false) {
         throw new Error(result && (result.message || result.error) || "读取设置失败");
       }
-      applyValues(result.settings);
+      if (!editing) applyValues(result.settings);
       showMessage(elements.status, "");
     }).catch((error) => {
       showMessage(elements.status, "");
@@ -66,27 +68,32 @@
 
   function saveSettings(event) {
     event.preventDefault();
+    if (elements.save.disabled) return;
     showMessage(elements.error, "");
     showMessage(elements.status, "");
     const workspace = elements.workspace.value.trim();
     const stateDir = elements.stateDir.value.trim();
     if (!workspace || !stateDir) {
       showMessage(elements.error, "工作区和状态目录不能为空。");
+      (workspace ? elements.stateDir : elements.workspace).focus();
       return;
     }
     setBusy(true);
     invoke("send_bridge_command", {
       action: "apply_settings",
-      agent: elements.agent.value,
-      brain_model: elements.model.value.trim(),
-      workspace,
-      project: elements.project.value.trim(),
-      state_dir: stateDir,
+      payload: {
+        agent: elements.agent.value,
+        brain_model: elements.model.value.trim(),
+        workspace,
+        project: elements.project.value.trim(),
+        state_dir: stateDir,
+      },
     }).then((result) => {
       if (!result || result.ok === false) {
         throw new Error(result && (result.message || result.error) || "保存设置失败");
       }
       applyValues(result.settings);
+      editing = false;
       showMessage(elements.status, result.new_session ? "设置已保存，已开启新会话。" : "设置已保存。");
     }).catch((error) => {
       showMessage(elements.error, error && error.message ? error.message : error);
@@ -101,6 +108,8 @@
     invoke("select_directory", {}).then((result) => {
       if (result && result.ok && result.path) {
         input.value = result.path;
+        editing = true;
+        input.focus();
       }
     }).catch((error) => {
       showMessage(elements.error, error && error.message ? error.message : error);
@@ -108,6 +117,10 @@
   }
 
   elements.form.addEventListener("submit", saveSettings);
+  elements.form.addEventListener("input", () => {
+    editing = true;
+    showMessage(elements.status, "");
+  });
   elements.cancel.addEventListener("click", () => window.close());
   document.querySelectorAll("[data-pick-target]").forEach((button) => {
     const targetButton = /** @type {HTMLElement} */ (button);
@@ -115,7 +128,7 @@
   });
   if (bridge && typeof bridge.onBridgeEvent === "function") {
     removeBridgeEvent = bridge.onBridgeEvent((payload) => {
-      if (payload && payload.type === "snapshot" && payload.settings) {
+      if (!editing && !elements.save.disabled && payload && payload.type === "snapshot" && payload.settings) {
         applyValues(payload.settings);
       }
     });

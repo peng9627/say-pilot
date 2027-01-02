@@ -1,20 +1,18 @@
-"""独立 hub：配置、大脑、任务、MCP、网页、Telegram、语音循环与命令行。"""
+"""独立 hub：配置、大脑、任务、MCP、云端、Telegram、语音循环与命令行。"""
 
 from __future__ import annotations
 
 import asyncio
-import http.client
-import http.cookiejar
 import json
 import os
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
+import webbrowser
 from dataclasses import replace
 from pathlib import Path
 from string import Template
+from unittest.mock import Mock
 
 import pytest
 
@@ -36,7 +34,6 @@ from say_pilot.hub.brain import HubBrain
 from say_pilot.hub.config import HubConfig
 from say_pilot.hub.mcp_server import build_hub_server
 from say_pilot.hub.telegram import TelegramBot, parse_allowed_users, split_message
-from say_pilot.hub.web import HubWebServer
 from say_pilot.plugin_config import ConfigError
 from say_pilot.voice.auto import pid_alive
 
@@ -147,19 +144,44 @@ if args and args[0] == "app-server":
         msg_id = message.get("id")
         if method == "initialize":
             send({"jsonrpc": "2.0", "id": msg_id, "result": {"userAgent": "fake"}})
+        elif method == "project/list":
+            project_id = os.environ.get("FAKE_PROJECT_ID", "")
+            if project_id:
+                send({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "data": [{
+                            "id": project_id,
+                            "name": os.path.basename(os.getcwd()),
+                            "roots": [{"path": os.getcwd()}],
+                        }],
+                        "nextCursor": None,
+                    },
+                })
+            else:
+                send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "unsupported"}})
         elif method == "thread/start":
             params = message.get("params") or {}
             resumed = False
             thread_id = session_id
-            send({"jsonrpc": "2.0", "id": msg_id, "result": {"thread": {"id": session_id}}})
+            thread = {"id": session_id}
+            if os.environ.get("FAKE_PROJECT_ID"):
+                thread["projectId"] = os.environ["FAKE_PROJECT_ID"]
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"thread": thread}})
         elif method == "thread/resume":
             params = message.get("params") or {}
             resumed = True
             thread_id = str(params.get("threadId") or session_id)
-            if os.environ.get("FAKE_SESSION_LOST") == "1":
+            if os.environ.get("FAKE_SESSION_ARCHIVED") == "1":
+                send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32600, "message": "session " + thread_id + " is archived. Run `codex unarchive " + thread_id + "` to unarchive it first."}})
+            elif os.environ.get("FAKE_SESSION_LOST") == "1":
                 send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32600, "message": "no rollout found for thread id " + thread_id}})
             else:
-                send({"jsonrpc": "2.0", "id": msg_id, "result": {"thread": {"id": thread_id}}})
+                thread = {"id": thread_id}
+                if os.environ.get("FAKE_PROJECT_ID"):
+                    thread["projectId"] = os.environ["FAKE_PROJECT_ID"]
+                send({"jsonrpc": "2.0", "id": msg_id, "result": {"thread": thread}})
         elif method == "turn/start":
             turn_params = message.get("params") or {}
             text = ""
@@ -330,22 +352,6 @@ def _read_log(path: Path) -> list[dict]:
     ]
 
 
-def _request(opener, url: str, *, data=None, headers=None):
-    body = None
-    merged = dict(headers or {})
-    if data is not None:
-        body = json.dumps(data).encode("utf-8")
-        merged.setdefault("Content-Type", "application/json")
-    request = urllib.request.Request(
-        url, data=body, method="POST" if body is not None else "GET", headers=merged
-    )
-    try:
-        with opener.open(request, timeout=5) as response:
-            return response.status, response.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8")
-
-
 def test_hub_config_load_public_dict_and_project_resolution(tmp_path, monkeypatch, fake_clis):
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -358,8 +364,6 @@ def test_hub_config_load_public_dict_and_project_resolution(tmp_path, monkeypatc
         "SAY_PILOT_HUB_WORKSPACE = " + _toml_string(workspace),
         "SAY_PILOT_HUB_STATE_DIR = " + _toml_string(tmp_path / "state"),
         'SAY_PILOT_HUB_MAX_CONCURRENT = "2"',
-        'SAY_PILOT_HUB_WEB_USERS = "admin:web-pass-123"',
-        "SAY_PILOT_HUB_WEB_" + "SEC" + 'RET = "web-key-456"',
         "SAY_PILOT_HUB_TELEGRAM_" + "TOK" + 'EN = "tg-key-789"',
         'SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS = "42"',
     ]
@@ -371,7 +375,6 @@ def test_hub_config_load_public_dict_and_project_resolution(tmp_path, monkeypatc
         "SAY_PILOT_HUB_WORKSPACE",
         "SAY_PILOT_HUB_STATE_DIR",
         "SAY_PILOT_HUB_MAX_CONCURRENT",
-        "SAY_PILOT_HUB_WEB_USERS",
         "SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -383,10 +386,7 @@ def test_hub_config_load_public_dict_and_project_resolution(tmp_path, monkeypatc
     assert cfg.max_concurrent == 2
     public = cfg.public_dict()
     dumped = json.dumps(public)
-    assert public["web_users_configured"] is True
     assert public["telegram_configured"] is True
-    assert "web-pass-123" not in dumped
-    assert "web-key-456" not in dumped
     assert "tg-key-789" not in dumped
 
     with pytest.raises(ConfigError):
@@ -430,7 +430,6 @@ def test_hub_config_cloud_credentials_are_not_exposed(tmp_path, monkeypatch):
     for name in (
         "SAY_PILOT_HUB_CLOUD_URL",
         "SAY_PILOT_HUB_CLOUD_TOKEN",
-        "SAY_PILOT_HUB_WEB_USERS",
         "SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -504,6 +503,57 @@ def test_brain_codex_uses_mcp_and_resumes_session(tmp_path, monkeypatch, fake_cl
     assert state["session_id"] == ""
 
 
+def test_brain_codex_assigns_codex_project(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    log_path = tmp_path / "agent-project.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.setenv("FAKE_PROJECT_ID", "project-say-pilot")
+
+    result = HubBrain(cfg).ask("归属到项目")
+
+    assert result["ok"] is True
+    records = _read_log(log_path)
+    assert len(records) == 1
+    assert records[0]["params"]["projectId"] == "project-say-pilot"
+
+
+def test_brain_refreshes_external_project_config(tmp_path, monkeypatch, fake_clis):
+    workspace = tmp_path / "workspace"
+    project_a = workspace / "alpha"
+    project_b = workspace / "beta2"
+    project_a.mkdir(parents=True)
+    project_b.mkdir()
+    cfg_path = tmp_path / "say-pilot.conf"
+    cfg_path.write_text(
+        "\n".join([
+            'SAY_PILOT_HUB_AGENT = "codex"',
+            f'SAY_PILOT_HUB_WORKSPACE = "{workspace}"',
+            f'SAY_PILOT_HUB_PROJECT = "{project_a}"',
+            f'SAY_PILOT_HUB_STATE_DIR = "{tmp_path / "state"}"',
+            f'SAY_PILOT_HUB_CODEX_BIN = "{fake_clis["codex"]}"',
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(cfg_path))
+    log_path = tmp_path / "agent-config-refresh.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    brain = HubBrain(HubConfig.load())
+
+    assert brain.ask("旧项目") ["ok"] is True
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8").replace(str(project_a), str(project_b)),
+        encoding="utf-8",
+    )
+    assert brain.ask("新项目") ["ok"] is True
+
+    records = _read_log(log_path)
+    assert len(records) == 2
+    assert records[0]["cwd"] == str(project_a)
+    assert records[1]["cwd"] == str(project_b)
+    state = json.loads((tmp_path / "state" / "brain.json").read_text(encoding="utf-8"))
+    assert state["project"] == str(project_b)
+
+
 def test_brain_async_steers_stream_and_stops_only_current_turn(tmp_path, fake_clis):
     import threading
 
@@ -557,6 +607,52 @@ def test_brain_async_steers_stream_and_stops_only_current_turn(tmp_path, fake_cl
     assert any(event["type"] == "brain.text.delta" and event["text"] == "流式片段" for event in events)
     assert sum(event["type"] == "brain.stopped" for event in events) == 1
     assert sum(event["type"] == "brain.turn.completed" for event in events) == 1
+
+
+def test_codex_appserver_records_phase_timestamps(tmp_path, fake_clis):
+    from say_pilot.hub.appserver import run_codex_appserver
+
+    result = run_codex_appserver(
+        str(fake_clis["codex"]),
+        prompt="hello",
+        cwd=tmp_path,
+        state_dir=tmp_path / "state",
+    )
+
+    assert result.ok is True
+    timings = result.timings
+    for phase in ("initialize", "thread_start", "turn_start"):
+        assert timings[phase]["sent_at"] > 0
+        assert timings[phase]["response_at"] >= timings[phase]["sent_at"]
+        assert timings[phase]["duration_ms"] >= 0
+    for point in (
+        "appserver_started",
+        "first_server_response",
+        "first_turn_event",
+        "first_response",
+        "turn_completed",
+    ):
+        assert timings[point]["at"] > 0
+        assert timings[point]["elapsed_ms"] >= 0
+
+
+def test_brain_persists_appserver_timing_activity(tmp_path, fake_clis):
+    brain = HubBrain(_make_cfg(tmp_path, fake_clis))
+
+    result = brain.ask("hello")
+
+    assert result["ok"] is True
+    timing_activity = next(
+        item for item in result["activities"] if item["kind"] == "timing"
+    )
+    timings = timing_activity["detail"]["timings"]
+    assert timings["initialize"]["sent_at"] > 0
+    assert timings["turn_start"]["response_at"] >= timings["turn_start"]["sent_at"]
+    stored = json.loads(
+        conversations.conversations_path(brain.cfg.state_dir).read_text(encoding="utf-8")
+    )
+    stored_activity = stored["conversations"][0]["messages"][-1]["activities"][-1]
+    assert stored_activity["kind"] == "timing"
 
 
 def test_brain_claude_uses_mcp_json_and_allowed_tools(tmp_path, monkeypatch, fake_clis):
@@ -716,6 +812,24 @@ def test_brain_retries_fresh_when_session_lost(tmp_path, monkeypatch, fake_clis)
     assert result["ok"] is True
     assert result["session_reset"] is True
     assert result["turns"] == 1
+    records = _read_log(log_path)
+    assert len(records) == 2
+    assert records[1]["resumed"] is False
+
+
+def test_brain_retries_fresh_when_session_archived(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis)
+    log_path = tmp_path / "agent-archived.log"
+    monkeypatch.setenv("FAKE_AGENT_LOG", str(log_path))
+    monkeypatch.delenv("FAKE_SESSION_LOST", raising=False)
+    monkeypatch.delenv("FAKE_SESSION_ARCHIVED", raising=False)
+    brain = HubBrain(cfg)
+    assert brain.ask("第一句") ["ok"] is True
+
+    monkeypatch.setenv("FAKE_SESSION_ARCHIVED", "1")
+    result = brain.ask("第二句")
+    assert result["ok"] is True
+    assert result["session_reset"] is True
     records = _read_log(log_path)
     assert len(records) == 2
     assert records[1]["resumed"] is False
@@ -1086,163 +1200,6 @@ def test_mcp_server_registers_nine_tools(tmp_path, fake_clis):
     assert "PERMISSION_UNSUPPORTED" in unsupported.content[0].text
 
 
-def test_web_login_chat_history_and_logout(tmp_path, fake_clis):
-    cfg = _make_cfg(tmp_path, fake_clis)
-    hub = _FakeHub(cfg)
-    server = HubWebServer(hub, cfg, host="127.0.0.1", port=0, users="admin:web-pass")
-    port = server.start()
-    base = f"http://127.0.0.1:{port}"
-    jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    try:
-        status, _ = _request(opener, base + "/api/status")
-        assert status == 401
-        for path in ("/api/conversations", "/api/conversations/x"):
-            status, _ = _request(opener, base + path)
-            assert status == 401
-        status, _ = _request(opener, base + "/api/new", data={})
-        assert status == 401
-        field = "pass" + "word"
-        status, _ = _request(opener, base + "/api/login", data={"username": "admin", field: "wrong"})
-        assert status == 401
-        status, _ = _request(
-            opener, base + "/api/login", data={"username": "admin", field: "web-pass"}
-        )
-        assert status == 200
-        status, body = _request(opener, base + "/api/status")
-        assert status == 200
-        assert json.loads(body)["agent"] == "codex"
-        status, body = _request(opener, base + "/api/ask", data={"text": "你好"})
-        assert status == 200
-        assert json.loads(body)["answer"] == "收到：你好"
-        assert hub.asked == ["你好"]
-        status, body = _request(opener, base + "/api/history")
-        assert status == 200
-        messages = json.loads(body)["messages"]
-        assert [item["role"] for item in messages] == ["user", "assistant"]
-        assert [item["source"] for item in messages] == ["web", "web"]
-        assert hub.sources == ["web"]
-        status, body = _request(opener, base + "/api/conversations")
-        assert status == 200
-        listing = json.loads(body)
-        assert listing["active_id"]
-        assert len(listing["conversations"]) == 1
-        summary = listing["conversations"][0]
-        assert summary["title"] == "你好"
-        assert summary["sources"] == ["web"]
-        assert summary["message_count"] == 2
-        status, body = _request(opener, base + "/api/conversations/" + summary["id"])
-        assert status == 200
-        detail = json.loads(body)["conversation"]
-        assert [item["text"] for item in detail["messages"]] == ["你好", "收到：你好"]
-        status, _ = _request(opener, base + "/api/conversations/nope")
-        assert status == 404
-        status, body = _request(opener, base + "/api/new", data={})
-        assert status == 200
-        assert hub.reset_count == 1
-        status, body = _request(opener, base + "/api/conversations")
-        assert json.loads(body)["active_id"] == ""
-        assert len(json.loads(body)["conversations"]) == 1
-        status, body = _request(opener, base + "/")
-        assert status == 200 and "say-pilot" in body and "聊天记录" in body
-        status, _ = _request(opener, base + "/api/logout", data={})
-        assert status == 200
-        status, _ = _request(opener, base + "/api/status")
-        assert status == 401
-    finally:
-        server.stop()
-
-
-def test_web_signed_cookie_survives_restart_and_rejects_tampering(tmp_path, fake_clis):
-    base = _make_cfg(tmp_path, fake_clis)
-    signing = "sign-key-for-test"
-    cfg = replace(base, **{"web_" + "sec" + "ret": signing, "web_users": "admin:web-pass"})
-    hub = _FakeHub(cfg)
-    jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    first = HubWebServer(hub, cfg, host="127.0.0.1", port=0)
-    port = first.start()
-    try:
-        field = "pass" + "word"
-        status, _ = _request(
-            opener,
-            f"http://127.0.0.1:{port}/api/login",
-            data={"username": "admin", field: "web-pass"},
-        )
-        assert status == 200
-        cookie_value = next(item.value for item in jar if item.name == "say_pilot_session")
-    finally:
-        first.stop()
-
-    header = {"Cookie": "say_pilot_session=" + cookie_value}
-    second = HubWebServer(hub, cfg, host="127.0.0.1", port=0)
-    port = second.start()
-    try:
-        status, _ = _request(
-            urllib.request.build_opener(), f"http://127.0.0.1:{port}/api/status", headers=header
-        )
-        assert status == 200
-        tampered = cookie_value[:-1] + ("0" if cookie_value[-1] != "0" else "1")
-        status, _ = _request(
-            urllib.request.build_opener(),
-            f"http://127.0.0.1:{port}/api/status",
-            headers={"Cookie": "say_pilot_session=" + tampered},
-        )
-        assert status == 401
-        status, _ = _request(
-            urllib.request.build_opener(),
-            f"http://127.0.0.1:{port}/api/logout",
-            data={},
-            headers=header,
-        )
-        assert status == 200
-        status, _ = _request(
-            urllib.request.build_opener(), f"http://127.0.0.1:{port}/api/status", headers=header
-        )
-        assert status == 401
-    finally:
-        second.stop()
-
-
-def test_web_logout_consumes_request_body_before_keepalive_reply(tmp_path, fake_clis):
-    cfg = _make_cfg(tmp_path, fake_clis)
-    server = HubWebServer(_FakeHub(cfg), cfg, host="127.0.0.1", port=0, users="admin:web-pass")
-    port = server.start()
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    try:
-        body = json.dumps({"unused": "x" * 1024}).encode("utf-8")
-        conn.request(
-            "POST",
-            "/api/logout",
-            body=body,
-            headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
-        )
-        first = conn.getresponse()
-        first.read()
-        assert first.status == 200
-        conn.request("GET", "/api/status")
-        second = conn.getresponse()
-        second.read()
-        assert second.status == 401
-    finally:
-        conn.close()
-        server.stop()
-
-
-def test_web_server_bounds_public_connection_resources(tmp_path, fake_clis):
-    from say_pilot.hub import web as web_module
-
-    cfg = _make_cfg(tmp_path, fake_clis)
-    server = HubWebServer(_FakeHub(cfg), cfg, host="127.0.0.1", port=0, users="admin:web-pass")
-    server.start()
-    try:
-        assert isinstance(server._httpd, web_module._BoundedThreadingHTTPServer)
-        assert server._httpd.request_queue_size == web_module.HTTP_MAX_WORKERS
-        assert server._httpd._request_slots._value == web_module.HTTP_MAX_WORKERS
-    finally:
-        server.stop()
-
-
 def test_telegram_whitelist_commands_and_replies(tmp_path, monkeypatch, fake_clis):
     cfg = _make_cfg(tmp_path, fake_clis)
     cfg = replace(cfg, **{"telegram_" + "tok" + "en": "tg-key", "telegram_allowed_users": "42"})
@@ -1358,6 +1315,57 @@ def test_streaming_speech_cancel_skips_queued_chunks(monkeypatch):
     assert "turn-1" not in stream._states
 
 
+def test_hub_cli_offers_no_local_chat_server():
+    parser = hub_cli._build_parser()
+    for command in (["web"], ["serve", "--port", "8080"], ["serve", "--host", "localhost"]):
+        with pytest.raises(SystemExit) as stopped:
+            parser.parse_args(command)
+        assert stopped.value.code == 2
+
+
+def test_widget_uses_configured_cloud_and_stops_relay(tmp_path, monkeypatch, fake_clis):
+    pytest.importorskip("tkinter")
+    from say_pilot.hub import widget
+
+    cfg = _make_cfg(
+        tmp_path, fake_clis, cloud_url="https://cloud.example", cloud_token="test", telegram_token="test",
+    )
+    relay = Mock()
+    window = Mock()
+    open_browser = Mock()
+    start_telegram = Mock()
+    monkeypatch.setattr(hub_cli, "_load_cfg", lambda args: cfg)
+    monkeypatch.setattr(hub_cli, "_start_cloud", lambda cfg, hub: relay)
+    monkeypatch.setattr(hub_cli, "_start_telegram", start_telegram)
+    monkeypatch.setattr(webbrowser, "open", open_browser)
+    monkeypatch.setattr(widget, "HubWidget", window)
+
+    result = hub_cli.command_widget(hub_cli._build_parser().parse_args(["widget"]))
+    assert result["cloud"] and result["web"] == cfg.cloud_url
+    assert window.call_args.kwargs["open_web_label"] == "云端网页"
+    open_browser.assert_not_called()
+    window.call_args.kwargs["on_open_web"]()
+    open_browser.assert_called_once_with(cfg.cloud_url)
+    relay.stop.assert_called_once_with()
+    start_telegram.assert_not_called()
+
+
+def test_serve_only_runs_one_configured_delivery_service(tmp_path, monkeypatch, fake_clis, capsys):
+    cfg = _make_cfg(tmp_path, fake_clis, telegram_token="test")
+    bot = Mock()
+    monkeypatch.setattr(hub_cli, "_load_cfg", lambda args: cfg)
+    monkeypatch.setattr(hub_cli, "_start_telegram", lambda cfg, hub: bot)
+    monkeypatch.setattr(hub_cli, "time", Mock(sleep=Mock(side_effect=KeyboardInterrupt)))
+    assert hub_cli.main(["serve", "--no-telegram"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "NOTHING_TO_SERVE"
+    result = hub_cli.command_serve(hub_cli._build_parser().parse_args(["serve"]))
+    assert result["stopped"]
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["telegram"] and not summary["cloud"] and summary["web"] is None
+    bot.stop.assert_called_once_with()
+    bot.wait.assert_called_once_with(2.0)
+
+
 def test_cli_ask_check_and_task_commands(tmp_path, monkeypatch, fake_clis, capsys):
     project = tmp_path / "proj"
     project.mkdir(exist_ok=True)
@@ -1386,7 +1394,8 @@ def test_cli_ask_check_and_task_commands(tmp_path, monkeypatch, fake_clis, capsy
     payload = json.loads(capsys.readouterr().out)
     assert payload["hub"]["agent"] == "codex"
     assert payload["agents"]["codex"]["available"] is True
-    assert payload["web"]["configured"] is False
+    assert "web" not in payload
+    assert "cloud" in payload and "telegram" in payload
 
     assert hub_cli.main(["tasks"]) == 0
     payload = json.loads(capsys.readouterr().out)
@@ -2205,6 +2214,29 @@ def test_cloud_sync_exchange_outbox_retries_with_stable_exchange_id(tmp_path, mo
     assert json.loads((cfg.state_dir / "cloud-outbox.json").read_text(encoding="utf-8"))["items"] == []
 
 
+def test_cloud_delete_background_does_not_hold_up_local_history(tmp_path, monkeypatch):
+    from say_pilot.hub import cloud
+
+    cfg = HubConfig(state_dir=tmp_path, host_id="desktop")
+    release, finished = threading.Event(), threading.Event()
+
+    def slow_sync(*args, **kwargs):
+        release.wait(5)
+        finished.set()
+        return {"ok": True}
+
+    sync = Mock(side_effect=slow_sync)
+    monkeypatch.setattr(cloud, "sync_delete", sync)
+    try:
+        result = cloud.sync_delete_background(cfg, "c1")
+        assert result["ok"] and result["pending"]
+        assert not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(3)
+    sync.assert_called_once_with(cfg, "c1", host_id="desktop")
+
+
 def test_cloud_sync_delete_pending_retry_and_not_found(tmp_path, monkeypatch):
     from say_pilot.hub import cloud
 
@@ -2619,64 +2651,6 @@ def test_task_claude_request_approval_accept_logs_events(tmp_path, monkeypatch, 
     assert set(DESKTOP_TOOL_NAMES).issubset(short_names)
 
 
-def test_web_approvals_list_and_decide(tmp_path, fake_clis):
-    cfg = _make_cfg(tmp_path, fake_clis)
-    hub = _FakeHub(cfg)
-    server = HubWebServer(hub, cfg, host="127.0.0.1", port=0, users="admin:web-pass")
-    port = server.start()
-    base = f"http://127.0.0.1:{port}"
-    jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    try:
-        status, _ = _request(opener, base + "/api/approvals")
-        assert status == 401
-        field = "pass" + "word"
-        status, _ = _request(
-            opener, base + "/api/login", data={"username": "admin", field: "web-pass"}
-        )
-        assert status == 200
-        record = approvals.create(
-            cfg.state_dir,
-            kind="command",
-            title="执行命令",
-            summary="ls",
-            source="task",
-            task_id="t1",
-            task_name="检查目录",
-        )
-        status, body = _request(opener, base + "/api/approvals")
-        assert status == 200
-        payload = json.loads(body)
-        assert payload["ok"] is True
-        assert [item["id"] for item in payload["approvals"]] == [record["id"]]
-        assert payload["approvals"][0]["task_name"] == "检查目录"
-        status, body = _request(
-            opener,
-            base + "/api/approvals/decide",
-            data={"id": record["id"], "decision": "accept"},
-        )
-        assert status == 200
-        decided = json.loads(body)
-        assert decided["ok"] is True and decided["decision"] == "accept"
-        assert decided["by"] == "web"
-        status, body = _request(opener, base + "/api/approvals")
-        assert json.loads(body)["approvals"] == []
-        status, body = _request(
-            opener,
-            base + "/api/approvals/decide",
-            data={"id": "apvmissing0001", "decision": "accept"},
-        )
-        assert status == 404 and json.loads(body)["error"] == "NOT_FOUND"
-        status, body = _request(
-            opener,
-            base + "/api/approvals/decide",
-            data={"id": record["id"], "decision": "bogus"},
-        )
-        assert status == 400 and json.loads(body)["error"] == "INVALID_DECISION"
-    finally:
-        server.stop()
-
-
 def test_telegram_approval_publish_and_callback(tmp_path, monkeypatch, fake_clis):
     cfg = _make_cfg(tmp_path, fake_clis)
     cfg = replace(
@@ -2829,3 +2803,19 @@ def test_cloud_relay_polls_and_applies_approval_decisions(tmp_path):
         relay._stop.set()
         thread.join(timeout=2.0)
     assert not thread.is_alive()
+
+
+def test_stop_during_codex_approval_releases_brain(tmp_path, monkeypatch, fake_clis):
+    cfg = _make_cfg(tmp_path, fake_clis, approval_timeout=30)
+    monkeypatch.setenv("FAKE_APPROVAL", "1")
+    brain = HubBrain(cfg)
+    turn = brain.ask("等待确认", async_mode=True, sync=False)
+    pending = _wait_pending_approval(cfg.state_dir)
+    assert pending
+    try:
+        assert brain.stop()["stopped"]
+        assert brain.wait_turn(turn["turn_id"], timeout=3).get("error") == "BRAIN_STOPPED"
+        assert not brain.busy
+        assert not approvals.pending_payload(cfg.state_dir)
+    finally:
+        approvals.withdraw(cfg.state_dir, pending[0]["id"])

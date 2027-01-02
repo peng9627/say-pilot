@@ -609,6 +609,7 @@ class AgentRunResult:
     stderr_tail: str = ""
     elapsed_ms: int = 0
     timed_out: bool = False
+    timings: dict[str, Any] = field(default_factory=dict)
     stdout: str = field(default="", repr=False)
 
 

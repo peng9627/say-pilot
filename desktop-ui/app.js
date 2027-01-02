@@ -15,15 +15,10 @@
     pendingLabel: "",
     actionError: "",
     windowDrag: null,
-    history: { active_id: "", conversations: [], conversation: null },
-    historySelection: "",
-    historyLoading: false,
-    historyRequestId: 0,
     approvals: [],
     selectedApprovalId: "",
     services: {
       cloud: { configured: false, started: false, running: false, url: "", error: "" },
-      local_web: { configured: false, running: false, url: "", error: "" },
     },
     exchangeAttachments: [],
     externalEvent: null,
@@ -58,11 +53,6 @@
     externalCard: document.getElementById("externalCard"),
     externalMeta: document.getElementById("externalMeta"),
     externalText: document.getElementById("externalText"),
-    historyMeta: document.getElementById("historyMeta"),
-    historySelect: document.getElementById("historySelect"),
-    historyMessages: document.getElementById("historyMessages"),
-    historyDeleteButton: document.getElementById("historyDeleteButton"),
-    historyWindowButton: document.getElementById("historyWindowButton"),
     approvalCard: document.getElementById("approvalCard"),
     approvalMeta: document.getElementById("approvalMeta"),
     approvalText: document.getElementById("approvalText"),
@@ -75,11 +65,10 @@
     exchangeInput: document.getElementById("exchangeInput"),
     exchangeAttachmentInput: document.getElementById("exchangeAttachmentInput"),
     exchangeAttachmentNames: document.getElementById("exchangeAttachmentNames"),
+    exchangeNewConversationButton: document.getElementById("exchangeNewConversationButton"),
     exchangeSendButton: document.getElementById("exchangeSendButton"),
     exchangeStatus: document.getElementById("exchangeStatus"),
-    localWebStatus: document.getElementById("localWebStatus"),
-    localWebToggleButton: document.getElementById("localWebToggleButton"),
-    localWebOpenButton: document.getElementById("localWebOpenButton"),
+    localAppWindowButton: document.getElementById("localAppWindowButton"),
     cloudWebStatus: document.getElementById("cloudWebStatus"),
     cloudWebOpenButton: document.getElementById("cloudWebOpenButton"),
     interruptButton: document.getElementById("interruptButton"),
@@ -89,6 +78,8 @@
   let collapseTimer = null;
   let panelTransitionTimer = null;
   let nativeEventCleanup = [];
+  let detailOpener = elements.brandButton;
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   function clearNativeEventListeners() {
     const cleanup = nativeEventCleanup;
@@ -231,6 +222,7 @@
       return;
     }
     elements.app.dataset.islandState = nextState;
+    if (reducedMotion.matches) return;
     elements.app.classList.remove("island-state-change");
     void elements.app.offsetWidth;
     elements.app.classList.add("island-state-change");
@@ -242,6 +234,10 @@
   function setMessageText(value) {
     const nextText = value || "";
     if (elements.messageText.textContent === nextText) {
+      return;
+    }
+    if (reducedMotion.matches) {
+      elements.messageText.textContent = nextText;
       return;
     }
     elements.messageText.classList.remove("message-swap");
@@ -302,11 +298,6 @@
     return labels[String(source || "")] || String(source || "");
   }
 
-  function messageRole(value) {
-    const role = String(value || "assistant");
-    return ["user", "assistant", "error"].includes(role) ? role : "assistant";
-  }
-
   function formatInputPreview(text, attachments) {
     const message = String(text || "").trim();
     const names = Array.isArray(attachments)
@@ -314,92 +305,6 @@
       : [];
     const attachmentText = names.length ? `附件：${names.join("、")}` : "";
     return [message, attachmentText].filter(Boolean).join(" · ");
-  }
-
-  function renderHistory() {
-    /** @type {any} */
-    const history = state.history || {};
-    const conversations = Array.isArray(history.conversations) ? history.conversations : [];
-    const selectedId = state.historySelection || String(history.active_id || "") || String(conversations[0] && conversations[0].id || "");
-    if (selectedId && !state.historySelection) {
-      state.historySelection = selectedId;
-    }
-    elements.historySelect.replaceChildren();
-    if (!conversations.length) {
-      const emptyOption = document.createElement("option");
-      emptyOption.value = "";
-      emptyOption.textContent = "还没有聊天记录";
-      elements.historySelect.append(emptyOption);
-      elements.historySelect.disabled = true;
-      elements.historyMeta.textContent = "";
-      elements.historyDeleteButton.disabled = true;
-    } else {
-      elements.historySelect.disabled = false;
-      elements.historyDeleteButton.disabled = !selectedId || state.historyLoading;
-      for (const item of conversations) {
-        const option = document.createElement("option");
-        option.value = String(item && item.id || "");
-        option.textContent = `${String(item && item.title || "新对话")} · ${Number(item && item.message_count || 0)} 条`;
-        option.selected = option.value === selectedId;
-        elements.historySelect.append(option);
-      }
-      const selectedSummary = conversations.find((item) => String(item && item.id || "") === selectedId);
-      const sourceLabels = selectedSummary && Array.isArray(selectedSummary.sources)
-        ? selectedSummary.sources.map(historySourceLabel).filter(Boolean).join("、")
-        : "";
-      elements.historyMeta.textContent = [
-        selectedSummary && `${Number(selectedSummary.message_count || 0)} 条消息`,
-        sourceLabels,
-      ].filter(Boolean).join(" · ");
-    }
-
-    elements.historyMessages.replaceChildren();
-    const detail = history.conversation;
-    const messages = detail && String(detail.id || "") === selectedId && Array.isArray(detail.messages)
-      ? detail.messages
-      : [];
-    if (state.historyLoading && !messages.length) {
-      const loading = document.createElement("p");
-      loading.className = "history-empty muted";
-      loading.textContent = "正在读取聊天记录…";
-      elements.historyMessages.append(loading);
-      return;
-    }
-    if (!messages.length) {
-      const empty = document.createElement("p");
-      empty.className = "history-empty muted";
-      empty.textContent = conversations.length ? "选择会话查看聊天记录" : "还没有聊天记录";
-      elements.historyMessages.append(empty);
-      return;
-    }
-    for (const message of messages) {
-      const role = messageRole(message && message.role);
-      const item = document.createElement("article");
-      item.className = `history-message ${role}`;
-      const header = document.createElement("div");
-      header.className = "history-message-header";
-      const roleLabel = role === "user" ? "你" : role === "error" ? "错误" : "大脑";
-      const sourceLabel = historySourceLabel(message && message.source);
-      const timeLabel = formatHistoryTime(message && message.at);
-      header.textContent = [roleLabel, sourceLabel, timeLabel].filter(Boolean).join(" · ");
-      const text = document.createElement("div");
-      text.className = "history-message-text";
-      text.textContent = String(message && message.text || "");
-      item.append(header, text);
-      const attachments = Array.isArray(message && message.attachments) ? message.attachments : [];
-      if (attachments.length) {
-        const attachmentBox = document.createElement("div");
-        attachmentBox.className = "history-message-attachments";
-        attachmentBox.textContent = attachments.map((attachment) => {
-          const name = String(attachment && attachment.name || "附件");
-          const kind = String(attachment && attachment.kind || "file");
-          return `${kind} · ${name}`;
-        }).join("、");
-        item.append(attachmentBox);
-      }
-      elements.historyMessages.append(item);
-    }
-    elements.historyMessages.scrollTop = elements.historyMessages.scrollHeight;
   }
 
   function render() {
@@ -497,6 +402,9 @@
     elements.approvalAcceptButton.disabled = !approval || state.actionPending;
     elements.approvalDeclineButton.disabled = !approval || state.actionPending;
     elements.approvalMeta.textContent = approvals.length ? `${approvals.length} 项` : "";
+    const focusedApproval = document.activeElement instanceof HTMLElement
+      ? document.activeElement.dataset.approvalId
+      : "";
     elements.approvalText.replaceChildren();
     for (const item of approvals) {
       const row = document.createElement("div");
@@ -505,6 +413,7 @@
       const summary = String(item && (item.summary || item.reason) || "");
       row.textContent = summary ? `${title} · ${summary}` : title;
       const approvalId = String(item && item.id || "");
+      row.dataset.approvalId = approvalId;
       row.setAttribute("role", "button");
       row.tabIndex = state.actionPending ? -1 : 0;
       row.setAttribute("aria-pressed", String(approvalId === state.selectedApprovalId));
@@ -523,6 +432,9 @@
         }
       });
       elements.approvalText.append(row);
+      if (focusedApproval && focusedApproval === approvalId && !state.actionPending) {
+        row.focus({ preventScroll: true });
+      }
     }
     elements.detailError.hidden = !errorText;
     if (errorText) {
@@ -530,39 +442,19 @@
     }
     updateButtonState(session);
     renderSessionSelect();
-    renderHistory();
     renderBridgeServices();
   }
 
   function renderBridgeServices() {
     const cloud = state.services && state.services.cloud ? state.services.cloud : {};
-    const local = state.services && state.services.local_web ? state.services.local_web : {};
     if (elements.exchangeAttachmentNames) {
       elements.exchangeAttachmentNames.textContent = state.exchangeAttachments.length
         ? state.exchangeAttachments.map((item) => item.name).join("、")
         : "未选择附件";
+      elements.exchangeAttachmentNames.title = elements.exchangeAttachmentNames.textContent;
     }
-    if (elements.exchangeSendButton) {
-      elements.exchangeSendButton.disabled = state.actionPending;
-    }
-    if (elements.localWebStatus) {
-      if (!local.configured) {
-        elements.localWebStatus.textContent = "未配置账号";
-      } else if (local.running) {
-        elements.localWebStatus.textContent = local.url ? `已开启 · ${local.url}` : "已开启";
-      } else if (local.error) {
-        elements.localWebStatus.textContent = `操作失败：${local.error}`;
-      } else {
-        elements.localWebStatus.textContent = "已关闭";
-      }
-    }
-    if (elements.localWebToggleButton) {
-      elements.localWebToggleButton.disabled = !local.configured || state.actionPending;
-      elements.localWebToggleButton.textContent = local.running ? "关闭本地网页" : "打开本地网页";
-    }
-    if (elements.localWebOpenButton) {
-      elements.localWebOpenButton.disabled = !local.running || state.actionPending;
-    }
+    elements.exchangeSendButton.disabled = state.actionPending || state.preview;
+    elements.exchangeNewConversationButton.disabled = state.actionPending || state.preview;
     if (elements.cloudWebStatus) {
       if (!cloud.configured) {
         elements.cloudWebStatus.textContent = "未配置";
@@ -577,6 +469,18 @@
     if (elements.cloudWebOpenButton) {
       elements.cloudWebOpenButton.disabled = !cloud.configured || state.actionPending;
     }
+  }
+
+  function displayDetail(open) {
+    if (!open && elements.detailPanel.contains(document.activeElement)) {
+      detailOpener.focus({ preventScroll: true });
+    }
+    state.detailOpen = open;
+    elements.detailPanel.setAttribute("aria-hidden", String(!open));
+    elements.detailPanel.inert = !open;
+    elements.app.classList.toggle("detail-mode", open);
+    elements.brandButton.setAttribute("aria-expanded", String(open));
+    elements.messageButton.setAttribute("aria-expanded", String(open));
   }
 
   function setDetailOpen(open) {
@@ -604,7 +508,7 @@
       }
       invoke("get_window_position").then((position) => {
         const width = state.detailOpen ? 440 : 320;
-        const height = state.detailOpen ? 780 : 48;
+        const height = state.detailOpen ? window.innerHeight : 48;
         const left = state.detailOpen ? Number(position.x) : Number(position.x) + 120;
         const inside = pendingLeave.screenX >= left
           && pendingLeave.screenX <= left + width
@@ -618,72 +522,14 @@
         state.pointerInside = false;
         scheduleAutoCollapse();
       });
-    }, 560);
-    state.detailOpen = nextOpen;
-    elements.detailPanel.setAttribute("aria-hidden", String(!nextOpen));
-    elements.detailPanel.inert = !nextOpen;
-    elements.app.classList.toggle("detail-mode", state.detailOpen);
+    }, reducedMotion.matches ? 0 : 560);
+    displayDetail(nextOpen);
     if (hasNativeBridge()) {
-      invoke("set_panel_mode", { mode: state.detailOpen ? "detail" : "compact" }).catch(() => {});
+      invoke("set_panel_mode", {
+        mode: state.detailOpen ? "detail" : "compact",
+        reducedMotion: reducedMotion.matches,
+      }).catch(() => {});
     }
-  }
-
-  function loadConversation(conversationId, _silent = false) {
-    const id = String(conversationId || "").trim();
-    if (!id || state.preview) {
-      return;
-    }
-    const requestId = ++state.historyRequestId;
-    state.historySelection = id;
-    state.history = Object.assign({}, state.history, { conversation: null });
-    state.historyLoading = true;
-    renderHistory();
-    send("get_conversation", { conversation_id: id }).then((result) => {
-      if (requestId !== state.historyRequestId || state.historySelection !== id) {
-        return;
-      }
-      if (result && result.ok && result.conversation) {
-        state.history = Object.assign({}, state.history, { conversation: result.conversation });
-      } else if (result && result.ok === false) {
-        state.actionError = result.message || "读取聊天记录失败";
-      }
-    }).catch((error) => {
-      if (requestId !== state.historyRequestId || state.historySelection !== id) {
-        return;
-      }
-      state.actionError = `读取聊天记录失败：${error && error.message ? error.message : error}`;
-    }).finally(() => {
-      if (requestId === state.historyRequestId) {
-        state.historyLoading = false;
-        render();
-      }
-    });
-  }
-
-  function deleteSelectedConversation() {
-    const id = String(state.historySelection || "").trim();
-    if (!id || state.preview || !window.confirm("删除这条聊天记录？此操作不可撤销。")) {
-      return;
-    }
-    state.historyLoading = true;
-    render();
-    send("delete_conversation", { conversation_id: id }).then((result) => {
-      if (!result || result.ok === false) {
-        state.actionError = result && (result.message || result.error) || "删除聊天记录失败";
-      } else if (result.history) {
-        state.history = Object.assign({}, state.history, {
-          active_id: result.history.active_id || "",
-          conversations: Array.isArray(result.history.conversations) ? result.history.conversations : [],
-          conversation: null,
-        });
-        state.historySelection = state.history.active_id || "";
-      }
-    }).catch((error) => {
-      state.actionError = `删除聊天记录失败：${error && error.message ? error.message : error}`;
-    }).finally(() => {
-      state.historyLoading = false;
-      render();
-    });
   }
 
   function decideApproval(decision) {
@@ -730,12 +576,42 @@
     });
   }
 
+  async function createConversation() {
+    if (state.actionPending || state.preview) return;
+    state.actionPending = true;
+    state.pendingLabel = "正在新建会话…";
+    state.actionError = "";
+    elements.exchangeStatus.textContent = state.pendingLabel;
+    render();
+    try {
+      const result = await send("reset_session", {});
+      if (!result || !result.ok) {
+        throw new Error(result && (result.message || result.error) || "后台没有确认新会话");
+      }
+      // 重置只切换大脑上下文，文字和附件仍供下一条消息使用。
+      state.externalEvent = null;
+      elements.exchangeStatus.textContent = "已新建会话";
+      if (state.detailOpen && document.activeElement === document.body) {
+        elements.exchangeInput.focus();
+      }
+    } catch (error) {
+      elements.exchangeStatus.textContent = "新建失败";
+      state.actionError = `新建会话失败：${error && error.message ? error.message : error}`;
+    } finally {
+      state.actionPending = false;
+      state.pendingLabel = "";
+      render();
+    }
+  }
+
   async function sendExchange() {
     if (state.actionPending || state.preview) {
       return;
     }
-    const text = String(elements.exchangeInput && elements.exchangeInput.value || "").trim();
-    const files = Array.from(elements.exchangeAttachmentInput && elements.exchangeAttachmentInput.files || []);
+    const draft = elements.exchangeInput.value;
+    const text = draft.trim();
+    const selection = elements.exchangeAttachmentInput.files;
+    const files = Array.from(selection || []);
     if (!text && !files.length) {
       state.actionError = "请输入文字或选择附件";
       render();
@@ -774,9 +650,12 @@
       if (!result || result.ok === false) {
         state.actionError = result && (result.message || result.error) || "发送失败";
       } else {
-        elements.exchangeInput.value = "";
-        elements.exchangeAttachmentInput.value = "";
-        state.exchangeAttachments = [];
+        // 读取附件和等待回执期间，用户可能已经在起草下一条消息。
+        if (elements.exchangeInput.value === draft) elements.exchangeInput.value = "";
+        if (elements.exchangeAttachmentInput.files === selection) {
+          elements.exchangeAttachmentInput.value = "";
+          state.exchangeAttachments = [];
+        }
         if (elements.exchangeStatus) {
           elements.exchangeStatus.textContent = result.queued ? "已排队" : "已发送";
         }
@@ -784,32 +663,11 @@
     } catch (error) {
       state.actionError = `发送失败：${error && error.message ? error.message : error}`;
     } finally {
+      if (state.actionError) elements.exchangeStatus.textContent = "发送失败";
       state.actionPending = false;
       state.pendingLabel = "";
       render();
     }
-  }
-
-  function toggleLocalWeb() {
-    if (state.actionPending || state.preview) {
-      return;
-    }
-    const local = state.services && state.services.local_web ? state.services.local_web : {};
-    runSimpleAction(local.running ? "stop_local_web" : "start_local_web", {}).then((result) => {
-      if (result && result.ok) {
-        state.services = Object.assign({}, state.services, {
-          local_web: Object.assign({}, local, { running: !local.running, url: result.url || "" }),
-        });
-        render();
-      }
-    }).catch((error) => showActionFailure(error, "本地网页操作失败"));
-  }
-
-  function openLocalWeb() {
-    if (state.actionPending || state.preview) {
-      return;
-    }
-    runSimpleAction("open_local_web", {}).catch((error) => showActionFailure(error, "打开浏览器失败"));
   }
 
   function openCloudWeb() {
@@ -838,10 +696,7 @@
     state.pendingPointerLeave = null;
     state.pointerInside = false;
     state.hoverSuppressed = true;
-    state.detailOpen = false;
-    elements.detailPanel.setAttribute("aria-hidden", "true");
-    elements.detailPanel.inert = true;
-    elements.app.classList.remove("detail-mode");
+    displayDetail(false);
   }
 
   function cancelAutoCollapse() {
@@ -981,12 +836,12 @@
     });
   }
 
-  function openHistoryWindow() {
+  function openLocalAppWindow() {
     if (!electronBridge()) {
       return;
     }
-    invoke("open_history_window", {}).catch((error) => {
-      showActionFailure(error, "打开聊天记录窗口失败");
+    invoke("open_local_app_window", {}).catch((error) => {
+      showActionFailure(error, "打开本地应用失败");
     });
   }
 
@@ -1044,27 +899,6 @@
     if (!state.connected) {
       state.actionError = "";
     }
-    const history = payload && payload.history;
-    if (history && typeof history === "object") {
-      state.history = Object.assign({}, state.history, {
-        active_id: String(history.active_id || ""),
-        conversations: Array.isArray(history.conversations) ? history.conversations : [],
-      });
-      const rows = state.history.conversations;
-      const activeId = state.history.active_id;
-      if (!state.historySelection || !rows.some((item) => String(item && item.id || "") === state.historySelection)) {
-        state.historySelection = activeId || String(rows[0] && rows[0].id || "");
-      }
-      const selectedSummary = rows.find((item) => String(item && item.id || "") === state.historySelection);
-      const loaded = state.history.conversation;
-      const loadedCount = loaded && Array.isArray(loaded.messages) ? loaded.messages.length : 0;
-      const selectedCount = Number(selectedSummary && selectedSummary.message_count || 0);
-      const summaryUpdated = Number(selectedSummary && selectedSummary.updated_at || 0);
-      const loadedUpdated = Number(loaded && loaded.updated_at || 0);
-      if (selectedSummary && (!loaded || String(loaded.id || "") !== state.historySelection || loadedCount !== selectedCount || loadedUpdated !== summaryUpdated)) {
-        loadConversation(state.historySelection);
-      }
-    }
     if (Array.isArray(payload && payload.approvals)) {
       state.approvals = payload.approvals;
     }
@@ -1084,10 +918,6 @@
       handleSnapshot(payload);
     } else if (payload.type === "external.exchange") {
       state.externalEvent = payload;
-      const conversationId = String(payload.conversation_id || "");
-      if (conversationId && conversationId === state.historySelection) {
-        loadConversation(conversationId, true);
-      }
       render();
     } else if (payload.type === "exchange") {
       const session = eventSession(payload);
@@ -1203,32 +1033,16 @@
         render();
       }
     } else if (payload.type === "command_result") {
-      if (payload.action === "get_conversation" && payload.ok && payload.conversation) {
-        state.history = Object.assign({}, state.history, { conversation: payload.conversation });
-        state.historyLoading = false;
-        render();
-      } else if (payload.action === "delete_conversation" && payload.ok) {
-        state.history = Object.assign({}, state.history, {
-          active_id: payload.history && payload.history.active_id || "",
-          conversations: payload.history && Array.isArray(payload.history.conversations)
-            ? payload.history.conversations
-            : [],
-          conversation: null,
-        });
-        state.historySelection = state.history.active_id || "";
-        render();
-      } else if (payload.action === "decide_approval" && payload.ok) {
+      if (payload.action === "decide_approval" && payload.ok) {
         const decidedId = String(payload.approval_id || payload.id || "");
         state.approvals = state.approvals.filter((item) => String(item && item.id || "") !== decidedId);
         if (state.selectedApprovalId === decidedId) {
           state.selectedApprovalId = "";
         }
         render();
-      } else if (["start_local_web", "stop_local_web", "toggle_local_web"].includes(payload.action) && payload.ok) {
-        const current = state.services && state.services.local_web ? state.services.local_web : {};
-        state.services = Object.assign({}, state.services, {
-          local_web: Object.assign({}, current, { running: Boolean(payload.running), url: payload.url || "" }),
-        });
+      } else if (payload.action === "reset_session" && payload.ok) {
+        state.externalEvent = null;
+        elements.exchangeStatus.textContent = "已新建会话";
         render();
       } else if (payload.action === "open_cloud_web" && payload.ok) {
         state.actionError = "";
@@ -1317,8 +1131,16 @@
     }
   }
 
-  elements.brandButton.addEventListener("click", () => setDetailOpen(true));
-  elements.messageButton.addEventListener("click", () => setDetailOpen(true));
+  function openDetail(event) {
+    detailOpener = event.currentTarget;
+    setDetailOpen(true);
+    if (event.detail === 0) {
+      const firstControl = elements.sessionSelect.disabled ? elements.exchangeInput : elements.sessionSelect;
+      firstControl.focus();
+    }
+  }
+  elements.brandButton.addEventListener("click", openDetail);
+  elements.messageButton.addEventListener("click", openDetail);
   elements.dragHandle.addEventListener("pointerdown", beginWindowDrag);
   elements.dragHandle.addEventListener("pointermove", moveWindowDrag);
   elements.dragHandle.addEventListener("pointerup", finishWindowDrag);
@@ -1420,25 +1242,27 @@
     state.selectedKey = /** @type {HTMLSelectElement} */ (event.target).value;
     render();
   });
-  elements.historySelect.addEventListener("change", (event) => {
-    loadConversation(/** @type {HTMLSelectElement} */ (event.target).value);
-  });
-  elements.historyDeleteButton.addEventListener("click", deleteSelectedConversation);
-  elements.historyWindowButton.addEventListener("click", openHistoryWindow);
+  elements.localAppWindowButton.addEventListener("click", openLocalAppWindow);
   elements.approvalAcceptButton.addEventListener("click", () => decideApproval("accept"));
   elements.approvalDeclineButton.addEventListener("click", () => decideApproval("decline"));
   elements.stopBrainButton.addEventListener("click", stopBrain);
+  elements.exchangeNewConversationButton.addEventListener("click", createConversation);
   elements.exchangeSendButton.addEventListener("click", sendExchange);
+  elements.exchangeInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.isComposing && !event.repeat) {
+      event.preventDefault();
+      sendExchange();
+    }
+  });
   elements.exchangeAttachmentInput.addEventListener("change", () => {
     state.exchangeAttachments = Array.from(elements.exchangeAttachmentInput.files || []).map((file) => ({ name: file.name }));
     render();
   });
-  elements.localWebToggleButton.addEventListener("click", toggleLocalWeb);
-  elements.localWebOpenButton.addEventListener("click", openLocalWeb);
   elements.cloudWebOpenButton.addEventListener("click", openCloudWeb);
   elements.settingsButton.addEventListener("click", openSettings);
   updateWindowButtons();
   document.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.repeat || event.defaultPrevented) return;
     if (event.key === "Escape" && state.detailOpen) {
       event.preventDefault();
       setDetailOpen(false);

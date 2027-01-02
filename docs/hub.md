@@ -1,6 +1,6 @@
 # 独立 Hub 模式
 
-say-pilot hub 是一个独立桌面入口：本机悬浮窗语音、命令行、网页和 Telegram 都连接到同一个配置好的默认「大脑」agent（Codex 或 Claude），由它通过 MCP 工具把任务分配给不同项目里的 Codex / Claude 并行执行。正式网页和 Telegram webhook 发布在 Cloudflare Worker 上，本机 App 通过 `CloudRelay` 轮询任务并回传结果；接入时不需要在 Codex 或 Claude 会话里安装 say-pilot 技能或插件：大脑和 worker 启动时都会自动注入 say-pilot 的 35 个桌面与手机控制工具，大脑还会额外获得 8 个 `say_pilot_brain` 专用工具来查看电脑、项目、会话和 token 用量，以及新建项目或 worker 会话；worker 不会加载这 8 个工具。`skills/say-pilot/SKILL.md` 只是给宿主模型的使用指引。项目和任务不需要单独的列表界面，直接问大脑即可；网页只保留与大脑的聊天记录列表（带来源，可回看历史会话）。多台电脑同时启动时，网页和 Telegram 都可以选择目标电脑，并切换该电脑的大脑 agent、模型、工作区和项目。
+say-pilot 提供三个用户入口：桌面应用、云端 Web 和 Telegram。悬浮语音窗与完整聊天窗属于同一个桌面应用。三个入口连接同一台电脑的默认大脑（Codex 或 Claude），由大脑通过 MCP 将任务分配给不同项目的执行进程。云端 Web 和 Telegram webhook 运行在 Cloudflare Worker 上，本机通过 `CloudRelay` 领取任务并回传结果。命令行工具用于管理服务、运行任务和调试。
 
 ## 工作方式
 
@@ -20,9 +20,9 @@ Cloudflare Worker（登录、网页、Telegram webhook、会话历史、任务�
 本机悬浮窗语音 / 命令行 ask ──→ HubBrain，并通过 /agent/exchange 同步聊天记录
 ```
 
-大脑每次启动时通过命令行参数注入 `say_pilot_hub`（9 个协调工具）、`say_pilot_brain`（8 个状态与会话专用工具）和 `say_pilot`（35 个桌面与手机工具）三个 MCP 服务，会话记录保存在状态目录的 `brain.json` 里，按「agent + 项目」续聊；续聊发现旧会话丢失时会自动新建一次。大脑自己的权限由配置文件里的 `SAY_PILOT_HUB_BRAIN_PERMISSION` 决定，三档对齐 Codex 桌面端：`request`（请求批准，默认）、`auto-review`（帮我批准，仅 Codex）、`full-access`（完全访问）。Codex 大脑的三档都通过 `codex app-server` 交互式运行，因此大脑工作期间可以继续发送消息并直接 steer 当前轮次。`request` 档使用 `workspace-write` 沙箱和 `on-request` 审批，`auto-review` 档使用 `workspace-write` 沙箱和自动评审，`full-access` 档使用 `danger-full-access` 沙箱和 `approval_policy="never"`。需要审批的操作会生成审批卡片，推送到桌面悬浮窗、本地网页与 Telegram，云模式下同时推送到 Cloudflare 网页与 Telegram，任一端点击「允许」或「拒绝」后回传给 Codex，超时（`SAY_PILOT_HUB_APPROVAL_TIMEOUT`，默认 600 秒）视为拒绝。三个档位都会把 say-pilot 自己的 `say_pilot_hub`、`say_pilot_brain`、`say_pilot` 三个 MCP 服务设成 `default_tools_approval_mode="approve"`，保证协调工具、状态工具与桌面/手机工具无需逐个确认。Claude 不需要单独安装 CLI：启动时自动探测 Claude 桌面应用内置的 Claude Code 二进制，并复用桌面登录凭据；Claude 大脑的 `request` 档通过该内置 CLI 的 `--input-format stream-json --output-format stream-json --permission-mode manual --permission-prompt-tool stdio` 交互运行，用 `can_use_tool` 控制请求把需要审批的工具调用转成同一套审批卡片，推送到桌面悬浮窗、本地网页与 Telegram（云模式下为 Cloudflare 网页与 Telegram），由用户点击允许或拒绝，超时视为拒绝；`say_pilot_hub`、`say_pilot_brain` 与 `say_pilot` 的 MCP 工具通过 `--allowedTools` 预先放行；`full-access` 档用 `--dangerously-skip-permissions`，`auto-review` 档不支持（Claude CLI 没有自动评审子代理，会返回 `BRAIN_PERMISSION_UNSUPPORTED`）。两者都可以直接操作本机界面或手机，也可以把独立任务分配给 worker。
+大脑每次启动时通过命令行参数注入 `say_pilot_hub`（9 个协调工具）、`say_pilot_brain`（8 个状态与会话专用工具）和 `say_pilot`（35 个桌面与手机工具）三个 MCP 服务，会话记录保存在状态目录的 `brain.json` 里，按「agent + 项目」续聊；续聊发现旧会话丢失或已归档时会自动新建一次，运行期间检测到配置文件中的 agent、工作区或项目路径变化也会按新路径建会话。Codex 大脑会根据 `SAY_PILOT_HUB_PROJECT` 对应的目录解析 Codex `projectId`，新会话和旧会话都会写入项目归属。 每轮 Codex app-server 还会把 `appserver_started`、`initialize`、`thread_start` / `thread_resume`、`turn_start`、首个服务器事件、首个可见回复和 `turn_completed` 的时间戳写入会话活动，便于定位启动、模型推理和工具调用的延迟。大脑自己的权限由配置文件里的 `SAY_PILOT_HUB_BRAIN_PERMISSION` 决定，三档对齐 Codex 桌面端：`request`（请求批准，默认）、`auto-review`（帮我批准，仅 Codex）、`full-access`（完全访问）。Codex 大脑的三档都通过 `codex app-server` 交互式运行，因此大脑工作期间可以继续发送消息并直接 steer 当前轮次。`request` 档使用 `workspace-write` 沙箱和 `on-request` 审批，`auto-review` 档使用 `workspace-write` 沙箱和自动评审，`full-access` 档使用 `danger-full-access` 沙箱和 `approval_policy="never"`。需要审批的操作会生成审批卡片，推送到桌面悬浮窗与 Telegram，云模式下同时推送到 Cloudflare 网页与 Telegram，任一端点击「允许」或「拒绝」后回传给 Codex，超时（`SAY_PILOT_HUB_APPROVAL_TIMEOUT`，默认 600 秒）视为拒绝。三个档位都会把 say-pilot 自己的 `say_pilot_hub`、`say_pilot_brain`、`say_pilot` 三个 MCP 服务设成 `default_tools_approval_mode="approve"`，保证协调工具、状态工具与桌面/手机工具无需逐个确认。Claude 不需要单独安装 CLI：启动时自动探测 Claude 桌面应用内置的 Claude Code 二进制，并复用桌面登录凭据；Claude 大脑的 `request` 档通过该内置 CLI 的 `--input-format stream-json --output-format stream-json --permission-mode manual --permission-prompt-tool stdio` 交互运行，用 `can_use_tool` 控制请求把需要审批的工具调用转成同一套审批卡片，推送到桌面悬浮窗与 Telegram（云模式下为 Cloudflare 网页与 Telegram），由用户点击允许或拒绝，超时视为拒绝；`say_pilot_hub`、`say_pilot_brain` 与 `say_pilot` 的 MCP 工具通过 `--allowedTools` 预先放行；`full-access` 档用 `--dangerously-skip-permissions`，`auto-review` 档不支持（Claude CLI 没有自动评审子代理，会返回 `BRAIN_PERMISSION_UNSUPPORTED`）。两者都可以直接操作本机界面或手机，也可以把独立任务分配给 worker。
 
-真正动手的是 runner 进程拉起的 worker CLI：每个任务的权限档位由大脑在 `hub_start_task(permission=...)` 里按任务指定，不写时默认 `request`。Codex 的三个权限档位全部通过 `codex app-server` 交互式运行，`request` 使用 `workspace-write` 沙箱和 `on-request` 审批，`auto-review` 使用 `workspace-write` 沙箱和自动评审，`full-access` 使用 `danger-full-access` 沙箱和 `approval_policy="never"`。需要审批的操作会推送到桌面悬浮窗、本地网页与 Telegram（云模式下为 Cloudflare 网页与 Telegram），由用户点击允许或拒绝，超时视为拒绝；三个档位都会把 `say_pilot` MCP 服务设成 `default_tools_approval_mode="approve"`，保证 worker 的桌面与手机工具调用不会被审批拦住。Claude 的 `request` 档通过同一套 stream-json 交互协议运行，用 `--permission-mode manual --permission-prompt-tool stdio` 将需要审批的工具调用推送到审批中心，`say_pilot` 的 35 个 MCP 工具通过 `--allowedTools` 预先放行，`full-access` 档用 `--dangerously-skip-permissions`，同样不支持 `auto-review`。续聊同一任务会沿用该任务创建时的档位，并重新声明沙箱与审批策略。无论大脑还是 worker、新会话还是续聊，启动时都会注入 `say_pilot` MCP 服务（35 个桌面与手机工具），所以 worker 不需要另外安装技能或插件也能控制电脑和手机。`say_pilot_brain` 只注入大脑；worker 的 Codex、Claude 以及续聊命令都不包含这个服务，也不会获得 `brain_*` 工具。启动任务不会阻塞大脑，多个任务可以同时运行，数量受 `SAY_PILOT_HUB_MAX_CONCURRENT` 限制。
+真正动手的是 runner 进程拉起的 worker CLI：每个任务的权限档位由大脑在 `hub_start_task(permission=...)` 里按任务指定，不写时默认 `request`。Codex 的三个权限档位全部通过 `codex app-server` 交互式运行，`request` 使用 `workspace-write` 沙箱和 `on-request` 审批，`auto-review` 使用 `workspace-write` 沙箱和自动评审，`full-access` 使用 `danger-full-access` 沙箱和 `approval_policy="never"`。需要审批的操作会推送到桌面悬浮窗与 Telegram（云模式下为 Cloudflare 网页与 Telegram），由用户点击允许或拒绝，超时视为拒绝；三个档位都会把 `say_pilot` MCP 服务设成 `default_tools_approval_mode="approve"`，保证 worker 的桌面与手机工具调用不会被审批拦住。Claude 的 `request` 档通过同一套 stream-json 交互协议运行，用 `--permission-mode manual --permission-prompt-tool stdio` 将需要审批的工具调用推送到审批中心，`say_pilot` 的 35 个 MCP 工具通过 `--allowedTools` 预先放行，`full-access` 档用 `--dangerously-skip-permissions`，同样不支持 `auto-review`。续聊同一任务会沿用该任务创建时的档位，并重新声明沙箱与审批策略。无论大脑还是 worker、新会话还是续聊，启动时都会注入 `say_pilot` MCP 服务（35 个桌面与手机工具），所以 worker 不需要另外安装技能或插件也能控制电脑和手机。`say_pilot_brain` 只注入大脑；worker 的 Codex、Claude 以及续聊命令都不包含这个服务，也不会获得 `brain_*` 工具。启动任务不会阻塞大脑，多个任务可以同时运行，数量受 `SAY_PILOT_HUB_MAX_CONCURRENT` 限制。
 
 ## 配置
 
@@ -53,10 +53,6 @@ Cloudflare Worker（登录、网页、Telegram webhook、会话历史、任务�
 | `SAY_PILOT_HUB_HOST_NAME` | 本机主机名 | 网页电脑下拉框和 Telegram `/hosts` 里显示的名字 |
 | `SAY_PILOT_HUB_CLOUD_URL` | 空 | Cloudflare Worker 公网地址，例如 `https://say-pilot.883848.xyz`；配置后网页和 Telegram 使用云端入口 |
 | `SAY_PILOT_HUB_CLOUD_TOKEN` | 空 | 本机 App 调用 Worker 的 Bearer token，对应 Worker secret `CENTER_AGENT_TOKEN` |
-| `SAY_PILOT_HUB_WEB_HOST` | `127.0.0.1` | 网页监听地址 |
-| `SAY_PILOT_HUB_WEB_PORT` | `8765` | 网页监听端口 |
-| `SAY_PILOT_HUB_WEB_USERS` | 空 | 网页登录账号，格式 `用户名:密码`，多个用逗号分隔；留空则不启用网页 |
-| `SAY_PILOT_HUB_WEB_SECRET` | 空 | 登录 cookie 的签名密钥；配置后重启仍保持登录，留空则每次启动重新生成临时密钥 |
 | `SAY_PILOT_HUB_TELEGRAM_TOKEN` | 空 | Telegram bot token；留空则不启用 Telegram |
 | `SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS` | 空 | 允许访问的 Telegram 数字用户 id，多个用逗号或空格分隔；启用 Telegram 时必填 |
 | `SAY_PILOT_HUB_TELEGRAM_PROXY` | 空 | 访问 Telegram API 的 HTTP/HTTPS 代理，例如 `http://127.0.0.1:7890` |
@@ -74,7 +70,7 @@ SAY_PILOT_HUB_CLOUD_URL = "https://say-pilot.883848.xyz"
 SAY_PILOT_HUB_CLOUD_TOKEN = "和 Worker 的 CENTER_AGENT_TOKEN 相同"
 ```
 
-`SAY_PILOT_HUB_BRAIN_MODEL` 留空时使用 CLI 自己的默认模型，填入模型名后大脑每次启动都会带上它（如 Codex 的 `gpt-5-codex`、Claude 的 `claude-sonnet-4-5`）。`SAY_PILOT_HUB_BRAIN_PERMISSION` 配置大脑自己的权限档位（默认 `request`，需要大脑直接写文件或执行超出沙箱的命令时改成 `full-access`）；worker 每个任务的权限不在这里配置，由大脑调用 `hub_start_task` 时按任务指定。`SAY_PILOT_HUB_WORKSPACE` 设置大脑默认工作区，`SAY_PILOT_HUB_PROJECT` 可指定默认项目。要使用正式网页入口，配置 `SAY_PILOT_HUB_CLOUD_URL` 与 `SAY_PILOT_HUB_CLOUD_TOKEN`；本机调试仍可追加 `SAY_PILOT_HUB_WEB_USERS = "admin:换成你的密码"` 和 `SAY_PILOT_HUB_TELEGRAM_TOKEN` 等本地入口配置。运行 `say-pilot-hub check` 会检查配置、CLI、语音依赖与入口状态，输出不包含密钥。
+`SAY_PILOT_HUB_BRAIN_MODEL` 留空时使用 CLI 自己的默认模型，填入模型名后大脑每次启动都会带上它（如 Codex 的 `gpt-5-codex`、Claude 的 `claude-sonnet-4-5`）。`SAY_PILOT_HUB_BRAIN_PERMISSION` 配置大脑自己的权限档位（默认 `request`，需要大脑直接写文件或执行超出沙箱的命令时改成 `full-access`）；worker 每个任务的权限不在这里配置，由大脑调用 `hub_start_task` 时按任务指定。`SAY_PILOT_HUB_WORKSPACE` 设置大脑默认工作区，`SAY_PILOT_HUB_PROJECT` 可指定默认项目。要使用正式网页入口，配置 `SAY_PILOT_HUB_CLOUD_URL` 与 `SAY_PILOT_HUB_CLOUD_TOKEN`。如需单独启用 Telegram 长轮询，请配置令牌和允许访问的用户。运行 `say-pilot-hub check` 会检查配置、CLI、语音依赖与入口状态，输出不包含密钥。
 
 ## 使用
 
@@ -84,15 +80,15 @@ SAY_PILOT_HUB_CLOUD_TOKEN = "和 Worker 的 CENTER_AGENT_TOKEN 相同"
 say-pilot-hub            # 等价于 say-pilot-hub widget
 ```
 
-悬浮窗支持开始 / 暂停连续语音聆听并显示转写与回复，默认朗读回复；来自网页、Telegram 和命令行的新往来也会实时显示在悬浮窗里。点底部“历史”会打开本地历史会话窗口，可按来源查看全部会话并删除（删除会同时同步到云端）。悬浮窗底部的操作区分成两行并固定在窗口底部；转写和回复在窗口内的滚动区域显示，长文本不会改变窗口高度或把底部按钮挤出可视范围。点“设置”可修改大脑、模型、工作区与项目，保存时同步写入 `say-pilot.conf`，下次启动继续使用；切换大脑或工作区会开启新会话。悬浮窗内的“本地网页”区域可以随时打开或关闭本地网页服务；打开后会显示实际访问地址，并可点“打开浏览器”直接访问，关闭后立即停止监听。未配置 `SAY_PILOT_HUB_WEB_USERS` 时会提示缺少网页登录账号。
+悬浮窗支持开始 / 暂停连续语音聆听并显示转写与回复，默认朗读回复；来自网页、Telegram 和命令行的新往来也会实时显示在悬浮窗里。点“打开本地应用”会打开独立应用窗口，在其中查看全部聊天记录、发送文字消息或新建大脑会话。悬浮窗底部的操作区分成两行并固定在窗口底部；转写和回复在窗口内的滚动区域显示，长文本不会改变窗口高度或把底部按钮挤出可视范围。点“设置”可修改大脑、模型、工作区与项目，保存时同步写入 `say-pilot.conf`，下次启动继续使用；切换大脑或工作区会开启新会话。
 
-没有配置云端入口且已配置网页账号时，`widget` 会像以前一样自动启动本地网页；配置了云端入口时，本地网页默认关闭，可随时从悬浮窗打开，云端入口仍由底部“云端网页”按钮打开。`--no-web`、`--no-telegram` 可分别隐藏本地网页控制区并关闭本地 Telegram 入口，也可用 `--agent`、`--project` 临时覆盖默认大脑与项目。
+桌面聊天窗口直接加载 [共用聊天界面](../desktop-ui/chat/index.html)，用进程间通信连接本机 Hub。桌面和云端 Web 的布局、历史列表、附件、Markdown、审批、设置以及发送旁的“新建会话”按钮使用同一套代码。桌面只操作本机，点击“退出”会关闭聊天窗口。云端 Web 需要登录并可选择在线电脑。传统 `widget` 支持 `--no-telegram`、`--agent`、`--project`。独立的本地网页服务已移除，旧配置会被忽略。
 
 ### 网页与 Telegram
 
 正式入口是 Cloudflare Worker：浏览器打开部署后的 Worker 地址（当前为 `https://say-pilot.883848.xyz/`），登录后直接和大脑对话。页面顶栏的“电脑”下拉框用于在多台已启动的电脑之间切换（选择会记在浏览器里）；点“设置”可以修改所选电脑的大脑 agent（Codex / Claude）、模型、工作区路径和项目，保存后由该电脑的 `CloudRelay` 应用并写入本地配置，之后的消息按新设置执行。切换 agent 或工作区会开启新的大脑上下文，旧会话仍保留在历史里。
 
-页面左侧是聊天记录列表：每条会话和消息都带来源标签（本地语音 / 网页 / Telegram / 命令行），可以只读回看任意历史会话并回到当前对话；列表右侧的“删除”会删除云端记录并通知所属电脑同步删除本地记录。每次“新对话”或大脑会话失效后会自动开启一个新会话。Cloudflare Worker 会把网页和 Telegram 消息排入队列，由本机 App 的 `CloudRelay` 取走交给大脑；本机 App 离线时页面会显示“本机离线”，消息保留在队列里，等本机上线再处理。
+页面左侧是聊天记录列表：每条会话和消息都带来源标签（桌面 / 网页 / Telegram / 命令行），可以只读回看任意历史会话并回到当前对话；列表右侧的“删除”会删除云端记录并通知所属电脑同步删除本地记录。每次“新建会话”或大脑会话失效后会自动开启一个新会话。Cloudflare Worker 会把网页和 Telegram 消息排入队列，由本机 App 的 `CloudRelay` 取走交给大脑；本机 App 离线时页面会显示“本机离线”，消息保留在队列里，等本机上线再处理。
 
 Telegram 只有白名单用户的私聊消息会被处理（群聊消息直接忽略）。直接发消息就是交给所选电脑的大脑处理并记入聊天记录（来源为 Telegram），支持的命令：
 
@@ -111,7 +107,7 @@ Telegram 只有白名单用户的私聊消息会被处理（群聊消息直接�
 
 桌面悬浮窗、命令行和语音的大脑对话会通过 `HubBrain` 同步到 Worker 的 `conversations`，因此网页聊天列表能看到全部来源：本地语音 / 网页 / Telegram / 命令行。三端共用同一个大脑上下文：无论从哪一端发送，后续在另一端继续发消息都会沿用它；桌面端、网页和 Telegram 里的新往来也会实时出现在另外两端。网络异常时本机会把未送达的往来和删除请求写入状态目录，恢复连接后自动重试。
 
-本机的 `say-pilot-hub web`、`say-pilot-hub telegram`、`say-pilot-hub serve` 仍保留作为调试入口；当配置了 `SAY_PILOT_HUB_CLOUD_URL` 和 `SAY_PILOT_HUB_CLOUD_TOKEN` 时，`widget`/`serve` 会优先启动 CloudRelay，不再启动本机 Telegram 长轮询，避免和 Cloudflare webhook 冲突。此时仍可在 `widget` 悬浮窗按需打开本地网页；`serve` 不提供悬浮窗开关。
+配置云端地址和令牌后，`say-pilot-hub serve` 和 `say-pilot-hub widget` 优先运行 CloudRelay。使用云端 Telegram webhook 时，避免再启动同一个机器人的本机长轮询。没有云端配置时，可用 `say-pilot-hub telegram` 单独启动长轮询。
 
 `CloudRelay` 把同一个云端任务在 2 秒窗口内产生的流式片段合并后上报 `/agent/result`；大脑轮次完成或停止时，尚未发送的缓冲会直接丢弃，由最终结果消息提交全文。空闲时每 2 秒轮询一次，worker 运行期间仍保持 1 秒心跳。这样减少发布到 Cloudflare Durable Object 的中间写入，同时保留运行中进度和在线状态。
 
@@ -196,7 +192,7 @@ say-pilot-hub brain-mcp
 | 工具 | 作用 |
 |---|---|
 | `brain_computer_status` | 查看 CPU、负载、内存、磁盘、运行时间、hub 当前配置、活跃任务数与待审批数量 |
-| `brain_list_projects` | 列出工作区里的项目，包含 Git 分支、更新时间与活跃任务数，可选查看未提交变更 |
+| `brain_list_projects` | 列出工作区里的项目，并补充当前仍有 Codex 会话的外部项目，包含 Git 分支、更新时间、活跃任务数与运行中会话数，可选查看未提交变更 |
 | `brain_create_project` | 在工作区下新建项目目录，可按需执行 `git init` |
 | `brain_list_sessions` | 按最近活动列出 Codex / Claude 会话，可按 engine、project、关键词筛选并查看状态 |
 | `brain_session_status` | 查看指定会话或 hub 任务的状态、项目、消息数、token 用量、最近活动和关联任务 |

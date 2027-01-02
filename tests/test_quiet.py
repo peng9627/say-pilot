@@ -215,6 +215,14 @@ def test_keyboard_actions_without_window_id_are_blocked(env, monkeypatch, action
     assert env["coord"] == [], "被拒的键盘动作绝不能已经注入出去"
 
 
+@pytest.mark.parametrize("action", ["type_text", "key_press"])
+def test_keyboard_injection_requires_window_even_when_not_quiet(env, action):
+    with pytest.raises(SayPilotError) as caught:
+        _run(_coord_target(), action, window_id=None, value="x", quiet=False)
+    assert caught.value.code is ErrorCode.UNRESOLVABLE
+    assert not env["coord"]
+
+
 def test_missing_window_id_error_tells_you_to_pass_it(env, monkeypatch):
     """提示必须是「补上 window_id」，而不是「切台」「改用 AX」那些不适用的出路。"""
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
@@ -260,8 +268,63 @@ def test_quiet_forbids_activate_from_falling_back_to_click(env, monkeypatch):
     _run(_coord_target(), "activate", quiet=True)
     assert seen["allow_click_fallback"] is False
 
+    # 即使允许点击，也必须由 Dispatcher 校验落点，不能让坐标后端直接补点。
     _run(_coord_target(), "activate", quiet=False)
-    assert seen["allow_click_fallback"] is True
+    assert seen["allow_click_fallback"] is False
+
+
+@pytest.mark.parametrize(("front", "bounds", "expected"), [
+    (False, Rect(100, 100, 40, 20), ErrorCode.NOT_FRONT_WINDOW),
+    (True, Rect(100, -150, 40, 3600), ErrorCode.OUT_OF_BOUNDS),
+])
+def test_activate_fallback_rejects_wrong_window(monkeypatch, front, bounds, expected):
+    from say_pilot.vision import coords
+
+    monkeypatch.setattr(disp_mod.win_mod, "get_window", lambda wid: WIN)
+    monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: front)
+    monkeypatch.setattr(coords, "click", lambda p: pytest.fail("不能点到其他窗口"))
+    with pytest.raises(SayPilotError) as caught:
+        _run(_coord_target(bounds=bounds), "activate", quiet=False)
+    assert caught.value.code is expected
+
+
+def test_activate_fallback_reports_checked_click(monkeypatch):
+    from say_pilot import screens
+    from say_pilot.vision import coords
+
+    seen = []
+    monkeypatch.setattr(disp_mod.win_mod, "get_window", lambda wid: WIN)
+    monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: True)
+    monkeypatch.setattr(screens, "display_at", lambda p: seen.append(("checked", p)))
+    monkeypatch.setattr(coords, "click", lambda p: seen.append(("clicked", p)))
+    res = _run(_coord_target(), "activate", quiet=False)
+    point = Point(140, 120)
+    assert seen == [("checked", point), ("clicked", point)]
+    assert res.degraded and res.action == "click" and res.injected_point == point
+    assert "activate" in res.detail
+
+
+def test_activate_fallback_rechecks_click_policy(monkeypatch):
+    from say_pilot.vision import coords
+
+    monkeypatch.setattr(coords, "click", lambda p: pytest.fail("未确认的未知目标不能点击"))
+    target = _coord_target(label="")
+    target.role = Role.UNKNOWN
+    with pytest.raises(SayPilotError) as caught:
+        _run(target, "activate", quiet=False)
+    assert caught.value.code is ErrorCode.RISKY_BLOCKED
+
+
+@pytest.mark.parametrize(("action", "bounds", "value"), [
+    ("click", Rect(-2, 100, 2, 2), None),
+    ("drag", Rect(100, 100, 20, 20), "801,100"),
+])
+def test_two_point_edge_margin_is_inside_window(env, monkeypatch, action, bounds, value):
+    monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: True)
+    with pytest.raises(SayPilotError) as caught:
+        _run(_coord_target(bounds=bounds), action, value=value)
+    assert caught.value.code is ErrorCode.OUT_OF_BOUNDS
+    assert env["coord"] == []
 
 
 def test_activate_native_refuses_click_without_ax(monkeypatch):

@@ -448,42 +448,43 @@ def send_task_message(cfg: HubConfig, task_id: str, message: str) -> dict[str, A
             "message": f"续发内容超过 {MAX_PROMPT_CHARS} 字符，请拆分",
         }
     path = task_path(cfg.state_dir, task_id)
-    task = read_json(path)
-    if not task:
-        return {"ok": False, "error": "TASK_NOT_FOUND", "message": f"找不到任务：{task_id}"}
-    task.setdefault("id", task_id)
-    task = refresh_task(cfg, task)
-    if task.get("status") in ACTIVE_STATUSES:
-        return {
-            "ok": False,
-            "error": "TASK_RUNNING",
-            "message": "任务正在运行，等它结束后再续发",
-            "task": public_task(task, include_result=False),
-        }
-    if not str(task.get("session_id") or "").strip():
-        return {
-            "ok": False,
-            "error": "NO_SESSION",
-            "message": "该任务没有可恢复的会话 id",
-            "hint": "可以直接用 hub_start_task 新建任务",
-        }
-    timestamp = now()
-    history = list(task.get("history") or [])
-    history.append({"at": timestamp, "prompt": content})
-    task.update({
-        "prompt": content,
-        "status": "queued",
-        "pid": 0,
-        "turns": int(task.get("turns") or 1) + 1,
-        "history": history,
-        "updated_at": timestamp,
-        "started_at": 0.0,
-        "finished_at": 0.0,
-        "exit_code": None,
-        "result": "",
-        "error": "",
-    })
+    # 同一任务的续发必须在准入锁内读取上一轮，否则两个请求会覆盖彼此的历史并重复启动。
     with lifecycle_lock(tasks_dir(cfg.state_dir) / "admission"):
+        task = read_json(path)
+        if not task:
+            return {"ok": False, "error": "TASK_NOT_FOUND", "message": f"找不到任务：{task_id}"}
+        task.setdefault("id", task_id)
+        task = refresh_task(cfg, task)
+        if task.get("status") in ACTIVE_STATUSES:
+            return {
+                "ok": False,
+                "error": "TASK_RUNNING",
+                "message": "任务正在运行，等它结束后再续发",
+                "task": public_task(task, include_result=False),
+            }
+        if not str(task.get("session_id") or "").strip():
+            return {
+                "ok": False,
+                "error": "NO_SESSION",
+                "message": "该任务没有可恢复的会话 id",
+                "hint": "可以直接用 hub_start_task 新建任务",
+            }
+        timestamp = now()
+        history = list(task.get("history") or [])
+        history.append({"at": timestamp, "prompt": content})
+        task.update({
+            "prompt": content,
+            "status": "queued",
+            "pid": 0,
+            "turns": int(task.get("turns") or 1) + 1,
+            "history": history,
+            "updated_at": timestamp,
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "exit_code": None,
+            "result": "",
+            "error": "",
+        })
         active = _active_tasks(cfg, exclude_id=task_id)
         if len(active) >= cfg.max_concurrent:
             return {

@@ -144,10 +144,6 @@ class HubConfig:
     approval_timeout: float = DEFAULT_APPROVAL_TIMEOUT
     cloud_url: str = ""
     cloud_token: str = ""
-    web_host: str = "127.0.0.1"
-    web_port: int = 8765
-    web_users: str = ""
-    web_secret: str = ""
     telegram_token: str = ""
     telegram_allowed_users: str = ""
     telegram_proxy: str = ""
@@ -243,16 +239,6 @@ class HubConfig:
             ),
             cloud_url=settings.get("SAY_PILOT_HUB_CLOUD_URL", "").strip().rstrip("/"),
             cloud_token=settings.get("SAY_PILOT_HUB_CLOUD_TOKEN", "").strip(),
-            web_host=settings.get("SAY_PILOT_HUB_WEB_HOST", "127.0.0.1").strip() or "127.0.0.1",
-            web_port=_parse_int(
-                settings.get("SAY_PILOT_HUB_WEB_PORT", ""),
-                "SAY_PILOT_HUB_WEB_PORT",
-                8765,
-                1,
-                65535,
-            ),
-            web_users=settings.get("SAY_PILOT_HUB_WEB_USERS", "").strip(),
-            web_secret=_text(settings, "SAY_PILOT_HUB_WEB_" + "SECRET"),
             telegram_token=_text(settings, "SAY_PILOT_HUB_TELEGRAM_" + "TOKEN"),
             telegram_allowed_users=settings.get(
                 "SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS", ""
@@ -279,9 +265,6 @@ class HubConfig:
             "approval_timeout": self.approval_timeout,
             "cloud_configured": bool(self.cloud_url and self.cloud_token),
             "cloud_url": self.cloud_url or None,
-            "web_host": self.web_host,
-            "web_port": self.web_port,
-            "web_users_configured": bool(self.web_users),
             "telegram_configured": bool(self.telegram_token),
             "telegram_allowed_users_configured": bool(self.telegram_allowed_users),
             "host_id": self.host_id,

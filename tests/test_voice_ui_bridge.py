@@ -5,8 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from say_pilot.voice import ui_bridge
+import pytest
+
+from say_pilot import plugin_config
 from say_pilot.hub import conversations
+from say_pilot.hub.config import HubConfig
+from say_pilot.voice import ui_bridge
 
 
 class FakeLoop:
@@ -155,6 +159,36 @@ def test_cloud_relay_starts_when_configured(tmp_path, monkeypatch):
     assert cloud["running"] is True
 
 
+def test_old_web_config_is_inert_and_does_not_block_desktop(tmp_path, monkeypatch):
+    path = tmp_path / "say-pilot.conf"
+    legacy = (
+        'SAY_PILOT_HUB_WEB_HOST = "127.0.0.1"\n'
+        'SAY_PILOT_HUB_WEB_PORT = "invalid"\n'
+        'SAY_PILOT_HUB_WEB_USERS = "test:unused"\n'
+        'SAY_PILOT_HUB_WEB_SECRET = "unused"\n'
+    )
+    path.write_text(legacy, encoding="utf-8")
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
+    monkeypatch.setenv("SAY_PILOT_HUB_WEB_PORT", "invalid")
+    for key in ("CLOUD_URL", "CLOUD_TOKEN", "TELEGRAM_TOKEN", "BRAIN_MODEL"):
+        monkeypatch.delenv("SAY_PILOT_HUB_" + key, raising=False)
+    assert plugin_config.load_config().values == {}
+    plugin_config.update_config({"SAY_PILOT_HUB_BRAIN_MODEL": "test-model"})
+    assert path.read_text(encoding="utf-8").startswith(legacy)
+    with pytest.raises(plugin_config.ConfigError):
+        plugin_config.update_config({"SAY_PILOT_HUB_WEB_PORT": "8765"})
+
+    cfg = HubConfig.load()
+    assert cfg.brain_model == "test-model"
+    assert not any(key.startswith("web_") for key in cfg.public_dict())
+    bridge = ui_bridge.VoiceUiBridge(start_services=False)
+    bridge._configure_hub(cfg, SimpleNamespace(cfg=cfg))
+    services = bridge._services_snapshot()
+    assert "web" not in services and "local_web" not in services
+    assert not services["cloud"]["configured"]
+    assert bridge.command({"action": "open_local_web"})["error"] == "UNKNOWN_ACTION"
+
+
 def test_cloud_web_command_opens_configured_url(tmp_path, monkeypatch):
     class FakeRelay:
         def __init__(self, cfg, hub):
@@ -172,7 +206,6 @@ def test_cloud_web_command_opens_configured_url(tmp_path, monkeypatch):
         project=tmp_path,
         cloud_url="https://cloud.example.test",
         cloud_token="token",
-        web_users="",
     )
     hub = SimpleNamespace(cfg=cfg)
     bridge = ui_bridge.VoiceUiBridge(start_services=False, cloud_relay_factory=FakeRelay, hub=hub)
@@ -217,7 +250,6 @@ def test_delete_conversation_syncs_cloud_record(tmp_path, monkeypatch):
         cloud_url="https://cloud.example.test",
         cloud_token="token",
         host_id="host-1",
-        web_users="",
     )
     hub = SimpleNamespace(cfg=cfg)
     bridge = ui_bridge.VoiceUiBridge(start_services=False, cloud_relay_factory=FakeRelay, hub=hub)
@@ -282,7 +314,7 @@ def test_settings_commands_round_trip_through_bridge(tmp_path, monkeypatch):
     current = bridge.command({"action": "get_settings"})
     assert current["ok"] is True
     assert current["settings"]["agent"] == "codex"
-    assert current["settings"]["state_dir"].endswith("/state")
+    assert Path(current["settings"]["state_dir"]) == tmp_path / "state"
 
     changed = bridge.command({
         "action": "apply_settings",
@@ -294,4 +326,50 @@ def test_settings_commands_round_trip_through_bridge(tmp_path, monkeypatch):
     })
     assert changed["ok"] is True
     assert changed["settings"]["agent"] == "claude"
-    assert changed["settings"]["state_dir"].endswith("/next-state")
+    assert Path(changed["settings"]["state_dir"]) == tmp_path / "next-state"
+
+
+def test_chat_window_resume_and_reset_preserve_voice_and_history(tmp_path, monkeypatch):
+    """从磁盘恢复当前记录和实时轮次。仅确认成功后清空面板，保留历史与麦克风。"""
+    from say_pilot.hub.brain import HubBrain
+
+    cfg = HubConfig(workspace=tmp_path, project=tmp_path, state_dir=tmp_path)
+    hub = HubBrain(cfg)
+    bridge = ui_bridge.VoiceUiBridge(hub=hub, start_services=False)
+    monkeypatch.setattr(ui_bridge.registry, "visible_sessions", lambda: [])
+    monkeypatch.setattr(bridge, "emit", lambda event: None)
+    identifier = conversations.record_exchange(tmp_path, "test-chat", user_text="第一问", answer="第一答", source="desktop")
+    bridge._desktop_state.update(
+        running=True, sending=True, last_transcript="问题", stream_text="片段",
+        activities=[{"title": "进度"}], last_result={"message": "片段"},
+    )
+    with monkeypatch.context() as mock:
+        mock.setattr(hub, "active_snapshot", lambda: {"turn_id": "t1", "stream_text": "片段"})
+        state = bridge.command({"action": "get_chat_state"})
+        assert state["active"]["turn_id"] == "t1" and state["busy"]
+        assert state["history"]["active_id"] == identifier
+        mock.setattr(hub, "reset_session", lambda: {"ok": False, "message": "未确认"})
+        assert not bridge.command({"action": "reset_session"})["ok"]
+        assert bridge._desktop_state["last_transcript"] == "问题"
+        assert bridge._desktop_state["stream_text"] == "片段"
+    result = bridge.command({"action": "reset_session"})
+    assert result["ok"] and result["history"]["active_id"] == ""
+    assert result["history"]["conversations"][0]["id"] == identifier
+    assert bridge._desktop_state["running"]
+    for key in ("last_result", "last_transcript", "sending", "activities", "stream_text"):
+        assert not bridge._desktop_state.get(key)
+
+
+@pytest.mark.parametrize("source", ["web", "telegram"])
+def test_chat_window_receives_external_turn_without_overwriting_voice(source, monkeypatch):
+    bridge = ui_bridge.VoiceUiBridge(start_services=False)
+    events = []
+    monkeypatch.setattr(bridge, "emit", events.append)
+    bridge._desktop_state["last_transcript"] = "本机转写"
+    for kind in ("brain.turn.started", "brain.text.delta", "brain.turn.completed", "exchange"):
+        bridge._on_hub_event({"type": kind, "source": source, "turn_id": "t1", "text": "外部输入"})
+    assert [entry["type"] for entry in events] == ["chat.event"] * 3 + ["external.exchange"]
+    assert [entry["event"]["type"] for entry in events[:3]] == [
+        "brain.turn.started", "brain.text.delta", "brain.turn.completed",
+    ]
+    assert bridge._desktop_state["last_transcript"] == "本机转写"

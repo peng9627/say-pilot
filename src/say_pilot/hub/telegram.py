@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import queue
 import re
@@ -118,10 +119,8 @@ class TelegramBot:
         self._event_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._event_worker: threading.Thread | None = None
         self._published_approvals: set[str] = set()
-        self._turn_messages: dict[str, dict[str, Any]] = {}
-        add_listener = getattr(self.hub, "add_listener", None)
-        if callable(add_listener):
-            add_listener(self._on_hub_event)
+        self._turn_lock = threading.Lock()
+        self._turn_messages: dict[str, dict[int, dict[str, Any]]] = {}
 
     def _call(self, method: str, payload: dict[str, Any], timeout: float = 30.0) -> Any:
         data = json.dumps(payload).encode("utf-8")
@@ -214,6 +213,8 @@ class TelegramBot:
             return False
 
     def _on_hub_event(self, event: dict[str, Any]) -> None:
+        if self._stop.is_set():
+            return
         try:
             self._event_queue.put_nowait(dict(event))
         except queue.Full:
@@ -231,13 +232,30 @@ class TelegramBot:
 
     def _handle_brain_event(self, event: dict[str, Any]) -> None:
         kind = str(event.get("type") or "")
-        if kind not in {"brain.text.delta", "brain.turn.completed", "brain.stopped"}:
+        if kind not in {
+            "brain.turn.started", "brain.turn.queued", "brain.steer",
+            "brain.text.delta", "brain.turn.completed", "brain.stopped",
+        }:
             return
         turn_id = str(event.get("turn_id") or "")
-        state = self._turn_messages.get(turn_id)
-        if not state:
+        with self._turn_lock:
+            if kind == "brain.turn.completed":
+                recipients = self._turn_messages.pop(turn_id, {})
+            else:
+                recipients = self._turn_messages.get(turn_id, {}).copy()
+        # 网络请求不占用注册锁，同一轮插话的多个聊天各自更新自己的消息。
+        for state in recipients.values():
+            try:
+                self._deliver_event(state, kind, event)
+            except TelegramError as exc:
+                self._emit_error(str(exc))
+
+    def _deliver_event(self, state: dict[str, Any], kind: str, event: dict[str, Any]) -> None:
+        if kind in {"brain.turn.started", "brain.turn.queued", "brain.steer"}:
+            if not state.get("message_id"):
+                placeholder = "⏳ 已排队…" if kind == "brain.turn.queued" else "⏳ 大脑思考中…"
+                state["message_id"] = self.send_message(state["chat_id"], placeholder)
             return
-        state["updated_at"] = time.monotonic()
         if kind == "brain.text.delta":
             state["text"] = str(state.get("text") or "") + str(event.get("text") or "")
             self._edit_stream(state, final=False)
@@ -253,7 +271,6 @@ class TelegramBot:
             message = str(event.get("error") or "处理失败").strip()
             state["text"] = "已停止当前大脑轮次。" if message == "已停止当前大脑轮次" else f"处理失败：{message}"
         self._edit_stream(state, final=True)
-        self._turn_messages.pop(turn_id, None)
 
     def _edit_stream(self, state: dict[str, Any], *, final: bool, prefix: str = "") -> None:
         message_id = int(state.get("message_id") or 0)
@@ -265,12 +282,21 @@ class TelegramBot:
             text = prefix + ("\n\n" + text if text else "")
         if not text:
             text = "⏳ 大脑思考中…"
+        chat_id = int(state["chat_id"])
         if not message_id:
             if final:
-                self.send_message(int(state["chat_id"]), text)
+                self.send_message(chat_id, text)
             return
-        if self.edit_message(int(state["chat_id"]), message_id, text):
+        chunks = split_message(text) if final else [text[:MAX_MESSAGE_CHARS]]
+        if chunks[0] != state.get("last_text"):
+            if not self.edit_message(chat_id, message_id, chunks[0]):
+                if final:
+                    self.send_message(chat_id, text)
+                return
+            state["last_text"] = chunks[0]
             state["last_edit"] = now
+        for chunk in chunks[1:]:
+            self.send_message(chat_id, chunk)
 
     def send_typing(self, chat_id: int) -> None:
         try:
@@ -325,49 +351,29 @@ class TelegramBot:
             self.send_message(chat_id, "未知命令。\n\n" + HELP_TEXT)
             return
         self.send_typing(chat_id)
-        turn_id = ""
-        existing = next(
-            (item for item in self._turn_messages.values() if int(item.get("chat_id") or 0) == chat_id),
-            None,
-        )
-        if existing is None:
-            placeholder_id = self.send_message(chat_id, "⏳ 大脑思考中…") or 0
-        else:
-            placeholder_id = int(existing.get("message_id") or 0)
-            existing["text"] = ""
-            existing["last_edit"] = 0.0
-        try:
-            result = self.hub.ask(
-                text,
-                source="telegram",
-                async_mode=True,
-                client_id=f"telegram:{chat_id}",
-            )
-        except TypeError:
-            result = self.hub.ask(text, source="telegram")
-        if not isinstance(result, dict):
-            result = {"ok": False, "error": "BRAIN_FAILED", "message": "大脑返回格式错误"}
-        turn_id = str(result.get("turn_id") or "")
-        if result.get("running") and turn_id:
-            self._turn_messages[turn_id] = {
-                "chat_id": chat_id,
-                "message_id": placeholder_id,
-                "text": "",
-                "last_edit": 0.0,
-                "updated_at": time.monotonic(),
-            }
+        if self._stop.is_set():
             return
+        ask = self.hub.ask
+        parameters = inspect.signature(ask).parameters
+        options = {"source": "telegram", "async_mode": True, "client_id": f"telegram:{chat_id}"}
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            options = {key: value for key, value in options.items() if key in parameters}
+        # ask 返回前事件可能已经入队。让事件线程在注册完成后再查找收件人。
+        with self._turn_lock:
+            result = ask(text, **options)
+            if not isinstance(result, dict):
+                result = {"ok": False, "error": "BRAIN_FAILED", "message": "大脑返回格式错误"}
+            turn_id = str(result.get("turn_id") or "")
+            if turn_id and (result.get("running") or result.get("queued")):
+                recipients = self._turn_messages.setdefault(turn_id, {})
+                recipients.setdefault(chat_id, {"chat_id": chat_id})
+                return
         if result.get("ok"):
             answer = str(result.get("answer") or "").strip() or "（大脑没有返回文字）"
-            if placeholder_id and self.edit_message(chat_id, placeholder_id, answer):
-                return
             self.send_message(chat_id, answer)
             return
         message = str(result.get("message") or result.get("error") or "处理失败")
-        failure = f"处理失败：{message}"
-        if placeholder_id and self.edit_message(chat_id, placeholder_id, failure):
-            return
-        self.send_message(chat_id, failure)
+        self.send_message(chat_id, f"处理失败：{message}")
 
     def _approval_text(self, item: dict[str, Any]) -> str:
         title = str(item.get("title") or item.get("kind") or "需要审批")
@@ -528,9 +534,13 @@ class TelegramBot:
     def poll_once(self, timeout: int = POLL_TIMEOUT_SECONDS) -> int:
         handled = 0
         for update in self.get_updates(timeout=timeout):
+            # 切换项目时，旧实例阻塞中的长轮询可能在新实例启动后才返回。
+            if self._stop.is_set():
+                return handled
             if self.handle_update(update, background=True):
                 handled += 1
-        self.publish_pending_approvals()
+        if not self._stop.is_set():
+            self.publish_pending_approvals()
         return handled
 
     def _work_loop(self) -> None:
@@ -538,6 +548,8 @@ class TelegramBot:
             item = self._dispatch_queue.get()
             if item is None:
                 return
+            if self._stop.is_set():
+                continue
             chat_id, text = item
             try:
                 self._dispatch(chat_id, text)
@@ -576,6 +588,9 @@ class TelegramBot:
         if self._thread is not None and self._thread.is_alive():
             return False
         self._stop.clear()
+        add_listener = getattr(self.hub, "add_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_hub_event)
         event_worker = threading.Thread(
             target=self._event_loop, daemon=True, name="say-pilot-hub-telegram-events"
         )
@@ -594,16 +609,21 @@ class TelegramBot:
         return True
 
     def stop(self) -> None:
+        if self._stop.is_set():
+            return
         self._stop.set()
-        self._dispatch_queue.put(None)
-        self._event_queue.put(None)
+        remove_listener = getattr(self.hub, "remove_listener", None)
+        if callable(remove_listener):
+            remove_listener(self._on_hub_event)
         worker = self._worker
         self._worker = None
         if worker is not None and worker.is_alive():
+            self._dispatch_queue.put(None)
             worker.join(timeout=1.0)
         event_worker = self._event_worker
         self._event_worker = None
         if event_worker is not None and event_worker.is_alive():
+            self._event_queue.put(None)
             event_worker.join(timeout=1.0)
 
     def wait(self, timeout: float | None = None) -> None:

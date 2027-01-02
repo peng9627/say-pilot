@@ -296,6 +296,10 @@ def test_evidence_detects_lock_screen_off_and_secure(phone):
         assert _raised_code(
             lambda: phone.manager.validate_evidence(SERIAL, shot["capture_id"], session=SESSION),
         ) is code
+        phone.backend.state = base
+        assert _raised_code(
+            lambda: phone.manager.validate_evidence(SERIAL, shot["capture_id"], session=SESSION),
+        ) is ErrorCode.ANDROID_STALE_EVIDENCE
 
 
 def test_evidence_is_bound_to_session_task_and_epoch(phone):
@@ -304,6 +308,9 @@ def test_evidence_is_bound_to_session_task_and_epoch(phone):
     assert _raised_code(
         lambda: phone.manager.validate_evidence(SERIAL, shot["capture_id"], session="other"),
     ) is ErrorCode.ANDROID_STALE_EVIDENCE
+    assert phone.manager.validate_evidence(
+        SERIAL, shot["capture_id"], session=SESSION,
+    )["capture_id"] == shot["capture_id"]
 
     shot = _shot(phone)
     _begin(phone, "新任务")
@@ -313,6 +320,39 @@ def test_evidence_is_bound_to_session_task_and_epoch(phone):
 
     shot = _shot(phone)
     phone.runtime.ledger.advance(SESSION, "test_reset")
+    assert _raised_code(
+        lambda: phone.manager.validate_evidence(SERIAL, shot["capture_id"], session=SESSION),
+    ) is ErrorCode.ANDROID_STALE_EVIDENCE
+
+
+def test_identical_frames_do_not_overwrite_evidence_of_another_session(phone):
+    _begin(phone)
+    shot = _shot(phone)
+    grant = _tap_ticket(phone, shot)
+    phone.runtime.begin_task("other", "第二个任务")
+    other = phone.manager.screenshot(SERIAL, session="other")
+    assert shot["sha256"] == other["sha256"]
+    assert shot["capture_id"] != other["capture_id"]
+    assert phone.service.tap(
+        SERIAL, shot["capture_id"], 5, 6, confirmation_id=grant["confirmation_id"],
+    )["ok"]
+    assert _raised_code(
+        lambda: phone.manager.validate_evidence(SERIAL, other["capture_id"], session="other"),
+    ) is ErrorCode.ANDROID_STALE_EVIDENCE
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_unusable_screenshot_invalidates_old_capture(phone, offline):
+    _begin(phone)
+    shot = _shot(phone)
+    if offline:
+        phone.backend.targets = []
+    else:
+        phone.backend.frame = _png(rgb=(0, 0, 0))
+    with pytest.raises(AndroidError):
+        _shot(phone)
+    phone.backend.targets = [AndroidTarget(SERIAL, AndroidState.DEVICE)]
+    phone.backend.frame = _png()
     assert _raised_code(
         lambda: phone.manager.validate_evidence(SERIAL, shot["capture_id"], session=SESSION),
     ) is ErrorCode.ANDROID_STALE_EVIDENCE
@@ -492,6 +532,42 @@ def test_nav_confirmation_rejects_state_change_after_confirm(phone):
     assert phone.backend.of("nav") == []
 
 
+@pytest.mark.parametrize(("action", "params"), [
+    ("nav", {"nav": "back"}),
+    ("launch_app", {"package": "com.example.app"}),
+])
+def test_state_change_at_last_check_rejects_before_dispatch(phone, action, params):
+    _begin(phone)
+    grant = phone.service.confirm(SERIAL, f"phone_{action}", **params)
+    before = phone.backend.state
+    phone.backend.describe_queue = [
+        before, dataclasses.replace(before, foreground_package="com.other.app"),
+    ]
+    with pytest.raises(AndroidError) as exc:
+        getattr(phone.service, action)(
+            SERIAL, **params, action_id="state-change", confirmation_id=grant["confirmation_id"],
+        )
+    assert exc.value.code is ErrorCode.ANDROID_STATE_CHANGED
+    assert exc.value.details["receipt"]["stage"] == "rejected"
+    assert phone.backend.of(action) == []
+
+
+def test_lock_at_last_check_rejects_tap_before_dispatch(phone):
+    _begin(phone)
+    shot = _shot(phone)
+    grant = _tap_ticket(phone, shot)
+    before = phone.backend.state
+    phone.backend.describe_queue = [before, dataclasses.replace(before, locked=True)]
+    with pytest.raises(AndroidError) as exc:
+        phone.service.tap(
+            SERIAL, shot["capture_id"], 5, 6, action_id="locked",
+            confirmation_id=grant["confirmation_id"],
+        )
+    assert exc.value.code is ErrorCode.ANDROID_LOCKED
+    assert exc.value.details["receipt"]["stage"] == "rejected"
+    assert phone.backend.of("tap") == []
+
+
 def test_nav_validates_action_and_ready_state(phone):
     _begin(phone)
     assert _raised_code(
@@ -633,6 +709,9 @@ def test_backend_exception_becomes_uncertain_and_is_not_retried(phone):
     _begin(phone)
     shot = _shot(phone)
     grant = _tap_ticket(phone, shot, 1, 1)
+    phone.runtime.begin_task("other", "另一个任务")
+    phone.backend.frame = _png(rgb=(80, 160, 220))
+    other = phone.manager.screenshot(SERIAL, session="other")
     phone.backend.fail["tap"] = RuntimeError("adb connection lost")
 
     out = phone.service.tap(
@@ -643,6 +722,9 @@ def test_backend_exception_becomes_uncertain_and_is_not_retried(phone):
     assert out["error"] == "ANDROID_RESULT_UNCERTAIN"
     assert out["receipt"]["stage"] == "uncertain"
     assert phone.runtime.status(SESSION)["state"] == "uncertain"
+    assert _raised_code(
+        lambda: phone.manager.validate_evidence(SERIAL, other["capture_id"], session="other"),
+    ) is ErrorCode.ANDROID_STALE_EVIDENCE
     assert _raised_code(
         lambda: phone.manager.validate_evidence(SERIAL, shot["capture_id"], session=SESSION),
     ) is ErrorCode.ANDROID_STALE_EVIDENCE

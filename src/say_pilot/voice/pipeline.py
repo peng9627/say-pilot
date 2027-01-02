@@ -130,12 +130,13 @@ class VoiceSession:
         if future.done():
             return
         with self._pool_lock:
-            if self._closed or worker_generation != self._worker_generation:
+            if self._closed or future.done() or worker_generation != self._worker_generation:
                 return
-            future.cancel()
             old_pool = self._pool
             self._worker_generation += 1
             self._pool = self._new_pool()
+        # 先切换 worker，再取消排队任务。取消回调会同步执行，不能持锁调用。
+        future.cancel()
         with self._state_lock:
             if self._early_future is future:
                 self._early_future = None
@@ -217,8 +218,9 @@ class VoiceSession:
             return None
         with self._state_lock:
             previous = self._partial_future
-            if previous is not None and not previous.done():
-                previous.cancel()
+        # 排队中的 Future 被取消时会同步运行 finish，后者也要拿 _state_lock。
+        if previous is not None and not previous.done():
+            previous.cancel()
         future = self._submit(pcm, generation, "partial")
         if future is not None:
             with self._state_lock:
@@ -256,16 +258,19 @@ class VoiceSession:
                 except Exception:  # noqa: BLE001 - 提前转写失败要回退到完整转写
                     if current != self._current_generation():
                         return ""
-        if current != self._current_generation():
-            return ""
-        future = self._submit(pcm, current, "final")
-        if future is None:
-            return ""
-        try:
-            text = clean_transcript(self._wait_future(future))
-        except (CancelledError, TimeoutError):
-            return ""
-        return text
+        for _ in range(2):
+            future = self._submit(pcm, current, "final")
+            if future is None:
+                return ""
+            try:
+                return clean_transcript(self._wait_future(future))
+            except (CancelledError, TimeoutError):
+                # 停顿预览卡住时，watchdog 会连带取消尚未开始的整句。
+                # 仅将未执行过的整句转交新 worker 一次，_submit 会复查会话代号。
+                if (not future.cancelled()
+                        or future._say_pilot_worker_generation == self._worker_generation):
+                    break
+        return ""
 
     def close(self) -> None:
         self._closed = True

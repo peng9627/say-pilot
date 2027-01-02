@@ -7,7 +7,7 @@ const directory = path.dirname(fileURLToPath(import.meta.url));
 const rendererDirectory = path.resolve(directory, '..');
 const checks = [
   { html: 'index.html', js: 'app.js' },
-  { html: 'history.html', js: 'history.js' },
+  { html: 'chat/index.html', js: 'chat/chat.js' },
   { html: 'settings.html', js: 'settings.js' },
 ];
 const errors = [];
@@ -35,7 +35,7 @@ for (const item of checks) {
   }
 }
 
-const css = read('styles.css');
+const css = read('styles.css') + read('chat/chat.css') + read('settings.css');
 let depth = 0;
 for (const character of css) {
   if (character === '{') depth += 1;
@@ -48,8 +48,8 @@ const main = fs.readFileSync(path.join(directory, 'main.js'), 'utf8');
 const allowedBlock = main.match(/const ALLOWED_BRIDGE_ACTIONS = new Set\(\[([\s\S]*?)\]\)/);
 const allowed = new Set(collectMatches(allowedBlock ? allowedBlock[1] : '', /['"]([a-z_]+)['"]/g));
 for (const item of checks) {
-  const source = read(item.js);
-  for (const action of collectMatches(source, /\bsend\(["']([a-z_]+)["']/g)) {
+  const source = read(item.js) + (item.html === 'chat/index.html' ? read('chat/transport.js') : '');
+  for (const action of collectMatches(source, /\b(?:send|bridgeCommand)\(["']([a-z_]+)["']/g)) {
     if (!allowed.has(action)) {
       errors.push(`${item.js} 使用了未加入 Electron 白名单的动作：${action}`);
     }
@@ -57,7 +57,7 @@ for (const item of checks) {
 }
 
 const javascriptFiles = [
-  'app.js', 'history.js', 'settings.js',
+  'app.js', 'chat/chat.js', 'chat/transport.js', 'chat/events.js', 'chat/markdown.js', 'settings.js',
   'electron/main.js', 'electron/preload.js',
 ];
 for (const file of javascriptFiles) {

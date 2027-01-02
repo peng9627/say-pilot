@@ -225,8 +225,65 @@ def test_prune_shots_watermark_respects_batch_limit(tmp_path):
 # --------------------------------------------------------------------------
 
 
+def _show_capture_window(width, height, stop):
+    """AppKit 和 Tk 都要创建自己的 NSApplication，不能在同一进程初始化。"""
+    import AppKit
+
+    AppKit.NSApplication.sharedApplication()
+    window = AppKit.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        AppKit.NSMakeRect(0, 0, width, height),
+        AppKit.NSWindowStyleMaskTitled, AppKit.NSBackingStoreBuffered, False,
+    )
+    window.setReleasedWhenClosed_(False)
+    try:
+        window.setTitle_("say-pilot 截图测试")
+        label = AppKit.NSTextField.labelWithString_("Test 123")
+        label.setFrame_(AppKit.NSMakeRect(20, 100, 200, 25))
+        window.contentView().addSubview_(label)
+        window.center()
+        window.orderBack_(None)
+        window.display()
+        while not stop.is_set():
+            AppKit.NSRunLoop.currentRunLoop().runUntilDate_(
+                AppKit.NSDate.dateWithTimeIntervalSinceNow_(0.05)
+            )
+    finally:
+        window.close()
+
+
+@pytest.fixture
+def capture_window_id(request):
+    """只截取测试进程自己的窗口，避免读取用户内容或受窗口尺寸变化影响。"""
+    import multiprocessing
+    from say_pilot.permissions import check_screen_recording
+    from say_pilot.windows import list_windows_by_pid
+
+    if not check_screen_recording():
+        pytest.skip("原生截图集成测试需要屏幕录制权限")
+    width, height = getattr(request, "param", (320, 240))
+    ctx = multiprocessing.get_context("spawn")
+    stop = ctx.Event()
+    helper = ctx.Process(target=_show_capture_window, args=(width, height, stop), daemon=True)
+    helper.start()
+    try:
+        deadline = time.monotonic() + 15
+        while helper.is_alive() and time.monotonic() < deadline:
+            for window in list_windows_by_pid(helper.pid):
+                if window.on_screen and window.bounds.width == width:
+                    yield window.window_id
+                    return
+            time.sleep(0.05)
+        pytest.fail(f"截图测试窗口未就绪，进程退出码 {helper.exitcode}")
+    finally:
+        stop.set()
+        helper.join(3)
+        if helper.is_alive():
+            helper.terminate()
+            helper.join(3)
+
+
 @pytest.mark.skipif(not _has_quartz(), reason="缺少 pyobjc（离线环境）")
-def test_mac_fast_path_beats_subprocess_and_keeps_scale(tmp_path, monkeypatch):
+def test_mac_fast_path_beats_subprocess_and_keeps_scale(tmp_path, monkeypatch, capture_window_id):
     """快路径必须真的省时间，且像素宽/逻辑宽仍能反推出正确 scale。
 
     这是唯一一条把「快」和「对」绑在一起的用例：只测快会放过 scale 错，
@@ -237,20 +294,7 @@ def test_mac_fast_path_beats_subprocess_and_keeps_scale(tmp_path, monkeypatch):
     232x321 是 21ms vs 157ms，Antigravity 1680x1025 是 173ms vs 261ms。
     取 3 次最小值而不是单次：单次测时在负载下会把快路径测成慢的。
     """
-    import Quartz
-
-    win = None
-    for w in Quartz.CGWindowListCopyWindowInfo(
-        Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID
-    ):
-        width = (w.get("kCGWindowBounds") or {}).get("Width", 0)
-        if w.get("kCGWindowLayer") == 0 and 200 <= width <= 900:
-            win = w
-            break
-    if win is None:
-        pytest.skip("没有大小合适、可截图的窗口")
-
-    wid = win["kCGWindowNumber"]
+    wid = capture_window_id
     monkeypatch.setattr(capture, "prune_shots", lambda *a, **k: 0)
 
     def best(force_cli: bool):
@@ -364,28 +408,16 @@ def test_capture_window_validates_max_dimension_before_touching_disk(tmp_path, m
 
 
 @pytest.mark.skipif(not _has_quartz(), reason="缺少 pyobjc（离线环境）")
-def test_mac_fast_path_honours_max_dimension_and_keeps_conversion(tmp_path, monkeypatch):
+@pytest.mark.parametrize("capture_window_id", [(960, 540)], indirect=True)
+def test_mac_fast_path_honours_max_dimension_and_keeps_conversion(tmp_path, monkeypatch, capture_window_id):
     """降采样后必须满足两条不变量：长边 ≤ 上限，且 pixel/scale 换算仍准。
 
     只测尺寸会放过 scale 没跟着变（坐标系统性偏小）；只测 scale 会放过
     参数根本没生效（图没小，白花带宽）。
     """
-    import Quartz
-
-    win_info = None
-    for w in Quartz.CGWindowListCopyWindowInfo(
-        Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID
-    ):
-        bounds = w.get("kCGWindowBounds") or {}
-        if w.get("kCGWindowLayer") == 0 and bounds.get("Width", 0) > 900:
-            win_info = w
-            break
-    if win_info is None:
-        pytest.skip("没有足够大的窗口可做降采样验证")
-
     monkeypatch.setattr(capture, "prune_shots", lambda *a, **k: 0)
     monkeypatch.setattr(capture, "_FORCE_CLI_CAPTURE", False)
-    wid = win_info["kCGWindowNumber"]
+    wid = capture_window_id
 
     native = capture.capture_window(wid, out_dir=tmp_path, fmt="png")
     limit = max(64, max(native.pixel_width, native.pixel_height) // 2)

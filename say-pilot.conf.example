@@ -75,7 +75,7 @@ SAY_PILOT_HUB_BRAIN_TIMEOUT = "600"
 SAY_PILOT_HUB_APPROVAL_TIMEOUT = "600"
 # 本机唯一标识。留空时使用规范化后的主机名。
 SAY_PILOT_HUB_HOST_ID = ""
-# 网页和 Telegram 显示的本机名称。留空时使用主机名。
+# 云端网页和 Telegram 显示的本机名称。留空时使用主机名。
 SAY_PILOT_HUB_HOST_NAME = ""
 
 # ---------- Hub 云端入口 ----------
@@ -83,16 +83,6 @@ SAY_PILOT_HUB_HOST_NAME = ""
 SAY_PILOT_HUB_CLOUD_URL = ""
 # Cloudflare Worker 的 Bearer token。不要提交到仓库。
 SAY_PILOT_HUB_CLOUD_TOKEN = ""
-
-# ---------- Hub 本地网页 ----------
-# 本地网页监听地址。默认只允许本机访问。
-SAY_PILOT_HUB_WEB_HOST = "127.0.0.1"
-# 本地网页监听端口。Open App 后可在悬浮窗内按需打开或关闭本地网页。
-SAY_PILOT_HUB_WEB_PORT = "8765"
-# 登录账号，格式为 用户名:密码，多个账号用逗号分隔。留空则不启用网页。
-SAY_PILOT_HUB_WEB_USERS = ""
-# 登录 Cookie 签名密钥。留空时每次启动生成临时密钥。
-SAY_PILOT_HUB_WEB_SECRET = ""
 
 # ---------- Hub Telegram ----------
 # Telegram Bot token。留空则不启用 Telegram。

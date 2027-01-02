@@ -76,13 +76,15 @@ def test_pause_during_setup_does_not_start_microphone(monkeypatch, stage):
 
     def delay():
         preparing.set()
-        resume.wait(2)
+        # 仅由测试线程在 stop 后释放，机器繁忙时也不能提前结束准备阶段。
+        resume.wait()
         return "offline-helper"
 
     monkeypatch.setattr(stt.TranscriptionClient, "warm_up", lambda self: delay() if stage == "warm_up" else None)
     monkeypatch.setattr(full_duplex.macos_audio, "ensure_helper", delay)
     monkeypatch.setattr(full_duplex.sys, "platform", "darwin")
-    monkeypatch.setattr(full_duplex.subprocess, "Popen", launch)
+    # 只监听采集模块的进程创建，避免其他后台线程的子进程被误计入。
+    monkeypatch.setattr(full_duplex, "subprocess", Mock(wraps=full_duplex.subprocess, Popen=launch))
     loop = VoiceLoop(Mock(), full_duplex=True)
     try:
         assert loop.start() and preparing.wait(2)

@@ -50,6 +50,58 @@ def test_stt_watchdog_resets_worker_and_allows_a_new_task():
         session.close()
 
 
+def test_replacing_a_queued_partial_allows_synchronous_cancel_callbacks(monkeypatch):
+    session = VoiceSession(Mock())
+
+    class QueuedFuture(Future):
+        def cancel(self):
+            # 旧实现此处会在 finish 回调里永久阻塞，先检查锁避免挂住测试进程。
+            assert not session._state_lock.locked()
+            return super().cancel()
+
+    monkeypatch.setattr(session._pool, "submit", lambda *args: QueuedFuture())
+    try:
+        first = session.prepare_partial(b"first")
+        second = session.prepare_partial(b"second")
+        assert first.cancelled()
+        assert second is session._partial_future and not second.done()
+    finally:
+        session.close()
+
+
+def test_partial_watchdog_resubmits_only_the_unstarted_final(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Recognizer:
+        def transcribe(self, pcm, rate, language):
+            calls.append(pcm)
+            if pcm == b"part":
+                started.set()
+                release.wait(5)
+                return "预览"
+            return "完整语句"
+
+    session = VoiceSession(Recognizer(), watchdog_seconds=10)
+    wait = session._wait_future
+
+    def expire_partial_after_final_is_queued(future):
+        if session._worker_generation == 0:
+            assert not future.running()
+            session._watch_future(partial, 0)
+        return wait(future)
+
+    monkeypatch.setattr(session, "_wait_future", expire_partial_after_final_is_queued)
+    try:
+        partial = session.prepare_partial(b"part")
+        assert started.wait(2)
+        assert session.transcribe(b"full") == "完整语句"
+        assert calls == [b"part", b"full"]
+    finally:
+        release.set()
+        session.close()
+
+
 def test_old_generation_future_cannot_submit_a_transcript():
     key = "generation-boundary-test"
     session = VoiceSession(lambda: None, session_key=key)

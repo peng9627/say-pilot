@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 from datetime import date, datetime, time
 from pathlib import Path
@@ -182,6 +183,26 @@ def test_brain_mcp_registers_tools_and_basic_reads(tmp_path):
     assert projects["projects"][0]["current"] is True
 
 
+def test_brain_list_projects_includes_current_workspace_project(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    cfg = HubConfig(
+        agent=cfg.agent,
+        project=cfg.project,
+        workspace=cfg.project,
+        state_dir=cfg.state_dir,
+    )
+
+    projects = brain_mcp._list_projects(cfg)
+
+    assert projects["ok"] is True
+    assert projects["current_project"] == str(cfg.project.resolve())
+    assert len(projects["projects"]) == 1
+    item = projects["projects"][0]
+    assert item["name"] == "project"
+    assert item["path"] == str(cfg.project.resolve())
+    assert item["current"] is True
+
+
 def test_brain_create_project_validates_creates_and_avoids_overwrite(tmp_path):
     cfg = _make_cfg(tmp_path)
 
@@ -216,9 +237,14 @@ def test_brain_create_project_validates_creates_and_avoids_overwrite(tmp_path):
 
 def test_brain_lists_sessions_and_inspects_status(tmp_path, monkeypatch):
     cfg, codex_sid, claude_sid, codex_path, _ = _session_fixture(tmp_path, monkeypatch)
+    duplicate_path = codex_path.parent / f"rollout-duplicate-{codex_sid}.jsonl"
+    duplicate_path.write_text(codex_path.read_text(encoding="utf-8"), encoding="utf-8")
+    original_mtime = codex_path.stat().st_mtime
+    os.utime(duplicate_path, (original_mtime - 1, original_mtime - 1))
 
     listed = brain_mcp._list_sessions(cfg)
     assert listed["ok"] is True
+    assert listed["count"] == 2
     assert {item["session_id"] for item in listed["sessions"]} == {codex_sid, claude_sid}
 
     claude_only = brain_mcp._list_sessions(cfg, engine="claude", project="project")
@@ -249,6 +275,35 @@ def test_brain_lists_sessions_and_inspects_status(tmp_path, monkeypatch):
     missing = brain_mcp._session_status(cfg, "missing-session")
     assert missing["ok"] is False
     assert missing["error"] == "SESSION_NOT_FOUND"
+
+
+def test_codex_rollout_running_uses_terminal_event_and_recency(tmp_path):
+    active = _write_jsonl(
+        tmp_path / "active.jsonl",
+        [
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+        ],
+    )
+    assert brain_mcp._codex_rollout_running(active) is True
+
+    completed = _write_jsonl(
+        tmp_path / "completed.jsonl",
+        [
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+            {"type": "event_msg", "payload": {"type": "task_complete"}},
+        ],
+    )
+    assert brain_mcp._codex_rollout_running(completed) is False
+
+    stale = _write_jsonl(
+        tmp_path / "stale.jsonl",
+        [
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+        ],
+    )
+    old = datetime.now().timestamp() - brain_mcp._ROLLOUT_RUNNING_WINDOW_SECONDS - 1
+    os.utime(stale, (old, old))
+    assert brain_mcp._codex_rollout_running(stale) is False
 
 
 def test_brain_token_usage_rolls_up_codex_and_claude(tmp_path, monkeypatch):
@@ -356,3 +411,21 @@ def test_brain_mcp_is_injected_only_for_brain_commands(tmp_path):
         "say_pilot_brain" in str(part)
         for part in worker_claude_app[worker_claude_app.index("--allowedTools") + 1 :]
     )
+
+
+def test_finished_task_does_not_make_complete_session_running(tmp_path, monkeypatch):
+    cfg, sid, _, path, _ = _session_fixture(tmp_path, monkeypatch)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}) + "\n")
+    monkeypatch.setattr(brain_mcp.tasks, "get_task", lambda *_: {
+        "ok": True, "task": {"id": "t1234", "session_id": sid, "status": "done"},
+    })
+    result = brain_mcp._session_status(cfg, "t1234")
+    assert result["task"]["id"] == "t1234"
+    assert not result["session"]["running"]
+    assert result["session"]["running_source"] == ""
+
+
+def test_status_requires_matching_session_id(tmp_path, monkeypatch):
+    cfg, sid, _, _, _ = _session_fixture(tmp_path, monkeypatch)
+    assert brain_mcp._session_status(cfg, sid[:-1])["error"] == "SESSION_NOT_FOUND"

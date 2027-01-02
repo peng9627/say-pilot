@@ -20,9 +20,6 @@ const rendererFiles = [
   'index.html',
   'styles.css',
   'app.js',
-  'history.html',
-  'history.css',
-  'history.js',
   'settings.html',
   'settings.css',
   'settings.js',
@@ -171,6 +168,10 @@ function stageApplication() {
   fs.mkdirSync(staging, { recursive: true });
   copyFiles(rendererFiles, path.join(projectRoot, 'desktop-ui'), staging);
   copyFiles(electronFiles, electronDirectory, staging);
+  const chat = path.join(staging, 'chat');
+  fs.mkdirSync(chat);
+  copyFiles(['index.html', 'chat.css', 'markdown.js', 'transport.js', 'events.js', 'chat.js'],
+    path.join(projectRoot, 'desktop-ui', 'chat'), chat);
   copyPythonSource(path.join(staging, 'python-src'));
   fs.writeFileSync(
     path.join(staging, 'package.json'),
@@ -195,12 +196,28 @@ const bundledBridge = buildBundledBridge();
 const agentBundles = stageAgentBundles();
 stageApplication();
 const extraResources = [path.join(staging, 'python-src')];
-if (bundledBridge) {
-  extraResources.push(bundledBridge);
-}
 if (agentBundles) {
   extraResources.push(agentBundles);
 }
+
+// Packager 的 extraResource 默认复制会把 PyInstaller 的相对链接指向构建机。
+// afterAsar 的 buildPath 是 Resources/app，外层 .app 在此之后才重命名和签名。
+async function copyBridge({ buildPath }) {
+  const destination = path.join(path.dirname(buildPath), path.basename(bundledBridge));
+  await fs.promises.cp(bundledBridge, destination, { recursive: true, verbatimSymlinks: true });
+  if (platform === 'darwin') {
+    const root = await fs.promises.realpath(destination);
+    for (const entry of await fs.promises.readdir(root, { recursive: true, withFileTypes: true })) {
+      if (!entry.isSymbolicLink()) continue;
+      const link = path.join(entry.parentPath, entry.name);
+      const target = await fs.promises.realpath(link);
+      if (path.isAbsolute(await fs.promises.readlink(link)) || !target.startsWith(root + path.sep)) {
+        throw new Error(`内置桥接程序含不可迁移的链接：${link}`);
+      }
+    }
+  }
+}
+
 const paths = await packager({
   dir: staging,
   name: 'say-pilot',
@@ -211,6 +228,7 @@ const paths = await packager({
   out,
   overwrite: true,
   asar: true,
+  afterAsar: bundledBridge ? [copyBridge] : [],
   extraResource: extraResources,
   prune: true,
   appBundleId: 'com.saypilot.desktop',

@@ -36,17 +36,20 @@ def new_session_id() -> str:
 
 def _append(event: dict[str, Any], session_key: str | None = None) -> None:
     path = inbox_path(session_key)
+    mode = "a"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.stat().st_size > _MAX_INBOX_BYTES:
-            path.unlink()
+        # voice_next 按 session_start 和行号消费。中途轮换会丢失当前
+        # 会话的起点与游标，因此只在下一次开始监听时清理超限的历史。
+        if event.get("type") == "session_start" and path.stat().st_size > _MAX_INBOX_BYTES:
+            mode = "w"
     except OSError:
         pass
     payload = dict(event)
     payload.setdefault("ts", time.time())
     line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     try:
-        with path.open("a", encoding="utf-8") as stream:
+        with path.open(mode, encoding="utf-8") as stream:
             stream.write(line)
             stream.flush()
     except OSError:

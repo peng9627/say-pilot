@@ -44,7 +44,8 @@ button {
 }
 
 button:focus-visible,
-select:focus-visible {
+select:focus-visible,
+.exchange-file-label:has(+ .exchange-file-input:focus-visible) {
   outline: 2px solid var(--accent-strong);
   outline-offset: 2px;
 }
@@ -439,23 +440,32 @@ select:focus-visible {
 }
 
 .detail-panel {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
   width: 320px;
   margin-left: auto;
   max-height: 0;
   margin-top: 0;
-  padding: 0 16px 16px;
+  padding: 0;
   border: 0;
   border-radius: 0 0 28px 28px;
   opacity: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
+  overflow: hidden;
   pointer-events: none;
   transform: translateY(-10px);
   visibility: hidden;
   transition: width 520ms ease, max-height 520ms ease, opacity 360ms ease, transform 520ms ease, visibility 0s linear 520ms;
 }
 
-.detail-panel > * {
+.detail-scroll {
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scroll-padding-block: 8px;
+  padding: 0 16px 12px;
+}
+
+.detail-scroll > * {
   opacity: 0;
   transform: translateY(9px);
   transition: opacity 360ms ease, transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -556,42 +566,6 @@ h1 {
   cursor: pointer;
 }
 
-.history-select {
-  width: 100%;
-  min-height: 32px;
-  margin-top: 8px;
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface-soft);
-  color: var(--text);
-  cursor: pointer;
-}
-
-.history-window-button {
-  margin: 8px 0;
-}
-
-.history-select:disabled {
-  color: var(--muted);
-  cursor: default;
-}
-
-.history-delete-button {
-  margin-top: 7px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--danger);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.history-delete-button:disabled {
-  color: var(--muted);
-  cursor: default;
-}
-
 .approval-card {
   border-color: rgba(255, 182, 148, 0.32);
   background: rgba(100, 58, 32, 0.2);
@@ -650,54 +624,6 @@ h1 {
   margin-top: 10px;
 }
 
-.history-messages {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  max-height: 190px;
-  margin-top: 9px;
-  overflow-y: auto;
-  user-select: text;
-}
-
-.history-message {
-  padding: 7px 8px;
-  border: 1px solid rgba(160, 190, 206, 0.14);
-  border-radius: 9px;
-  background: rgba(17, 29, 43, 0.72);
-}
-
-.history-message.user {
-  border-color: rgba(115, 224, 197, 0.24);
-  background: rgba(24, 47, 54, 0.62);
-}
-
-.history-message.error {
-  border-color: rgba(255, 157, 157, 0.28);
-  background: rgba(100, 30, 38, 0.2);
-}
-
-.history-message-header {
-  color: var(--muted);
-  font-size: 10px;
-  line-height: 1.3;
-}
-
-.history-message-text {
-  margin-top: 4px;
-  color: var(--text);
-  font-size: 12px;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
-
-.history-empty {
-  margin: 4px 0;
-  font-size: 12px;
-  line-height: 1.45;
-}
-
 .detail-status {
   min-height: 21px;
   margin-bottom: 10px;
@@ -737,12 +663,11 @@ h1 {
 .live-text,
 .body-text {
   margin: 8px 0 0;
-  overflow: hidden;
   color: var(--text);
   font-size: 13px;
   line-height: 1.5;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .live-text {
@@ -765,14 +690,28 @@ h1 {
 }
 
 .detail-actions {
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 8px;
-  margin-top: 14px;
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--border);
+}
+
+.detail-actions > button {
+  grid-column: span 2;
+  margin-left: 0;
+}
+
+.detail-actions > button:nth-last-child(-n+2) {
+  grid-column: span 3;
 }
 
 .primary-button,
 .secondary-button,
 .danger-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-height: 40px;
   padding: 0 12px;
   border-radius: 10px;
@@ -841,8 +780,8 @@ h1 {
 }
 
 .app.detail-mode .detail-panel {
-  width: 440px;
-  max-height: 740px;
+  width: min(100%, 440px);
+  max-height: calc(100vh - 48px);
   border: 0;
   background: var(--window-bg);
   box-shadow: var(--shadow);
@@ -853,28 +792,28 @@ h1 {
   transition-delay: 0s;
 }
 
-.app.detail-mode .detail-panel > * {
+.app.detail-mode .detail-scroll > * {
   opacity: 1;
   transform: translateY(0);
 }
 
-.app.detail-mode .detail-panel > :nth-child(1) {
+.app.detail-mode .detail-scroll > :nth-child(1) {
   transition-delay: 100ms;
 }
 
-.app.detail-mode .detail-panel > :nth-child(2) {
+.app.detail-mode .detail-scroll > :nth-child(2) {
   transition-delay: 150ms;
 }
 
-.app.detail-mode .detail-panel > :nth-child(3) {
+.app.detail-mode .detail-scroll > :nth-child(3) {
   transition-delay: 200ms;
 }
 
-.app.detail-mode .detail-panel > :nth-child(4) {
+.app.detail-mode .detail-scroll > :nth-child(4) {
   transition-delay: 250ms;
 }
 
-.app.detail-mode .detail-panel > :nth-child(5) {
+.app.detail-mode .detail-scroll > :nth-child(5) {
   transition-delay: 300ms;
 }
 
@@ -980,8 +919,9 @@ h1 {
 }
 
 .exchange-card,
-.local-web-card {
+.local-app-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -1030,17 +970,19 @@ h1 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.exchange-controls .primary-button {
-  margin-left: auto;
-}
-
-.history-message-attachments {
-  margin-top: 8px;
-  color: var(--muted);
   font-size: 12px;
-  overflow-wrap: anywhere;
+}
+
+.exchange-controls > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+@media (max-width: 380px) {
+  .exchange-card .exchange-controls {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+  }
 }
 
 [hidden] {
@@ -1052,23 +994,7 @@ h1 {
   *::before,
   *::after {
     scroll-behavior: auto !important;
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
-  }
-
-  .compact-bar {
-    transition-duration: 520ms !important;
-  }
-
-  .compact-controls {
-    transition-duration: 520ms !important;
-  }
-
-  .detail-panel {
-    transition-duration: 520ms, 520ms, 360ms, 520ms, 0s !important;
-  }
-
-  .detail-panel > * {
-    transition-duration: 360ms, 520ms !important;
+    transition: none !important;
+    animation: none !important;
   }
 }

@@ -12,21 +12,34 @@ import sys
 import threading
 import time
 import webbrowser
-from pathlib import Path
 from collections.abc import Mapping
+from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 from ..hub import approvals, conversations
 from ..hub import attachments as attachment_store
 from ..hub.brain import HubBrain
 from ..hub.backends import find_claude_cli, find_codex_cli
-from ..hub.cloud import CloudRelay
+from ..hub.cloud import CloudRelay, sync_delete_background
 from ..hub.config import HubConfig
-from ..hub.local_web import LocalWebService
+from ..hub.state import read_json
 from ..hub.voice import HubVoiceLoop
 from . import auto, barge_in, echo, full_duplex, registry
 
 DESKTOP_SESSION_KEY = "desktop"
+
+
+def _history_version(state_dir: Path) -> tuple[Path, tuple[int, ...] | None]:
+    # 原子替换可以保留文件大小和修改时间。新版历史不存在时仍需检测旧版迁移。
+    current = conversations.conversations_path(state_dir)
+    for path in (current, conversations.legacy_history_path(state_dir)):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        return path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return current, None
 
 
 def _call_hub_ask(
@@ -74,9 +87,11 @@ class VoiceUiBridge:
         self._stop = threading.Event()
         self._write_lock = threading.Lock()
         self._state_lock = threading.RLock()
-        self._snapshot_lock = threading.Lock()
+        self._snapshot_lock = threading.RLock()
         self._shutdown_lock = threading.Lock()
-        self._last_snapshot = ""
+        self._last_snapshot: dict[str, Any] | None = None
+        self._cached_history_version: tuple[Path, tuple[int, ...] | None] | None = None
+        self._cached_history: dict[str, Any] = {}
         self._last_attachment_cleanup = 0.0
         self._shutdown_started = False
         self._hub = hub
@@ -86,7 +101,6 @@ class VoiceUiBridge:
         self._voice_loop_factory = voice_loop_factory or HubVoiceLoop
         self._cloud: Any | None = None
         self._cloud_thread: Any | None = None
-        self._local_web: Any | None = None
         self._telegram: Any | None = None
         self._hub_listener: Any | None = None
         self._cloud_relay_factory = cloud_relay_factory or CloudRelay
@@ -131,8 +145,6 @@ class VoiceUiBridge:
             self._service_config = cfg
             self._hub = hub
             cloud_configured = bool(cfg.cloud_url and cfg.cloud_token)
-            if self._local_web is None or getattr(self._local_web, "hub", None) is not hub:
-                self._local_web = LocalWebService(hub)
             self._cloud_status.update({
                 "configured": cloud_configured,
                 "started": False,
@@ -162,13 +174,6 @@ class VoiceUiBridge:
                     self._telegram_status["error"] = str(exc) or type(exc).__name__
         self._add_hub_listener(hub)
         if not cloud_configured:
-            local_web = self._local_web
-            if local_web is not None and getattr(local_web, "configured", False):
-                try:
-                    local_web.start()
-                except Exception as exc:  # noqa: BLE001 - 本地网页失败不能拖垮语音桥接
-                    with self._state_lock:
-                        self._service_error = f"本地网页启动失败：{exc}"
             return
         try:
             relay = self._cloud_relay_factory(cfg, hub)
@@ -234,13 +239,6 @@ class VoiceUiBridge:
             cloud["running"] = bool(getattr(thread, "is_alive", lambda: False)())
         else:
             cloud["running"] = bool(cloud.get("started"))
-        local_web = self._local_web
-        local = {
-            "configured": bool(local_web and getattr(local_web, "configured", False)),
-            "running": bool(local_web and getattr(local_web, "running", False)),
-            "url": str(getattr(local_web, "url", "") or "") if local_web else "",
-            "error": str(getattr(local_web, "error", "") or "") if local_web else "",
-        }
         telegram_thread = getattr(self._telegram, "_thread", None)
         if telegram.get("started") and telegram_thread is not None:
             telegram["running"] = bool(getattr(telegram_thread, "is_alive", lambda: False)())
@@ -248,7 +246,6 @@ class VoiceUiBridge:
         claude = find_claude_cli(str(getattr(cfg, "claude_bin", "") or "")) if cfg else None
         return {
             "cloud": cloud,
-            "local_web": local,
             "telegram": telegram,
             "agents": {
                 "selected": str(getattr(cfg, "agent", "") or "") if cfg else "",
@@ -273,24 +270,13 @@ class VoiceUiBridge:
             return
         source = str(event.get("source") or "")
         client_id = str(event.get("client_id") or "")
-        is_external_exchange = (
-            kind == "exchange"
-            and source
-            and source != "desktop"
-            and client_id not in {"desktop-ui", "voice:desktop"}
-        )
-        if (
-            source
-            and source != "desktop"
-            and client_id not in {"desktop-ui", "voice:desktop"}
-            and not is_external_exchange
-        ):
-            return
-        if is_external_exchange:
-            forwarded = dict(event)
-            forwarded["type"] = "external.exchange"
-            forwarded["session_key"] = "external"
-            self.emit(forwarded)
+        if source and source != "desktop" and client_id not in {"desktop-ui", "voice:desktop"}:
+            # 聊天窗口也接收 Web 和 Telegram 的实时轮次，避免恢复时停在“思考中”。
+            # 悬浮窗仍只在完成时展示来自其他入口的往来。
+            if kind == "exchange":
+                self.emit({**event, "type": "external.exchange", "session_key": "external"})
+            else:
+                self.emit({"type": "chat.event", "event": dict(event)})
             return
         with self._state_lock:
             state = self._desktop_state
@@ -382,13 +368,35 @@ class VoiceUiBridge:
         return state_dir
 
     def _conversation_snapshot(self, *, limit: int = 50) -> dict[str, Any]:
-        state_dir = self._conversation_state_dir()
-        if state_dir is None:
-            return {"active_id": "", "conversations": []}
-        try:
-            return conversations.list_conversations(state_dir, limit=limit)
-        except (OSError, TypeError, ValueError):
-            return {"active_id": "", "conversations": []}
+        empty = {"active_id": "", "conversations": []}
+        with self._snapshot_lock:
+            # 只保留一份摘要。读盘过程中切换目录、迁移或写入时重读，持续写入则等下一轮。
+            for _ in range(3):
+                state_dir = self._conversation_state_dir()
+                if state_dir is None:
+                    return empty
+                try:
+                    version = _history_version(state_dir)
+                    if version != self._cached_history_version:
+                        path, stamp = version
+                        summary = conversations.list_conversations(state_dir) if stamp else empty
+                        if state_dir != self._conversation_state_dir() or version != _history_version(state_dir):
+                            continue
+                        # read_json 会把临时读取失败也表示成空历史，不能一直缓存该结果。
+                        if stamp and not summary["conversations"] and read_json(path).get("conversations") != []:
+                            return empty
+                        self._cached_history_version = version
+                        self._cached_history = summary
+                    return {
+                        "active_id": self._cached_history["active_id"],
+                        "conversations": [
+                            {**item, "sources": list(item["sources"])}
+                            for item in self._cached_history["conversations"][:max(1, int(limit))]
+                        ],
+                    }
+                except (OSError, TypeError, ValueError):
+                    return empty
+            return empty
 
     def _cleanup_expired_attachments(self) -> None:
         now = time.monotonic()
@@ -398,18 +406,10 @@ class VoiceUiBridge:
         state_dir = self._conversation_state_dir()
         if state_dir is None:
             return
-        referenced: set[str] = set()
         try:
-            summaries = conversations.list_conversations(state_dir, limit=200).get("conversations", [])
-            for summary in summaries:
-                conversation = conversations.get_conversation(state_dir, str(summary.get("id") or ""))
-                for message in (conversation or {}).get("messages", []):
-                    for attachment in message.get("attachments", []) if isinstance(message, dict) else []:
-                        if isinstance(attachment, dict):
-                            identifier = str(attachment.get("id") or "")
-                            if identifier:
-                                referenced.add(identifier)
-            attachment_store.cleanup_expired(Path(state_dir), referenced)
+            referenced = conversations.referenced_attachment_ids(state_dir)
+            if referenced is not None:
+                attachment_store.cleanup_expired(Path(state_dir), referenced)
         except (OSError, TypeError, ValueError):
             return
 
@@ -421,29 +421,6 @@ class VoiceUiBridge:
             return conversations.get_conversation(state_dir, conversation_id)
         except (OSError, TypeError, ValueError):
             return None
-
-    def _sync_cloud_delete(self, cfg: Any, conversation_id: str) -> dict[str, Any]:
-        """本地删除先返回，云端删除在后台完成并由 outbox 负责重试。"""
-        result_holder: dict[str, Any] = {}
-        completed = threading.Event()
-
-        def worker() -> None:
-            try:
-                from ..hub.cloud import sync_delete
-                result_holder["result"] = sync_delete(
-                    cfg,
-                    conversation_id,
-                    host_id=str(getattr(cfg, "host_id", "") or ""),
-                )
-            except Exception as exc:  # noqa: BLE001 - 本地删除已完成，失败交给下次同步
-                result_holder["result"] = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
-            finally:
-                completed.set()
-
-        threading.Thread(target=worker, name="say-pilot-cloud-delete", daemon=True).start()
-        if completed.wait(0.1):
-            return result_holder.get("result") or {"ok": False, "error": "CLOUD_DELETE_FAILED"}
-        return {"ok": True, "pending": True, "message": "云端删除将在后台同步"}
 
     def _approval_snapshot(self) -> list[dict[str, Any]]:
         state_dir = self._conversation_state_dir()
@@ -523,19 +500,19 @@ class VoiceUiBridge:
         return rows
 
     def snapshot(self, *, force: bool = False) -> list[dict[str, Any]]:
-        rows = [self._desktop_row(), *self._session_rows()]
-        payload = {
-            "type": "snapshot",
-            "sessions": rows,
-            "services": self._services_snapshot(),
-            "history": self._conversation_snapshot(),
-            "approvals": self._approval_snapshot(),
-            "settings": self._settings_snapshot(),
-        }
-        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        # 轮询和命令刷新按同一顺序采集并发送，慢轮询不会在新快照之后发出旧内容。
         with self._snapshot_lock:
-            if force or encoded != self._last_snapshot:
-                self._last_snapshot = encoded
+            rows = [self._desktop_row(), *self._session_rows()]
+            payload = {
+                "type": "snapshot",
+                "sessions": rows,
+                "services": self._services_snapshot(),
+                "history": self._conversation_snapshot(),
+                "approvals": self._approval_snapshot(),
+                "settings": self._settings_snapshot(),
+            }
+            if force or payload != self._last_snapshot:
+                self._last_snapshot = deepcopy(payload)
                 self.emit(payload)
         return rows
 
@@ -699,14 +676,15 @@ class VoiceUiBridge:
                 "transcribing": False,
             })
             if clear:
-                self._desktop_state.update({
-                    "last_transcript": "",
-                    "last_result": None,
-                    "last_error": "",
-                    "last_event": "",
-                    "message": "",
-                })
-                self._desktop_state.pop("stream_text", None)
+                self._clear_chat_state()
+
+    def _clear_chat_state(self) -> None:
+        with self._state_lock:
+            self._desktop_state.update({
+                "last_transcript": "", "last_result": None, "last_error": "",
+                "last_event": "", "message": "", "activities": [], "sending": False,
+            })
+            self._desktop_state.pop("stream_text", None)
 
     @staticmethod
     def _entry_for(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -744,7 +722,6 @@ class VoiceUiBridge:
             self._shutdown_started = True
             loop = self._voice_loop
             relay = self._cloud
-            local_web = self._local_web
             telegram = self._telegram
         if loop is not None:
             try:
@@ -766,14 +743,6 @@ class VoiceUiBridge:
             except Exception:  # noqa: BLE001
                 pass
 
-        def stop_local_web() -> None:
-            if local_web is None:
-                return
-            try:
-                local_web.stop()
-            except Exception:  # noqa: BLE001 - 退出时尽力释放本地网页
-                pass
-
         def stop_telegram() -> None:
             if telegram is None:
                 return
@@ -788,14 +757,11 @@ class VoiceUiBridge:
                 if callable(waiter):
                     waiter(0.5)
             stop_relay()
-            stop_local_web()
             stop_telegram()
         elif relay is not None:
             threading.Thread(target=stop_relay, daemon=True, name="say-pilot-ui-stop-cloud").start()
-            threading.Thread(target=stop_local_web, daemon=True, name="say-pilot-ui-stop-web").start()
             threading.Thread(target=stop_telegram, daemon=True, name="say-pilot-ui-stop-telegram").start()
         else:
-            threading.Thread(target=stop_local_web, daemon=True, name="say-pilot-ui-stop-web").start()
             threading.Thread(target=stop_telegram, daemon=True, name="say-pilot-ui-stop-telegram").start()
 
     def _desktop_command(self, action: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -851,33 +817,6 @@ class VoiceUiBridge:
                 attachment_store.cleanup_saved(attachments)
             raise
 
-    def _local_web_command(self, action: str) -> dict[str, Any]:
-        local_web = self._local_web
-        if local_web is None:
-            return {"ok": False, "error": "LOCAL_WEB_UNAVAILABLE", "message": "本地网页服务不可用"}
-        configured = bool(getattr(local_web, "configured", False))
-        if not configured:
-            return {"ok": False, "error": "LOCAL_WEB_NOT_CONFIGURED", "message": "未配置网页登录账号"}
-        try:
-            if action in {"start_local_web", "toggle_local_web"}:
-                if action == "toggle_local_web" and getattr(local_web, "running", False):
-                    local_web.stop()
-                    return {"ok": True, "running": False, "url": ""}
-                url = str(local_web.start() or "")
-                return {"ok": True, "running": True, "url": url}
-            if action == "stop_local_web":
-                local_web.stop()
-                return {"ok": True, "running": False, "url": ""}
-            if action == "open_local_web":
-                if not getattr(local_web, "running", False):
-                    return {"ok": False, "error": "LOCAL_WEB_NOT_RUNNING", "message": "本地网页尚未开启"}
-                url = str(getattr(local_web, "url", "") or "")
-                opened = bool(webbrowser.open(url)) if url else False
-                return {"ok": opened, "opened": opened, "url": url}
-        except Exception as exc:  # noqa: BLE001 - 将服务错误显示给桌面界面
-            return {"ok": False, "error": "LOCAL_WEB_FAILED", "message": str(exc) or type(exc).__name__}
-        return {"ok": False, "error": "UNKNOWN_ACTION", "message": f"未知本地网页命令：{action}"}
-
     def _open_cloud_web(self) -> dict[str, Any]:
         with self._state_lock:
             cfg = self._service_config or getattr(self._hub, "cfg", None)
@@ -893,6 +832,23 @@ class VoiceUiBridge:
 
     def command(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "").strip()
+        if action == "get_chat_state":
+            # 独立聊天窗首次打开或恢复时重建进行中的轮次，后续直接消费事件。
+            with self._state_lock:
+                hub = self._hub
+                error = self._service_error
+            if hub is None:
+                return {"ok": False, "error": "HUB_UNAVAILABLE", "message": error or "Hub 大脑没有启动"}
+            active = getattr(hub, "active_snapshot", lambda: {})()
+            return {
+                "ok": True,
+                "active": active,
+                "busy": bool(active or getattr(hub, "busy", False)),
+                "host_name": str(getattr(getattr(hub, "cfg", None), "host_name", "") or "本机"),
+                "history": self._conversation_snapshot(limit=200),
+                "approvals": self._approval_snapshot(),
+                "settings": self._settings_snapshot(),
+            }
         if action == "snapshot":
             rows = self.snapshot(force=True)
             return {
@@ -931,12 +887,8 @@ class VoiceUiBridge:
             if not isinstance(result, dict):
                 result = {"ok": bool(result)}
             if result.get("ok"):
-                if result.get("new_session") and self._local_web is not None:
-                    try:
-                        self._local_web.stop()
-                    except Exception:  # noqa: BLE001 - 设置切换后尽力释放旧网页服务
-                        pass
                 if result.get("new_session"):
+                    self._clear_chat_state()
                     self._refresh_integrations()
                 self.snapshot(force=True)
             return result
@@ -944,13 +896,22 @@ class VoiceUiBridge:
         if action in {"ask", "send_exchange", "exchange", "steer", "brain_steer"}:
             return self._hub_ask(payload)
 
-        if action in {"start_local_web", "stop_local_web", "toggle_local_web", "open_local_web"}:
-            result = self._local_web_command(action)
-            self.snapshot(force=True)
-            return result
-
         if action == "open_cloud_web":
             return self._open_cloud_web()
+
+        if action in {"reset_session", "new_conversation", "new_session"}:
+            with self._state_lock:
+                hub = self._hub
+            resetter = getattr(hub, "reset_session", None)
+            if not callable(resetter):
+                return {"ok": False, "error": "HUB_UNAVAILABLE", "message": "Hub 大脑没有启动"}
+            result = resetter()
+            payload_result = dict(result) if isinstance(result, dict) else {"ok": bool(result)}
+            if payload_result.setdefault("ok", True):
+                self._clear_chat_state()
+                payload_result["history"] = self._conversation_snapshot()
+            self.snapshot(force=True)
+            return payload_result
 
         if action == "stop_brain":
             with self._state_lock:
@@ -994,7 +955,7 @@ class VoiceUiBridge:
             with self._state_lock:
                 cfg = self._service_config or getattr(self._hub, "cfg", None)
             if getattr(cfg, "cloud_url", "") and getattr(cfg, "cloud_token", ""):
-                cloud_sync = self._sync_cloud_delete(cfg, conversation_id)
+                cloud_sync = sync_delete_background(cfg, conversation_id)
             self.snapshot(force=True)
             return {
                 "ok": True,
@@ -1116,6 +1077,10 @@ class VoiceUiBridge:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Electron 的 JSONL 管道固定收发 UTF-8，与 Windows 本地代码页无关。
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="say-pilot 跨平台桌面 UI 桥接进程")
     parser.add_argument("--interval", type=float, default=0.2, help="状态轮询间隔秒数")
     args = parser.parse_args(argv)

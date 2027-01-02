@@ -2,9 +2,9 @@
 
 子命令：
 
-* ``widget``（默认）—— 悬浮窗语音入口，同时托管已配置的网页与 Telegram 入口。
-* ``serve``  —— 启动网页与 Telegram 服务（阻塞运行）。
-* ``web`` / ``telegram`` —— 单独启动某一个入口。
+* ``widget``（默认）—— 悬浮窗语音入口，同时连接云端或 Telegram。
+* ``serve``  —— 启动云端中继或 Telegram 服务（阻塞运行）。
+* ``telegram`` —— 只启动 Telegram 长轮询。
 * ``ask``    —— 文本 / WAV / 标准输入交给大脑处理。
 * ``listen`` —— 连续语音监听（或 ``--file x.wav`` 单次处理）。
 * ``check``  —— 检查配置、CLI、语音与入口是否就绪（不显示密钥）。
@@ -48,14 +48,6 @@ def _load_cfg(args: argparse.Namespace) -> HubConfig:
     )
 
 
-def _start_web(cfg: HubConfig, hub: HubBrain, *, host: str | None, port: int | None):
-    from .web import HubWebServer
-
-    server = HubWebServer(hub, cfg, host=host, port=port)
-    server.start()
-    return server
-
-
 def _start_telegram(cfg: HubConfig, hub: HubBrain):
     from .telegram import TelegramBot
 
@@ -76,69 +68,57 @@ def _start_cloud(cfg: HubConfig, hub: HubBrain):
     return relay
 
 
-def _serve_loop(
-    args: argparse.Namespace,
-    *,
-    allow_web: bool,
-    allow_telegram: bool,
-) -> dict[str, Any]:
+def _start_service(
+    cfg: HubConfig, hub: HubBrain, args: argparse.Namespace,
+) -> tuple[str, Any, list[dict[str, str]]]:
+    """云端通过 webhook 接收 Telegram 消息，避免同时开启本机长轮询。"""
+    if args.command != "telegram" and _cloud_ready(cfg):
+        name, start = "cloud", _start_cloud
+    elif not args.no_telegram and cfg.telegram_token:
+        name, start = "telegram", _start_telegram
+    else:
+        return "", None, []
+    try:
+        return name, start(cfg, hub), []
+    except Exception as exc:  # noqa: BLE001 - 服务不可用时悬浮窗仍可单独运行
+        return "", None, [{"service": name, "error": type(exc).__name__, "message": str(exc)}]
+
+
+def _stop_service(name: str, server: Any) -> None:
+    if server is None:
+        return
+    try:
+        server.stop()
+        if name == "telegram":
+            server.wait(2.0)
+    except Exception:  # noqa: BLE001 - 退出时尽力关闭进程内服务
+        pass
+
+
+def command_serve(args: argparse.Namespace) -> dict[str, Any]:
     cfg = _load_cfg(args)
-    hub = HubBrain(cfg)
-    host = getattr(args, "host", None)
-    port = getattr(args, "port", None)
-    servers: list[tuple[str, Any]] = []
-    errors: list[dict[str, str]] = []
-    web_url = ""
-    use_cloud = args.command == "serve" and _cloud_ready(cfg)
-    if use_cloud:
-        try:
-            relay = _start_cloud(cfg, hub)
-            servers.append(("cloud", relay))
-            web_url = cfg.cloud_url
-        except Exception as exc:  # noqa: BLE001
-            errors.append({
-                "service": "cloud",
-                "error": type(exc).__name__,
-                "message": str(exc),
-            })
-    elif allow_web and cfg.web_users:
-        try:
-            web = _start_web(cfg, hub, host=host, port=port)
-            servers.append(("web", web))
-            web_url = web.url
-        except (OSError, ConfigError) as exc:
-            errors.append({"service": "web", "error": type(exc).__name__, "message": str(exc)})
-    if not use_cloud and allow_telegram and cfg.telegram_token:
-        try:
-            bot = _start_telegram(cfg, hub)
-            servers.append(("telegram", bot))
-        except ConfigError as exc:
-            errors.append({
-                "service": "telegram",
-                "error": type(exc).__name__,
-                "message": str(exc),
-            })
-    if not servers:
-        out: dict[str, Any] = {
+    name, server, errors = _start_service(cfg, HubBrain(cfg), args)
+    if server is None:
+        hint = "在 say-pilot.conf 里配置 SAY_PILOT_HUB_CLOUD_URL 和 SAY_PILOT_HUB_CLOUD_TOKEN。"
+        if args.command == "telegram":
+            hint = "在 say-pilot.conf 里配置 SAY_PILOT_HUB_TELEGRAM_TOKEN 和 SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS。"
+        elif not args.no_telegram:
+            hint += "也可以单独配置 Telegram。"
+        return {
             "ok": False,
             "error": "NOTHING_TO_SERVE",
-            "message": "网页与 Telegram 都没有可用的配置",
-            "hint": (
-                "在 say-pilot.conf 里配置 SAY_PILOT_HUB_CLOUD_URL + "
-                "SAY_PILOT_HUB_CLOUD_TOKEN（Cloudflare Worker），或配置本地调试入口 "
-                "SAY_PILOT_HUB_WEB_USERS / SAY_PILOT_HUB_TELEGRAM_TOKEN"
-            ),
+            "message": "没有可用的服务",
+            "hint": hint,
             "services": errors,
         }
-        return out
-    summary: dict[str, Any] = {
+    summary = {
         "ok": True,
         "mode": "serve",
         "agent": cfg.agent,
         "project": str(cfg.project),
-        "web": web_url or None,
-        "cloud": any(name == "cloud" for name, _ in servers),
-        "telegram": any(name == "telegram" for name, _ in servers),
+        "web": cfg.cloud_url if name == "cloud" else None,
+        "cloud": name == "cloud",
+        "telegram": name == "telegram",
         "services": errors,
     }
     _print_json(summary)
@@ -149,67 +129,19 @@ def _serve_loop(
     except KeyboardInterrupt:
         pass
     finally:
-        for name, server in servers:
-            try:
-                server.stop()
-                if name == "telegram":
-                    server.wait(2.0)
-            except Exception:  # noqa: BLE001
-                pass
+        _stop_service(name, server)
     return {"ok": True, "mode": "serve", "stopped": True}
-
-
-def command_serve(args: argparse.Namespace) -> dict[str, Any]:
-    return _serve_loop(
-        args,
-        allow_web=not args.no_web,
-        allow_telegram=not args.no_telegram,
-    )
 
 
 def command_widget(args: argparse.Namespace) -> dict[str, Any]:
     import webbrowser
 
-    from .local_web import LocalWebService
     from .widget import HubWidget
 
     cfg = _load_cfg(args)
     hub = HubBrain(cfg)
-    servers: list[tuple[str, Any]] = []
-    errors: list[dict[str, str]] = []
-    web_url = ""
-    use_cloud = _cloud_ready(cfg)
-    local_web = None if args.no_web else LocalWebService(hub)
-    if use_cloud:
-        try:
-            relay = _start_cloud(cfg, hub)
-            servers.append(("cloud", relay))
-            web_url = cfg.cloud_url
-        except Exception as exc:  # noqa: BLE001
-            errors.append({
-                "service": "cloud",
-                "error": type(exc).__name__,
-                "message": str(exc),
-            })
-    if local_web is not None and not use_cloud and local_web.configured:
-        try:
-            web_url = local_web.start()
-        except (OSError, ConfigError) as exc:
-            errors.append({"service": "web", "error": type(exc).__name__, "message": str(exc)})
-    if not use_cloud and not args.no_telegram and cfg.telegram_token:
-        try:
-            bot = _start_telegram(cfg, hub)
-            servers.append(("telegram", bot))
-        except ConfigError as exc:
-            errors.append({
-                "service": "telegram",
-                "error": type(exc).__name__,
-                "message": str(exc),
-            })
-    cloud_web_url = web_url if use_cloud else ""
-    on_open_web = (
-        (lambda: webbrowser.open(cloud_web_url)) if cloud_web_url else None
-    )
+    name, server, errors = _start_service(cfg, hub, args)
+    web_url = cfg.cloud_url if name == "cloud" else None
     try:
         widget = HubWidget(
             hub,
@@ -217,32 +149,19 @@ def command_widget(args: argparse.Namespace) -> dict[str, Any]:
             device=_parse_device(args.device),
             language=args.language,
             speak_reply=args.speak,
-            on_open_web=on_open_web,
+            on_open_web=(lambda: webbrowser.open(web_url)) if web_url else None,
             open_web_label="云端网页",
-            local_web=local_web,
         )
         widget.run()
     finally:
-        if local_web is not None:
-            try:
-                local_web.stop()
-            except Exception:  # noqa: BLE001 - 退出时尽力释放监听端口
-                pass
-        for name, server in servers:
-            try:
-                server.stop()
-                if name == "telegram":
-                    server.wait(2.0)
-            except Exception:  # noqa: BLE001
-                pass
+        _stop_service(name, server)
     return {
         "ok": True,
         "mode": "widget",
         "agent": cfg.agent,
         "project": str(cfg.project),
-        "web": web_url or None,
-        "local_web": bool(local_web and local_web.running),
-        "cloud": any(name == "cloud" for name, _ in servers),
+        "web": web_url,
+        "cloud": name == "cloud",
         "services": errors,
     }
 
@@ -355,7 +274,6 @@ def command_check(args: argparse.Namespace) -> dict[str, Any]:
             "max_concurrent": cfg.max_concurrent,
             "items": active.get("tasks", []),
         },
-        "web": {"configured": bool(cfg.web_users), "host": cfg.web_host, "port": cfg.web_port},
         "cloud": {
             "configured": bool(cfg.cloud_url and cfg.cloud_token),
             "url": cfg.cloud_url or None,
@@ -400,31 +318,21 @@ def _build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--agent", help="覆盖默认大脑 agent（codex / claude）")
         cmd.add_argument("--project", help="覆盖默认项目名或目录")
 
-    widget = sub.add_parser("widget", help="打开悬浮窗语音入口（同时托管已配置的网页与 Telegram）")
+    widget = sub.add_parser("widget", help="打开悬浮窗语音入口（同时连接云端或 Telegram）")
     add_target(widget)
     widget.add_argument("--seconds", type=float, default=30.0, help="单句最长监听秒数")
     widget.add_argument("--language", help="转写语言，如 zh / en")
     widget.add_argument("--device", help="输入设备序号或名称")
     widget.add_argument("--speak", action=argparse.BooleanOptionalAction, default=True, help="朗读大脑回复")
-    widget.add_argument("--no-web", action="store_true", help="不启动网页入口")
-    widget.add_argument("--no-telegram", action="store_true", help="不启动 Telegram 入口")
+    widget.add_argument("--no-telegram", action="store_true", help="不启动 Telegram 长轮询")
 
-    serve = sub.add_parser("serve", help="启动网页与 Telegram 入口（阻塞运行）")
+    serve = sub.add_parser("serve", help="启动云端中继或 Telegram 长轮询（阻塞运行）")
     add_target(serve)
-    serve.add_argument("--host", help="网页监听地址（默认取配置）")
-    serve.add_argument("--port", type=int, help="网页监听端口（默认取配置）")
-    serve.add_argument("--no-web", action="store_true", help="不启动网页入口")
-    serve.add_argument("--no-telegram", action="store_true", help="不启动 Telegram 入口")
+    serve.add_argument("--no-telegram", action="store_true", help="不启动 Telegram 长轮询")
 
-    web = sub.add_parser("web", help="只启动网页入口")
-    add_target(web)
-    web.add_argument("--host", help="网页监听地址（默认取配置）")
-    web.add_argument("--port", type=int, help="网页监听端口（默认取配置）")
-    web.set_defaults(no_web=False, no_telegram=True)
-
-    telegram = sub.add_parser("telegram", help="只启动 Telegram 入口")
+    telegram = sub.add_parser("telegram", help="只启动 Telegram 长轮询")
     add_target(telegram)
-    telegram.set_defaults(no_web=True, no_telegram=False)
+    telegram.set_defaults(no_telegram=False)
 
     ask = sub.add_parser("ask", help="把文本、WAV 或标准输入交给大脑处理")
     add_target(ask)
@@ -490,10 +398,8 @@ def main(argv: list[str] | None = None) -> int:
         raw = ["widget", *raw]
     args = _build_parser().parse_args(raw)
     try:
-        if args.command == "serve":
+        if args.command in ("serve", "telegram"):
             out: Any = command_serve(args)
-        elif args.command == "web" or args.command == "telegram":
-            out = command_serve(args)
         elif args.command == "widget":
             out = command_widget(args)
         elif args.command == "ask":

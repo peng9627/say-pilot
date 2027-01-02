@@ -12,6 +12,7 @@ const MAX_HISTORY_MESSAGES = 30;
 const UPLOAD_TTL_SECONDS = 60 * 60;
 const MAX_UPLOAD_RECORDS = 500;
 import { publicMetadata, validateAttachments } from "./attachments.js";
+import { sendTelegramMessage } from "./telegram.js";
 const ONLINE_WINDOW_SECONDS = 45;
 const MAX_ACTIVITY_ITEMS = 60;
 const SOURCES = new Set(["desktop", "web", "telegram", "cli"]);
@@ -71,7 +72,6 @@ function parseApprovals(source) {
       decision: "",
       decided_by: "",
       decided_at: 0,
-      delivered: false,
       notified: false,
     });
     if (out.length >= 20) break;
@@ -361,7 +361,7 @@ export class HubCenterDurableObject {
 
   _resolveHostId(meta, body = {}) {
     const owner = this._normalizeWebOwner(body.web_user);
-    const explicit = this._normalizeHostId(body.host_id || body.host || "");
+    const explicit = String(body.host_id || body.host || "").trim();
     if (explicit) {
       const host = this._findHost(meta, explicit);
       return host && this._hostAllowed(host, owner) ? explicit : "";
@@ -382,7 +382,8 @@ export class HubCenterDurableObject {
     return this._hosts(meta).find((host) => this._hostAllowed(host, owner))?.id || "";
   }
 
-  _noHostMessage(meta) {
+  _noHostMessage(meta, source = "telegram") {
+    if (source !== "telegram") return "请重新选择可用的电脑。";
     return (meta.hosts || []).length
       ? "还没有选择电脑，请先发送 /hosts 选择。"
       : "没有可用电脑，请先启动本机 App，再发送 /hosts 查看。";
@@ -646,6 +647,19 @@ export class HubCenterDurableObject {
     await this.storage.put(jobKey(result.id), result);
   }
 
+  _resetConversation(meta, hostId, previousId) {
+    if (!validId(previousId)) return;
+    if (meta.active_by_host[hostId] === previousId) meta.active_by_host[hostId] = "";
+    // 迟到的历史快照、任务回执和离线问答可以补全历史，但不能重新激活旧会话。
+    const key = hostId + ":" + previousId;
+    const closed = meta.closed_conversations || [];
+    if (!closed.includes(key)) meta.closed_conversations = [...closed, key].slice(-MAX_CONVERSATIONS);
+  }
+
+  _activateConversation(meta, hostId, id) {
+    if (!meta.closed_conversations?.includes(hostId + ":" + id)) meta.active_by_host[hostId] = id;
+  }
+
   async _appendExchange(meta, hostId, conversationId, source, userText, answer, error, atUser, atReply, attachments = [], activities = [], inputs = [], owner = "") {
     const webOwner = this._normalizeWebOwner(owner);
     if (Array.isArray(inputs) && inputs.length > 0) {
@@ -758,7 +772,7 @@ export class HubCenterDurableObject {
     const index = meta.conversations.findIndex((item) => item.id === id);
     if (index >= 0) meta.conversations[index] = summary;
     else meta.conversations.push(summary);
-    meta.active_by_host[record.host_id] = id;
+    this._activateConversation(meta, record.host_id, id);
     this._pruneMeta(meta);
     return id;
   }
@@ -891,20 +905,13 @@ export class HubCenterDurableObject {
       if (body.web_user && hostId && !this._claimHost(meta, hostId, body.web_user)) {
         return { ok: false, error: "NO_HOST_SELECTED", message: "没有权限操作这台电脑。" };
       }
-      if (!hostId && source === "telegram") {
-        return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
-      }
-      if (hostId) meta.active_by_host[hostId] = "";
-      if (!hostId && meta.hosts.length > 1) {
-        return { ok: false, error: "NO_HOST_SELECTED", message: "请先选择电脑。" };
-      }
-      await this._compactJobIndex(meta);
-      if (meta.jobs.length >= MAX_JOBS) {
-        return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
+      if (!hostId) {
+        return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta, source) };
       }
       const job = await this._enqueue(meta, "reset", {
         source,
         host_id: hostId,
+        reset_conversation_id: meta.active_by_host[hostId] || "",
         owner: this._normalizeWebOwner(body.web_user),
         telegram: body.telegram && typeof body.telegram === "object" ? body.telegram : null,
       });
@@ -938,8 +945,8 @@ export class HubCenterDurableObject {
           host_name: host ? host.name : "",
         };
       }
-      if (source === "telegram" && !hostId) {
-        return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta) };
+      if (!hostId) {
+        return { ok: false, error: "NO_HOST_SELECTED", message: this._noHostMessage(meta, source) };
       }
       if (updateId) meta.telegram_updates.push(updateId);
       const job = await this._enqueue(meta, "ask", {
@@ -1045,6 +1052,10 @@ export class HubCenterDurableObject {
       if ((meta.hosts || []).length === 1) {
         await this._assignHostToUnowned(meta, host.id);
       }
+      // 仅带明确重置标记的空会话可清空指针。旧客户端、初次连接和读取失败也会发空 ID。
+      if (!incoming.conversation_id && body.agent?.host_id) {
+        this._resetConversation(meta, host.id, body.agent.reset_conversation_id);
+      }
       const held = new Set(Array.isArray(incoming.held_job_ids) ? incoming.held_job_ids : []);
       let selected = null;
       for (const id of meta.jobs) {
@@ -1083,7 +1094,6 @@ export class HubCenterDurableObject {
         decision: old && old.decision ? old.decision : "",
         decided_by: old && old.decided_by ? old.decided_by : "",
         decided_at: old ? Number(old.decided_at || 0) : 0,
-        delivered: old ? !!old.delivered : false,
         notified: old ? !!old.notified : false,
       };
       merged.push(entry);
@@ -1104,9 +1114,9 @@ export class HubCenterDurableObject {
       }
     }
     for (const entry of merged) {
-      if (entry.decision && !entry.delivered) {
+      // 本机仍报告待审批时，上一条轮询响应可能在途中丢失。本机按审批 ID 去重。
+      if (entry.decision) {
         decisions.push({ id: entry.id, decision: entry.decision, by: entry.decided_by || "cloud" });
-        entry.delivered = true;
       }
     }
     host.approvals = merged;
@@ -1200,7 +1210,6 @@ export class HubCenterDurableObject {
       entry.decision = decision;
       entry.decided_by = String(body.by || "cloud").slice(0, 40);
       entry.decided_at = nowSeconds();
-      entry.delivered = false;
       return { ok: true, id: approvalId, decision, by: entry.decided_by, host_id: host.id };
     });
   }
@@ -1241,7 +1250,7 @@ export class HubCenterDurableObject {
             chatId: String(job.telegram.chat_id),
             messageId: Number(job.telegram.message_id),
             text: "大脑思考中…\n\n" + job.progress.text,
-            edit: true,
+            progress: true,
           });
         }
         return { ok: true, progress: true, job_id: jobId };
@@ -1263,7 +1272,6 @@ export class HubCenterDurableObject {
               chatId: String(job.telegram.chat_id),
               messageId: Number(job.telegram.message_id),
               text,
-              edit: true,
             });
           } else {
             send(job.telegram.chat_id, text);
@@ -1272,15 +1280,6 @@ export class HubCenterDurableObject {
         return { ok: true, steered: true, result: job.result };
       }
       const finished = nowSeconds();
-      if (job.kind === "reset") {
-        job.status = "done";
-        job.finished_at = finished;
-        job.result = { ok: true };
-        await this._putJob(job);
-        meta.jobs = meta.jobs.filter((id) => id !== jobId);
-        if (job.telegram && job.telegram.chat_id) send(job.telegram.chat_id, "已开启新对话。");
-        return { ok: true, result: job.result };
-      }
       if (job.kind === "stop") {
         const ok = body.ok !== false;
         const result = {
@@ -1303,7 +1302,6 @@ export class HubCenterDurableObject {
               chatId: String(job.telegram.chat_id),
               messageId: Number(job.telegram.message_id),
               text: result.message,
-              edit: true,
             });
           } else {
             send(job.telegram.chat_id, result.message);
@@ -1311,9 +1309,9 @@ export class HubCenterDurableObject {
         }
         return { ok: true, result };
       }
-      if (job.kind === "settings" || job.kind === "delete") {
+      if (job.kind === "settings" || job.kind === "delete" || job.kind === "reset") {
         const ok = body.ok !== false;
-        const fallback = job.kind === "delete" ? "会话已删除。" : "设置已更新。";
+        const fallback = { delete: "会话已删除。", settings: "设置已更新。", reset: "已开启新对话。" }[job.kind];
         const detail = clampText(body.message, 1000);
         const error = ok ? "" : clampText(body.error || detail || "操作失败", 1000);
         const result = {
@@ -1325,7 +1323,10 @@ export class HubCenterDurableObject {
           ...(job.kind === "settings" && ok && body.new_session === true ? { new_session: true } : {}),
         };
         const jobHostId = this._normalizeHostId(job.host_id || "");
-        if (job.kind === "settings" && ok && body.new_session === true && jobHostId) {
+        if (ok && jobHostId && job.kind === "reset") {
+          const previousId = body.reset_conversation_id || (job.reset_conversation_id ?? meta.active_by_host[jobHostId]);
+          this._resetConversation(meta, jobHostId, previousId);
+        } else if (ok && jobHostId && job.kind === "settings" && body.new_session === true) {
           meta.active_by_host[jobHostId] = "";
         }
         job.status = "done";
@@ -1395,6 +1396,7 @@ export class HubCenterDurableObject {
       job.result = result;
       await this._putJob(job);
       meta.jobs = meta.jobs.filter((id) => id !== jobId);
+      if (meta.deleted_ids.includes(conversationId)) return { ok: true, result };
       if (job.telegram && job.telegram.chat_id) {
         const text = ok ? answer : "处理失败：" + error;
         if (job.telegram.message_id) {
@@ -1402,7 +1404,6 @@ export class HubCenterDurableObject {
             chatId: String(job.telegram.chat_id),
             messageId: Number(job.telegram.message_id),
             text,
-            edit: true,
           });
         } else {
           send(job.telegram.chat_id, text);
@@ -1458,7 +1459,7 @@ export class HubCenterDurableObject {
         body.inputs,
       );
       const broadcast =
-        normalizedSource === "telegram"
+        normalizedSource === "telegram" || meta.deleted_ids.includes(conversationId)
           ? ""
           : exchangeBroadcastText(meta, hostId, normalizedSource, text, answer, error);
       return {
@@ -1526,10 +1527,10 @@ export class HubCenterDurableObject {
       }
       this._pruneMeta(meta);
       const activeId = String(body.active_id || "");
-      if (validId(activeId)) {
+      if (validId(activeId) && !meta.deleted_ids.includes(activeId)) {
         const activeStored = await this.storage.get(convKey(activeId));
         const activeHost = activeStored && typeof activeStored === "object" ? String(activeStored.host_id || "") : "";
-        if (!activeHost || activeHost === hostId) meta.active_by_host[hostId] = activeId;
+        if (activeStored && (!activeHost || activeHost === hostId)) this._activateConversation(meta, hostId, activeId);
       }
       return { ok: true, imported, host_id: hostId, active_id: meta.active_by_host[hostId] || "" };
     });
@@ -1541,7 +1542,9 @@ export class HubCenterDurableObject {
     return this._mutate(async (meta) => {
       const stored = await this.storage.get(convKey(id));
       const summary = meta.conversations.find((item) => item && item.id === id);
-      if ((!stored || typeof stored !== "object") && !summary) {
+      const origin = String(body.origin || "").trim().toLowerCase();
+      // 本机删除可能比离线问答更早送达。即使还没有记录也必须保留删除标记。
+      if (!stored && !summary && origin !== "host") {
         return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
       }
       const webOwner = this._normalizeWebOwner(body.web_user);
@@ -1569,7 +1572,6 @@ export class HubCenterDurableObject {
       if (webOwner && hostId && !this._claimHost(meta, hostId, webOwner)) {
         return { ok: false, error: "NOT_FOUND", message: "没有找到这个会话" };
       }
-      const origin = String(body.origin || "").trim().toLowerCase();
       await this._compactJobIndex(meta);
       if (hostId && origin !== "host" && meta.jobs.length >= MAX_JOBS) {
         return { ok: false, error: "QUEUE_FULL", message: "任务队列已满，请稍后重试。" };
@@ -1724,11 +1726,7 @@ export class HubCenterDurableObject {
     const task = (async () => {
       for (const item of sends) {
         if (!item || !item.chatId || !item.text) continue;
-        if (item.edit && item.messageId) {
-          await this._editTelegram(item.chatId, item.messageId, item.text);
-        } else {
-          await this._sendTelegram(item.chatId, item.text, item.replyMarkup);
-        }
+        await sendTelegramMessage(this.env, item.chatId, item.text, item);
       }
     })();
     if (this.state && typeof this.state.waitUntil === "function") {
@@ -1738,43 +1736,5 @@ export class HubCenterDurableObject {
       } catch {}
     }
     await task;
-  }
-
-
-  async _sendTelegram(chatId, text, replyMarkup) {
-    const token = this.env.TELEGRAM_BOT_TOKEN || "";
-    if (!token || !chatId || !text) return;
-    const value = String(text);
-    for (let offset = 0; offset < value.length; offset += 3900) {
-      const chunk = value.slice(offset, offset + 3900);
-      const payload = { chat_id: chatId, text: chunk, disable_web_page_preview: true };
-      if (replyMarkup && offset === 0) payload.reply_markup = replyMarkup;
-      try {
-        await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-      } catch {
-        return;
-      }
-    }
-  }
-
-  async _editTelegram(chatId, messageId, text) {
-    const token = this.env.TELEGRAM_BOT_TOKEN || "";
-    if (!token || !chatId || !messageId || !text) return;
-    try {
-      await fetch("https://api.telegram.org/bot" + token + "/editMessageText", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          chat_id: chatId,
-          message_id: messageId,
-          text: String(text).slice(0, 3900),
-          disable_web_page_preview: true,
-        }),
-      });
-    } catch {}
   }
 }

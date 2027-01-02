@@ -2,6 +2,9 @@
   "name": "say-pilot-hub",
   "main": "src/index.js",
   "compatibility_date": "2026-08-01",
+  "rules": [
+    { "type": "Text", "globs": ["**/desktop-ui/chat/*.html", "**/desktop-ui/chat/*.css", "**/desktop-ui/chat/*.js"], "fallthrough": true }
+  ],
   "routes": [
     {
       "pattern": "say-pilot.883848.xyz",

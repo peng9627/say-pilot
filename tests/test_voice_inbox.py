@@ -48,6 +48,24 @@ def test_voice_next_consumes_each_transcript_once_and_reports_pause():
     assert out["listening"] is False
 
 
+def test_inbox_rotates_only_between_sessions(monkeypatch):
+    cu = SayPilot()
+    inbox.append_session_start("first")
+    inbox.append_transcript("first", "第一句")
+    assert cu.voice_next(wait_seconds=0)["transcript"] == "第一句"
+
+    monkeypatch.setattr(inbox, "_MAX_INBOX_BYTES", 1)
+    inbox.append_transcript("first", "第二句")
+    inbox.append_session_paused("first")
+    assert cu.voice_next(wait_seconds=0)["transcript"] == "第二句"
+    assert cu.voice_next(wait_seconds=0)["error"] == "PAUSED"
+
+    inbox.append_session_start("second")
+    inbox.append_transcript("second", "新会话")
+    assert [event["session"] for event in inbox.read_events()] == ["second", "second"]
+    assert cu.voice_next(wait_seconds=0)["transcript"] == "新会话"
+
+
 def test_voice_next_pause_invalidates_the_current_task():
     cu = SayPilot(session_key="alpha")
     task = cu.begin_task("保存")

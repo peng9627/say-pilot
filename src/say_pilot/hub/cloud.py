@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,8 @@ _PROGRESS_FLUSH_INTERVAL = 2.0
 _PROGRESS_TEXT_LIMIT = 20000
 _PROGRESS_PENDING_LIMIT = 20000
 _MAX_CLOUD_RESPONSE_BYTES = 8 * 1024 * 1024
+# 附件响应包含 base64 编码后的文件和少量 JSON 元数据。
+_MAX_ATTACHMENT_RESPONSE_BYTES = 4 * ((attachment_store.MAX_ATTACHMENT_BYTES + 2) // 3) + 16 * 1024
 
 
 class CloudClient:
@@ -36,6 +39,7 @@ class CloudClient:
     def post(self, path: str, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         if not self.base_url or not self.token:
             return {"ok": False, "error": "CLOUD_NOT_CONFIGURED"}
+        limit = _MAX_ATTACHMENT_RESPONSE_BYTES if path == "/agent/attachment" else _MAX_CLOUD_RESPONSE_BYTES
         request = urllib.request.Request(
             self.base_url + path,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -49,22 +53,22 @@ class CloudClient:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout if timeout is None else timeout) as response:
                 declared_length = int(response.headers.get("Content-Length") or 0)
-                if declared_length > _MAX_CLOUD_RESPONSE_BYTES:
+                if declared_length > limit:
                     return {"ok": False, "error": "CLOUD_RESPONSE_TOO_LARGE"}
                 chunks: list[bytes] = []
                 total = 0
                 while True:
-                    chunk = response.read(min(64 * 1024, _MAX_CLOUD_RESPONSE_BYTES - total + 1))
+                    chunk = response.read(min(64 * 1024, limit - total + 1))
                     if not chunk:
                         break
                     total += len(chunk)
-                    if total > _MAX_CLOUD_RESPONSE_BYTES:
+                    if total > limit:
                         return {"ok": False, "error": "CLOUD_RESPONSE_TOO_LARGE"}
                     chunks.append(chunk)
                 raw = b"".join(chunks).decode("utf-8", errors="replace")
             data = json.loads(raw)
             return data if isinstance(data, dict) else {"ok": False, "error": "CLOUD_BAD_RESPONSE"}
-        except (OSError, ValueError, urllib.error.URLError) as exc:
+        except (OSError, ValueError, HTTPException, urllib.error.URLError) as exc:
             return {"ok": False, "error": type(exc).__name__, "message": str(exc)}
 
     def poll(self, status: dict[str, Any]) -> dict[str, Any]:
@@ -228,6 +232,25 @@ def sync_delete(
     return result
 
 
+def sync_delete_background(cfg: HubConfig, conversation_id: str) -> dict[str, Any]:
+    """本地删除不等待慢连接，失败的云端删除由 sync_delete 加入重试队列。"""
+    result: dict[str, Any] = {}
+
+    def worker() -> None:
+        nonlocal result
+        try:
+            result = sync_delete(cfg, conversation_id, host_id=str(getattr(cfg, "host_id", "") or ""))
+        except Exception as exc:  # noqa: BLE001 - 本地记录已删除，单独报告同步失败
+            result = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+
+    thread = threading.Thread(target=worker, name="say-pilot-cloud-delete", daemon=True)
+    thread.start()
+    thread.join(timeout=0.1)
+    if thread.is_alive():
+        return {"ok": True, "pending": True, "message": "云端删除将在后台同步"}
+    return result or {"ok": False, "error": "CLOUD_DELETE_FAILED"}
+
+
 def drain_pending_deletes(cfg: HubConfig) -> bool:
     if not (cfg.cloud_url and cfg.cloud_token):
         return False
@@ -340,9 +363,6 @@ class CloudRelay:
         self._last_outbox_attempt = 0.0
         self._last_delete_attempt = 0.0
         self._projects_cache: tuple[str, float, list[str]] | None = None
-        add_listener = getattr(self.hub, "add_listener", None)
-        if callable(add_listener):
-            add_listener(self._on_hub_event)
 
     def _on_hub_event(self, event: dict[str, Any]) -> None:
         event_type = str(event.get("type") or "")
@@ -477,6 +497,9 @@ class CloudRelay:
         if self._thread and self._thread.is_alive():
             return self._thread
         self._stop.clear()
+        add_listener = getattr(self.hub, "add_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_hub_event)
         with self._progress_condition:
             self._pending_progress.clear()
             self._progress_running = True
@@ -492,6 +515,9 @@ class CloudRelay:
 
     def stop(self) -> None:
         self._stop.set()
+        remove_listener = getattr(self.hub, "remove_listener", None)
+        if callable(remove_listener):
+            remove_listener(self._on_hub_event)
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         with self._progress_condition:
@@ -530,6 +556,7 @@ class CloudRelay:
             state.get("agent") == cfg.agent
             and state.get("project") == str(cfg.project)
         )
+        reset_id = state.get("reset_conversation_id") if matches_session and not state.get("conversation_id") else ""
         return {
             "host_id": cfg.host_id,
             "host_name": cfg.host_name,
@@ -543,6 +570,7 @@ class CloudRelay:
             "held_job_ids": self._held_job_ids(),
             "approvals": approvals.pending_payload(cfg.state_dir),
             "conversation_id": str(state.get("conversation_id") or "") if matches_session else "",
+            **({"reset_conversation_id": reset_id} if reset_id else {}),
         }
 
     def _worker_alive(self) -> bool:
@@ -608,12 +636,8 @@ class CloudRelay:
             return
         self._last_import_attempt = time.monotonic()
         cfg = self._hub_cfg()
-        snapshot = conversations.list_conversations(cfg.state_dir, limit=50)
-        items: list[dict[str, Any]] = []
-        for summary in snapshot.get("conversations", []):
-            conversation = conversations.get_conversation(cfg.state_dir, str(summary.get("id") or ""))
-            if conversation:
-                items.append(conversation)
+        snapshot = conversations.conversation_batch(cfg.state_dir, limit=50)
+        items = snapshot["conversations"]
         if not items:
             self._imported = True
             return
@@ -701,8 +725,14 @@ class CloudRelay:
         kind = str(job.get("kind") or "")
         if kind == "reset":
             try:
-                self.hub.reset_session()
-                self._send_job_result(job_id, {"job_id": job_id, "ok": True, "message": "已开启新对话。"})
+                reset = self.hub.reset_session()
+                payload = {"job_id": job_id, "ok": True, "message": "已开启新对话。"}
+                if isinstance(reset, dict) and reset.get("ok") is False:
+                    payload.update(ok=False, error=reset.get("error") or "RESET_FAILED",
+                                   message=reset.get("message") or "无法开启新对话。")
+                elif isinstance(reset, dict) and "reset_conversation_id" in reset:
+                    payload["reset_conversation_id"] = reset["reset_conversation_id"]
+                self._send_job_result(job_id, payload)
             except Exception as exc:  # noqa: BLE001
                 self._send_job_result(job_id, {"job_id": job_id, "ok": False, "error": type(exc).__name__, "message": str(exc)})
             return
@@ -923,6 +953,9 @@ class CloudRelay:
                 self._drain_deletes()
                 self._import_once()
                 response = self.client.poll(self._status())
+                # 切换项目后旧连接可能才返回，不再向新项目投递旧任务或审批。
+                if self._stop.is_set():
+                    break
                 if not response.get("ok"):
                     self._stop.wait(2.0)
                     continue
@@ -956,5 +989,6 @@ __all__ = [
     "OUTBOX_LIMIT",
     "drain_pending_deletes",
     "sync_delete",
+    "sync_delete_background",
     "sync_exchange",
 ]

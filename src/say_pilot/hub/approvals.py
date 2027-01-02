@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .state import now, read_json, write_json
 
@@ -253,12 +253,15 @@ def wait_for_decision(
     timeout: float,
     *,
     deadline: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> str:
     """阻塞等待审批决定，返回 accept / decline / timeout / withdrawn。"""
     limit = time.monotonic() + max(float(timeout or 0.0), 0.0)
     if deadline is not None:
         limit = min(limit, float(deadline))
     while True:
+        if cancelled is not None and cancelled():
+            return "withdrawn"
         decision = get_decision(state_dir, approval_id)
         if decision:
             value = normalize_decision(str(decision.get("decision") or ""))

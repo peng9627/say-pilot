@@ -1,0 +1,47 @@
+name: Project checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            cloudflare/package-lock.json
+            desktop-ui/electron/package-lock.json
+      - name: Install Python dependencies
+        run: python -m pip install -e ".[dev,voice]"
+      - name: Install Worker dependencies
+        working-directory: cloudflare
+        run: npm ci
+      - name: Install Electron dependencies
+        working-directory: desktop-ui/electron
+        run: npm ci
+      - name: Run all project checks
+        run: python scripts/check.py

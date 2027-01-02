@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>say-pilot hub</title>
+<link rel="stylesheet" href="chat.css">
+</head>
+<body>
+<header>
+  <div class="brand-block">
+    <div class="brand">say-pilot hub</div>
+    <div class="meta" id="meta">正在读取电脑状态…</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="header-controls">
+    <label class="host-picker" for="hostSelect"><span>电脑</span><select id="hostSelect" aria-label="选择电脑"><option value="">连接中…</option></select></label>
+    <span class="pill"><span class="dot offline" id="dot"></span><span id="status" role="status">连接中</span></span>
+    <button class="ghost" id="settingsOpen" type="button">设置</button>
+    <button class="ghost" id="logout" type="button">退出</button>
+  </div>
+</header>
+<div class="approvals" id="approvals" hidden></div>
+<div class="shell">
+  <aside class="sidebar" aria-label="聊天记录">
+    <div class="sidebar-head">
+      <span class="sidebar-title">聊天记录</span>
+      <button class="new-chat" id="newChat" type="button">新建会话</button>
+    </div>
+    <div class="conv-list" id="convList" role="list" aria-label="会话列表"></div>
+  </aside>
+  <div class="chat">
+    <div class="history-banner" id="historyBanner" hidden>
+      <span>正在查看历史会话（只读）</span>
+      <button class="ghost" id="backToActive" type="button">回到当前对话</button>
+    </div>
+    <main id="main"><div class="wrap" id="messages"></div><div class="wrap" id="archive" hidden></div></main>
+    <footer>
+      <div class="composer">
+        <div class="composer-row">
+          <textarea id="input" aria-label="消息" rows="3" placeholder="告诉大脑要做什么，例如：让 codex 检查 say-pilot 的测试…"></textarea>
+          <div class="composer-actions">
+            <input id="fileInput" type="file" multiple hidden>
+            <button class="ghost" type="button" id="attach">添加附件</button>
+            <button class="stop-brain" id="stopBrain" type="button" hidden>停止大脑</button>
+            <button class="ghost" id="composerNewChat" type="button">新建会话</button>
+            <button class="send" id="send" type="button">发送</button>
+          </div>
+        </div>
+        <div class="attachment-list" id="attachmentList" hidden></div>
+      </div>
+      <div class="hint">Enter 发送 · Shift+Enter 换行 · 可添加图片或文件 · 桌面、云端 Web 和 Telegram 共用当前会话</div>
+    </footer>
+  </div>
+</div>
+<dialog id="settingsDialog" aria-labelledby="settingsTitle">
+  <form class="settings-body" id="settingsForm">
+    <h2 id="settingsTitle">大脑设置</h2>
+    <p class="settings-sub" id="settingsHost">选择要修改的电脑。</p>
+    <div class="field">
+      <label for="settingAgent">大脑 agent</label>
+      <select id="settingAgent">
+        <option value="codex">Codex</option>
+        <option value="claude">Claude</option>
+      </select>
+      <span class="help">切换 agent 会按新的大脑开启对应上下文。</span>
+    </div>
+    <div class="field">
+      <label for="settingModel">模型</label>
+      <input id="settingModel" type="text" autocomplete="off" placeholder="留空使用该 agent 的默认模型">
+    </div>
+    <div class="field">
+      <label for="settingWorkspace">工作区</label>
+      <input id="settingWorkspace" type="text" autocomplete="off" placeholder="/Users/you/project" required>
+      <span class="help">填写本机可访问的目录绝对路径，也支持 ~。</span>
+    </div>
+    <div class="field">
+      <label for="settingProject">项目</label>
+      <input id="settingProject" type="text" autocomplete="off" list="projectOptions" placeholder="留空则使用工作区目录">
+      <datalist id="projectOptions"></datalist>
+    </div>
+    <div class="settings-status" id="settingsStatus" role="status"></div>
+    <div class="settings-error" id="settingsError" role="alert"></div>
+    <div class="form-actions">
+      <button class="ghost" id="settingsCancel" type="button">取消</button>
+      <button class="send" id="settingsSave" type="submit">保存并应用</button>
+    </div>
+  </form>
+</dialog>
+<script src="markdown.js"></script>
+<script src="transport.js"></script>
+<script src="events.js"></script>
+<script src="chat.js"></script>
+</body>
+</html>

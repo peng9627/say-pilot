@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from say_pilot.hub.web_ui import CHAT_HTML
 
 ROOT = Path(__file__).resolve().parents[1]
-UI_JS = ROOT / "cloudflare" / "src" / "ui.js"
+CHAT = ROOT / "desktop-ui" / "chat"
+UI_JS = ROOT / "cloudflare" / "test" / "chat-html.mjs"
 
 CASES = {
     "unordered": "结论如下：\n- 第一项\n- 第二项",
@@ -42,7 +42,7 @@ const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 const cloudflare = await import(pathToFileURL(payload.uiPath).href);
 const templates = {
   cloudflare: cloudflare.APP_HTML,
-  local: payload.localHtml,
+  desktop: payload.desktopHtml,
 };
 const outputs = {};
 const wiring = {};
@@ -57,9 +57,10 @@ for (const [name, html] of Object.entries(templates)) {
     throw new Error(name + ": invalid inline script: " + error.message);
   }
   const start = html.indexOf("function renderMarkdown(text) {");
-  const end = html.indexOf("function appendMessage(", start);
+  const end = html.indexOf("  return renderBlocks(normalized.split(newline));", start);
+  const endBrace = html.indexOf("}", end) + 1;
   if (start < 0 || end < 0) throw new Error(name + ": missing renderMarkdown or appendMessage");
-  const render = new Function(html.slice(start, end) + "; return renderMarkdown;")();
+  const render = new Function(html.slice(start, endBrace) + "; return renderMarkdown;")();
   outputs[name] = {};
   for (const [caseName, source] of Object.entries(payload.cases)) {
     outputs[name][caseName] = render(source);
@@ -79,7 +80,7 @@ for (const [name, html] of Object.entries(templates)) {
   };
 }
 for (const caseName of Object.keys(payload.cases)) {
-  if (outputs.cloudflare[caseName] !== outputs.local[caseName]) {
+  if (outputs.cloudflare[caseName] !== outputs.desktop[caseName]) {
     throw new Error("renderer mismatch for " + caseName);
   }
 }
@@ -95,7 +96,10 @@ def rendered():
     payload = json.dumps(
         {
             "uiPath": str(UI_JS),
-            "localHtml": CHAT_HTML,
+            "desktopHtml": "<style>" + (CHAT / "chat.css").read_text(encoding="utf-8") + "</style>" + "".join(
+                "<script>" + (CHAT / name).read_text(encoding="utf-8") + "</script>"
+                for name in ("markdown.js", "transport.js", "events.js", "chat.js")
+            ),
             "cases": CASES,
         },
         ensure_ascii=False,
@@ -202,7 +206,7 @@ def test_unclosed_formatting_and_empty_input(rendered):
     assert rendered["outputs"]["cloudflare"]["empty"] == ""
 
 
-@pytest.mark.parametrize("name", ["cloudflare", "local"])
+@pytest.mark.parametrize("name", ["cloudflare", "desktop"])
 def test_message_roles_use_expected_rendering(rendered, name):
     wiring = rendered["wiring"][name]
     assert wiring["assistantMarkdown"] is True

@@ -786,66 +786,45 @@ def _mac_scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
             Q.CGEventPost(Q.kCGHIDEventTap, evt)
 
 
-def _snapshot_pasteboard():
-    """拍一份剪贴板快照，返回 ``[(uti, data), ...]``（或 None 表示拿不到）。
+def _snapshot_pasteboard() -> list[Any] | None:
+    """在覆盖剪贴板前重建所有条目。空列表表示空剪贴板，None 表示无法完整备份。
 
-    为什么不能用 ``pbpaste``：它只读**纯文本**。剪贴板里是图片/文件/富文本时
-    返回 0 字节，再拿这 0 字节去 ``pbcopy`` 恢复，就把用户的图片换成一坨空文本了。
-
-    为什么不能用 ``NSPasteboardItem.copy()``：``NSPasteboardItem`` **没有
-    ``copyWithZone:``**，调用会抛 ``NSInvalidArgumentException``
-    （``-[NSPasteboardItem copyWithZone:]: unrecognized selector``）。
-    真机上就是这一行让整个快照函数进 except 返回 None，而 ``_restore_pasteboard``
-    对 None 的处理是「什么都不做」——于是每次 ``type_text`` 都把用户的剪贴板
-    永久换成了粘贴的文本（实测：写入哨兵 → type_text → 哨兵消失）。
-
-    改成按 UTI 逐个取 ``dataForType:`` 并深拷贝为 ``bytes``，还原时重建条目。
+    NSPasteboardItem 不支持 copy()。逐个复制 UTI 数据时必须保留条目边界，
+    否则 Finder 复制多个文件时，同名的 public.file-url 会互相覆盖。
     """
     try:
-        from AppKit import NSPasteboard
-    except ImportError:
-        return None
-    try:
-        pb = NSPasteboard.generalPasteboard()
-        items = pb.pasteboardItems()
+        from AppKit import NSPasteboard, NSPasteboardItem
+
+        items = NSPasteboard.generalPasteboard().pasteboardItems()
         if items is None:
-            return []
-        snap: list[tuple[str, bytes]] = []
+            return None
+        snapshot = []
         for item in items:
             types = item.types()
             if not types:
-                continue
+                return None
+            clone = NSPasteboardItem.alloc().init()
             for uti in types:
                 data = item.dataForType_(uti)
-                if data is None:
-                    continue
-                snap.append((str(uti), bytes(data)))
-        return snap
+                if data is None or not clone.setData_forType_(bytes(data), uti):
+                    return None
+            snapshot.append(clone)
+        return snapshot
     except Exception:
         return None
 
 
-def _restore_pasteboard(items) -> None:
-    """把快照写回剪贴板。``items is None`` 表示没拿到快照，此时**什么都不做**。
-
-    宁可留下我们写入的文本，也不能用空内容覆盖用户的图片——前者可撤销，
-    后者是静默的数据丢失。
-    """
+def _restore_pasteboard(items: list[Any] | None) -> None:
+    """按原始顺序一次写回全部条目，快照不可用时不清空剪贴板。"""
     if items is None:
         return
     try:
-        from AppKit import NSPasteboard, NSPasteboardItem
+        from AppKit import NSPasteboard
 
         pb = NSPasteboard.generalPasteboard()
         pb.clearContents()
-        if not items:
-            return
-        # 同一 ``writeObjects_`` 调用里的条目会被视作一个多条目粘贴；
-        # 快照是按 (uti, data) 摊平的，重新装回同一个 item 实例。
-        item = NSPasteboardItem.alloc().init()
-        for uti, data in items:
-            item.setData_forType_(data, uti)
-        pb.writeObjects_([item])
+        if items:
+            pb.writeObjects_(items)
     except Exception:
         pass
 
@@ -870,18 +849,31 @@ def _mac_type_text(text: str) -> None:
     import subprocess
 
     Q = _Quartz()
+    from AppKit import NSPasteboard
+
+    pb = NSPasteboard.generalPasteboard()
+    original = pb.changeCount()
     snapshot = _snapshot_pasteboard()
     barge_in.check()
+    if snapshot is None or pb.changeCount() != original:
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, "无法完整备份剪贴板，已取消输入")
 
+    subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"), check=True)
+    copied = pb.changeCount()
+    if copied == original:
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, "剪贴板未更新，已取消输入")
     try:
-        subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"), check=True)
         time.sleep(PASTE_SETTLE_SEC)
+        if pb.changeCount() != copied:
+            raise SayPilotError(ErrorCode.UNRESOLVABLE, "剪贴板内容已改变，已取消输入")
         _mac_key_combo(Q, ["v"], flags="cmd")
         # 必须等目标应用把粘贴请求处理完再还原，否则它读到的是旧剪贴板内容，
         # 结果是一次「成功但没写进去」——见 PASTE_RESTORE_DELAY_SEC 的说明。
         time.sleep(PASTE_RESTORE_DELAY_SEC)
     finally:
-        _restore_pasteboard(snapshot)
+        # 用户在粘贴期间另有复制时，保留最新内容。
+        if pb.changeCount() == copied:
+            _restore_pasteboard(snapshot)
 
 
 def activate_native(target: Target, allow_click: bool = True) -> None:

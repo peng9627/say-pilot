@@ -13,9 +13,11 @@ import shutil
 import socket
 import subprocess
 import time
+from copy import deepcopy
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 from . import approvals, tasks
 from .backends import find_claude_cli, find_codex_cli
@@ -79,7 +81,9 @@ def _iso(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="seconds")
 
 
-def _iter_json_lines(path: Path, *, max_lines: int = 0) -> Iterator[dict[str, Any]]:
+def _iter_json_lines(
+    path: Path, *, max_lines: int = 0, raise_io_errors: bool = False,
+) -> Iterator[dict[str, Any]]:
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             for index, line in enumerate(handle):
@@ -95,6 +99,8 @@ def _iter_json_lines(path: Path, *, max_lines: int = 0) -> Iterator[dict[str, An
                 if isinstance(item, dict):
                     yield item
     except OSError:
+        if raise_io_errors:
+            raise
         return
 
 
@@ -408,7 +414,11 @@ def _active_task_counts(cfg: HubConfig) -> dict[str, int]:
 
 
 def _list_projects(
-    cfg: HubConfig, *, include_git_status: bool = False, limit: int = 200
+    cfg: HubConfig,
+    *,
+    include_git_status: bool = False,
+    include_session_projects: bool = False,
+    limit: int = 200,
 ) -> dict[str, Any]:
     workspace = Path(cfg.workspace).expanduser()
     if not workspace.is_dir():
@@ -442,11 +452,13 @@ def _list_projects(
         item: dict[str, Any] = {
             "name": entry.name,
             "path": str(resolved),
+            "source": "workspace",
             "is_git": is_git,
             "branch": _git_branch(entry) if is_git else "",
             "updated_at": stat.st_mtime,
             "updated_at_iso": _iso(stat.st_mtime),
             "active_tasks": active_counts.get(str(resolved), 0),
+            "running_sessions": 0,
             "current": str(resolved) == current_key,
         }
         if include_git_status and is_git:
@@ -454,6 +466,83 @@ def _list_projects(
         items.append(item)
         if len(items) >= limit_value:
             break
+    if not any(item.get("path") == current_key for item in items) and current.is_dir():
+        try:
+            current_stat = current.stat()
+            current_is_git = (current / ".git").exists()
+            current_item: dict[str, Any] = {
+                "name": current.name or str(current),
+                "path": current_key,
+                "source": "current_project",
+                "is_git": current_is_git,
+                "branch": _git_branch(current) if current_is_git else "",
+                "updated_at": current_stat.st_mtime,
+                "updated_at_iso": _iso(current_stat.st_mtime),
+                "active_tasks": active_counts.get(current_key, 0),
+                "running_sessions": 0,
+                "current": True,
+            }
+            if include_git_status and current_is_git:
+                current_item["dirty"] = _git_dirty(current)
+            items.insert(0, current_item)
+            items = items[:limit_value]
+        except OSError:
+            pass
+    if include_session_projects and len(items) < limit_value:
+        known_paths = {str(item.get("path") or "") for item in items}
+        session_projects: dict[str, dict[str, Any]] = {}
+        try:
+            sessions = _list_sessions(cfg, limit=100).get("sessions") or []
+        except Exception:  # noqa: BLE001
+            sessions = []
+        for session in sessions:
+            if not session.get("running"):
+                continue
+            raw_cwd = str(session.get("cwd") or "").strip()
+            if not raw_cwd:
+                continue
+            try:
+                project_path = Path(raw_cwd).expanduser().resolve()
+            except OSError:
+                continue
+            if not project_path.is_dir():
+                continue
+            path_key = str(project_path)
+            if path_key in known_paths:
+                for item in items:
+                    if item.get("path") == path_key:
+                        item["running_sessions"] = int(item.get("running_sessions") or 0) + 1
+                continue
+            bucket = session_projects.setdefault(
+                path_key,
+                {
+                    "name": project_path.name or path_key,
+                    "path": path_key,
+                    "source": "active_session",
+                    "is_git": (project_path / ".git").exists(),
+                    "branch": "",
+                    "updated_at": float(session.get("updated_at") or 0.0),
+                    "updated_at_iso": str(session.get("updated_at_iso") or ""),
+                    "active_tasks": 0,
+                    "running_sessions": 0,
+                    "current": path_key == current_key,
+                },
+            )
+            bucket["running_sessions"] = int(bucket.get("running_sessions") or 0) + 1
+            updated_at = float(session.get("updated_at") or 0.0)
+            if updated_at > float(bucket.get("updated_at") or 0.0):
+                bucket["updated_at"] = updated_at
+                bucket["updated_at_iso"] = str(session.get("updated_at_iso") or "")
+            if bucket["is_git"] and not bucket["branch"]:
+                bucket["branch"] = _git_branch(project_path)
+        for item in sorted(
+            session_projects.values(),
+            key=lambda value: (float(value.get("updated_at") or 0.0), value["name"].lower()),
+            reverse=True,
+        ):
+            if len(items) >= limit_value:
+                break
+            items.append(item)
     return {
         "ok": True,
         "workspace": str(workspace),
@@ -536,47 +625,45 @@ def _create_project(cfg: HubConfig, name: str, git_init: bool = False) -> dict[s
     }
 
 
-def _session_files(limit: int = 600) -> list[dict[str, Any]]:
+class _LogVersion(NamedTuple):
+    """文件替换可能保留修改时间和大小，因此同时检查文件身份和状态变更时间。"""
+
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @classmethod
+    def from_stat(cls, stat: os.stat_result) -> _LogVersion:
+        return cls(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def _session_files(limit: int | None = None) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     codex_home = _codex_home()
-    roots = [codex_home / "sessions", codex_home / "archived_sessions"]
-    for root in roots:
-        if not root.is_dir():
-            continue
+    roots = (
+        ("codex", codex_home / "sessions", "**/rollout-*.jsonl"),
+        ("codex", codex_home / "archived_sessions", "**/*.jsonl"),
+        ("claude", _claude_projects_dir(), "*/*.jsonl"),
+    )
+    # 不缓存目录清单。每次枚举都可见新增、删除、迁移和原地追加的日志。
+    for engine, root, pattern in roots:
         try:
-            paths = list(root.rglob("*.jsonl"))
+            for path in root.glob(pattern):
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if stat.st_size > 0:
+                    items.append({
+                        "engine": engine, "path": path, "mtime": stat.st_mtime,
+                        "size": stat.st_size, "version": _LogVersion.from_stat(stat),
+                    })
         except OSError:
             continue
-        for path in paths:
-            if root.name == "sessions" and not path.name.startswith("rollout-"):
-                continue
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            if stat.st_size <= 0:
-                continue
-            items.append(
-                {"engine": "codex", "path": path, "mtime": stat.st_mtime, "size": stat.st_size}
-            )
-    claude_root = _claude_projects_dir()
-    if claude_root.is_dir():
-        try:
-            paths = list(claude_root.glob("*/*.jsonl"))
-        except OSError:
-            paths = []
-        for path in paths:
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            if stat.st_size <= 0:
-                continue
-            items.append(
-                {"engine": "claude", "path": path, "mtime": stat.st_mtime, "size": stat.st_size}
-            )
-    items.sort(key=lambda item: item["mtime"], reverse=True)
-    return items[:limit]
+    items.sort(key=lambda item: item["version"].mtime_ns, reverse=True)
+    return items if limit is None else items[:limit]
 
 
 def _codex_head(path: Path) -> dict[str, Any]:
@@ -584,7 +671,7 @@ def _codex_head(path: Path) -> dict[str, Any]:
     cwd = ""
     title = ""
     created_at = 0.0
-    for row in _iter_json_lines(path, max_lines=160):
+    for row in _iter_json_lines(path, max_lines=160, raise_io_errors=True):
         row_type = str(row.get("type") or "")
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         if row_type == "session_meta":
@@ -611,7 +698,7 @@ def _claude_head(path: Path) -> dict[str, Any]:
     cwd = ""
     title = ""
     created_at = 0.0
-    for row in _iter_json_lines(path, max_lines=160):
+    for row in _iter_json_lines(path, max_lines=160, raise_io_errors=True):
         sid = row.get("sessionId")
         if isinstance(sid, str) and sid:
             session_id = sid
@@ -633,8 +720,73 @@ def _claude_head(path: Path) -> dict[str, Any]:
     return {"session_id": session_id, "cwd": cwd, "title": title, "created_at": created_at}
 
 
-def _session_head(engine: str, path: Path) -> dict[str, Any]:
+@lru_cache(maxsize=16384)
+def _cached_head(engine: str, path: Path, version: _LogVersion) -> dict[str, Any]:
     return _codex_head(path) if engine == "codex" else _claude_head(path)
+
+
+def _session_head(engine: str, path: Path, version: _LogVersion | None = None) -> dict[str, Any]:
+    try:
+        return _cached_head(engine, path, version or _LogVersion.from_stat(path.stat())).copy()
+    except OSError:
+        # 正在轮换或暂时不可读的日志不能把文件名作为真实 ID 写入缓存。
+        return {}
+
+
+_ROLLOUT_RUNNING_WINDOW_SECONDS = 15 * 60
+
+
+def _reversed_lines(path: Path) -> Iterator[bytes]:
+    """按块自后向前读取 JSONL。跨块的长行拼好后再解码，避免截断多字节字符。"""
+    with path.open("rb") as stream:
+        end = stream.seek(0, os.SEEK_END)
+        parts: list[bytes] = []
+        while end:
+            start = max(0, end - 64 * 1024)
+            stream.seek(start)
+            lines = stream.read(end - start).split(b"\n")
+            if len(lines) > 1:
+                yield b"".join((lines[-1], *reversed(parts)))
+                yield from reversed(lines[1:-1])
+                parts.clear()
+            parts.append(lines[0])
+            end = start
+        if parts:
+            yield b"".join(reversed(parts))
+
+
+@lru_cache(maxsize=512)
+def _last_rollout_running(path: Path, version: _LogVersion) -> bool:
+    for line in _reversed_lines(path):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "event_msg":
+            continue
+        payload = row.get("payload")
+        event_type = str(payload.get("type")) if isinstance(payload, dict) else ""
+        if event_type == "task_started":
+            return True
+        if event_type in {"task_complete", "turn_aborted", "task_failed"}:
+            return False
+    return False
+
+
+def _codex_rollout_running(
+    path: Path, *, now: float | None = None, version: _LogVersion | None = None,
+) -> bool:
+    # 缓存最后一条任务事件，过期判断仍需随当前时间刷新。
+    try:
+        version = version or _LogVersion.from_stat(path.stat())
+        current = time.time() if now is None else float(now)
+        if current - version.mtime_ns / 1e9 >= _ROLLOUT_RUNNING_WINDOW_SECONDS:
+            return False
+        return _last_rollout_running(path, version)
+    except OSError:
+        return False
 
 
 def _active_task_map(cfg: HubConfig) -> dict[str, dict[str, Any]]:
@@ -689,10 +841,13 @@ def _list_sessions(
     limit_value = max(1, min(int(limit), 100))
     now = time.time()
     sessions: list[dict[str, Any]] = []
+    seen_session_ids: set[str] = set()
     for item in _session_files():
         if selected_engine and item["engine"] != selected_engine:
             continue
-        head = _session_head(item["engine"], item["path"])
+        head = _session_head(item["engine"], item["path"], item["version"])
+        if not head:
+            continue
         cwd = head["cwd"]
         if not _project_matches(cwd, project, workspace):
             continue
@@ -702,10 +857,15 @@ def _list_sessions(
         )
         if keyword and keyword not in title.lower() and keyword not in session_id.lower() and keyword not in cwd.lower():
             continue
+        if session_id in seen_session_ids:
+            continue
+        seen_session_ids.add(session_id)
         task = active.get(session_id)
-        recent = now - float(item["mtime"]) < 15.0
-        running = bool(task) or recent
-        running_source = "task" if task else ("recent_write" if recent else "")
+        rollout_running = not task and item["engine"] == "codex" and _codex_rollout_running(
+            item["path"], now=now, version=item["version"]
+        )
+        running = bool(task) or rollout_running
+        running_source = "task" if task else ("rollout" if rollout_running else "")
         sessions.append(
             {
                 "session_id": session_id,
@@ -730,8 +890,9 @@ def _list_sessions(
     }
 
 
-def _inspect_session_file(engine: str, path: Path) -> dict[str, Any]:
-    head = _session_head(engine, path)
+@lru_cache(maxsize=128)
+def _cached_inspection(engine: str, path: Path, version: _LogVersion) -> dict[str, Any]:
+    head = _cached_head(engine, path, version)
     cwd = head["cwd"]
     user_messages = 0
     assistant_messages = 0
@@ -741,7 +902,7 @@ def _inspect_session_file(engine: str, path: Path) -> dict[str, Any]:
     last_role = ""
     last_text = ""
     claude_usage: dict[str, dict[str, Any]] = {}
-    for row in _iter_json_lines(path):
+    for row in _iter_json_lines(path, raise_io_errors=True):
         timestamp = _parse_timestamp(row.get("timestamp"))
         if timestamp:
             last_timestamp = max(last_timestamp, timestamp)
@@ -796,14 +957,7 @@ def _inspect_session_file(engine: str, path: Path) -> dict[str, Any]:
                         existing["timestamp"] = max(float(existing["timestamp"]), timestamp or 0.0)
     for entry in claude_usage.values():
         _add_usage(usage, *entry["values"])
-    try:
-        stat = path.stat()
-        size_bytes = stat.st_size
-        mtime = stat.st_mtime
-    except OSError:
-        size_bytes = 0
-        mtime = last_timestamp
-    updated_at = max(last_timestamp, mtime)
+    updated_at = max(last_timestamp, version.mtime_ns / 1e9)
     return {
         "session_id": head["session_id"],
         "engine": engine,
@@ -815,7 +969,7 @@ def _inspect_session_file(engine: str, path: Path) -> dict[str, Any]:
         "created_at_iso": _iso(head["created_at"]),
         "updated_at": updated_at,
         "updated_at_iso": _iso(updated_at),
-        "size_bytes": size_bytes,
+        "size_bytes": version.size,
         "user_messages": user_messages,
         "assistant_messages": assistant_messages,
         "turns": turns,
@@ -824,33 +978,24 @@ def _inspect_session_file(engine: str, path: Path) -> dict[str, Any]:
     }
 
 
+def _inspect_session_file(engine: str, path: Path) -> dict[str, Any]:
+    # 状态查询还会附加随任务变化的运行信息，不要把这些信息写入共享缓存。
+    try:
+        return deepcopy(_cached_inspection(engine, path, _LogVersion.from_stat(path.stat())))
+    except OSError:
+        return {}
+
+
 def _find_session_file(session_id: str) -> tuple[str, Path] | None:
     target = str(session_id or "").strip()
-    if not target:
+    if not _SESSION_ID_RE.fullmatch(target):
         return None
-    codex_home = _codex_home()
-    for root in (codex_home / "sessions", codex_home / "archived_sessions"):
-        if not root.is_dir():
-            continue
-        try:
-            for path in root.rglob("*.jsonl"):
-                if target in path.name:
-                    return "codex", path
-        except OSError:
-            continue
-    claude_root = _claude_projects_dir()
-    if claude_root.is_dir():
-        try:
-            for path in claude_root.glob(f"*/{target}.jsonl"):
-                return "claude", path
-        except OSError:
-            pass
-    if not _SESSION_ID_RE.match(target):
-        return None
+    # _session_files is sorted by mtime, so duplicate rollout fragments for
+    # one logical session resolve to the newest fragment consistently.
     for item in _session_files():
-        head = _session_head(item["engine"], item["path"])
-        if head["session_id"] == target:
-            return item["engine"], item["path"]
+        path = item["path"]
+        if _session_head(item["engine"], path, item["version"]).get("session_id") == target:
+            return item["engine"], path
     return None
 
 
@@ -869,7 +1014,8 @@ def _session_status(cfg: HubConfig, session_id: str) -> dict[str, Any]:
     found = _find_session_file(lookup_id)
     brain_state = read_json(brain_state_path(cfg.state_dir))
     brain_session_id = str(brain_state.get("session_id") or "")
-    if found is None:
+    session = _inspect_session_file(*found) if found else {}
+    if not found or session.get("session_id") != lookup_id:
         if task is None:
             return {
                 "ok": False,
@@ -894,20 +1040,16 @@ def _session_status(cfg: HubConfig, session_id: str) -> dict[str, Any]:
             "brain": {"is_brain_session": False, "turns": 0},
         }
     engine, path = found
-    session = _inspect_session_file(engine, path)
     active_task = None
-    if task and str(task.get("session_id") or "") == session["session_id"]:
+    if (task and task.get("status") in tasks.ACTIVE_STATUSES
+            and str(task.get("session_id") or "") == session["session_id"]):
         active_task = task
     else:
         active_task = _active_task_map(cfg).get(session["session_id"])
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        mtime = float(session.get("updated_at") or 0.0)
-    recent = time.time() - mtime < 15.0
-    running = bool(active_task) or recent
+    rollout_running = not active_task and engine == "codex" and _codex_rollout_running(path)
+    running = bool(active_task) or rollout_running
     session["running"] = running
-    session["running_source"] = "task" if active_task else ("recent_write" if recent else "")
+    session["running_source"] = "task" if active_task else ("rollout" if rollout_running else "")
     session["status"] = "running" if running else "idle"
     session["task_id"] = str(active_task.get("id") or "") if active_task else ""
     is_brain = bool(brain_session_id) and session["session_id"] == brain_session_id
@@ -997,14 +1139,16 @@ def _usage_stats(
         project_engine = project_slice["by_engine"].setdefault(engine_name, _empty_bucket())
         _add_usage(project_engine, *values)
 
-    for item in _session_files():
+    for item in _session_files(limit=600):
         if float(item["mtime"]) < cutoff:
             continue
         engine_name = item["engine"]
         if selected_engine and engine_name != selected_engine:
             continue
         path = item["path"]
-        head = _session_head(engine_name, path)
+        head = _session_head(engine_name, path, item["version"])
+        if not head:
+            continue
         cwd = head["cwd"]
         if engine_name == "codex":
             for row in _iter_json_lines(path):
@@ -1128,12 +1272,15 @@ def build_brain_server(cfg: HubConfig | None = None):
 
     @app.tool(
         name="brain_list_projects",
-        description="列出大脑工作区里的项目：名称、路径、Git 分支、更新时间、活跃任务数；可选用 include_git_status 查看未提交变更。",
+        description="列出大脑工作区项目，并补充当前仍有 Codex 会话的外部项目：名称、路径、Git 分支、更新时间、活跃任务数和运行中会话数；可选用 include_git_status 查看未提交变更。",
     )
     def brain_list_projects(include_git_status: bool = False, limit: int = 200) -> dict[str, Any]:
         try:
             return _list_projects(
-                current(), include_git_status=include_git_status, limit=limit
+                current(),
+                include_git_status=include_git_status,
+                include_session_projects=True,
+                limit=limit,
             )
         except Exception as exc:  # noqa: BLE001
             return _error(exc)

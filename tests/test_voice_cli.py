@@ -51,11 +51,17 @@ def test_auto_commands_select_same_thread(monkeypatch, capsys, command):
 
 
 def test_check_reports_components_without_leaking_keys(monkeypatch, capsys):
+    from say_pilot.voice import macos_speech, windows_speech
+
+    status = {"available": False, "authorization": "unavailable"}
+    for backend in (macos_speech, windows_speech):
+        monkeypatch.setattr(backend, "native_status", lambda language: status)
     monkeypatch.setenv("SAY_PILOT_STT_API_KEY", "stt-secret-456")
     monkeypatch.setenv("SAY_PILOT_TTS_VOICE", "Tingting")
     code, out = _run(capsys, ["check"])
     assert code == 0
     assert {"config", "stt", "tts", "microphone"} <= set(out)
+    assert out["stt_native"] == status
     assert "llm" not in out
     blob = json.dumps(out)
     assert "stt-secret-456" not in blob

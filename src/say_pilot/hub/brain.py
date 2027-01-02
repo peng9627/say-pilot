@@ -24,7 +24,7 @@ from .backends import (
 from .cloud import sync_exchange
 from .config import HUB_AGENTS, HubConfig
 from .state import brain_state_path, now, read_json, write_json
-from ..plugin_config import ConfigError, update_config
+from ..plugin_config import ConfigError, config_path, load_config, update_config
 
 BRAIN_INSTRUCTIONS = """你是 say-pilot hub 的协调大脑，负责理解用户需求，并把工作分配给 Codex / Claude。
 
@@ -39,7 +39,7 @@ BRAIN_INSTRUCTIONS = """你是 say-pilot hub 的协调大脑，负责理解用�
 
 你还有一套只有大脑能用的 say_pilot_brain 专用工具，worker 没有这些工具：
 - brain_computer_status：查看本机 CPU、负载、内存、磁盘、运行时间、hub 当前配置、活跃任务和待审批数量；用户问电脑状态或排查环境时先查这里
-- brain_list_projects：列出工作区项目，包含 Git 分支、更新时间和正在运行的任务数
+- brain_list_projects：列出工作区项目，并补充当前仍有 Codex 会话的外部项目，包含 Git 分支、更新时间、活跃任务数和运行中会话数
 - brain_create_project：在工作区新建项目目录，可初始化 Git；只有用户明确要求新建项目时才调用
 - brain_list_sessions：列出 Codex / Claude 的历史会话，可按 engine、project、query 筛选
 - brain_session_status：查看某个会话的状态、消息数、token 用量、最近活动和关联任务，也支持传 hub 任务 id
@@ -66,6 +66,9 @@ _SESSION_LOST_MARKERS = (
     "no conversation found",
     "thread not found",
     "no rollout",
+    "is archived",
+    "archived session",
+    "run codex unarchive",
     "conversation not found",
     "session does not exist",
     "session id not found",
@@ -77,6 +80,9 @@ _SESSION_LOST_MARKERS = (
 
 
 def _session_lost(result: dict[str, Any]) -> bool:
+    # 已提交 turn/start 后，报错可能来自实际操作，重新投递会重复执行。
+    if "turn_start" in (result.get("timings") or {}):
+        return False
     text = f"{result.get('message', '')}\n{result.get('stderr_tail', '')}".lower()
     return any(marker in text for marker in _SESSION_LOST_MARKERS)
 
@@ -166,6 +172,7 @@ class HubBrain:
         self._finished: dict[str, dict[str, Any]] = {}
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._restore_saved_settings()
+        self._config_signature = self._read_config_signature()
 
     @property
     def busy(self) -> bool:
@@ -217,25 +224,15 @@ class HubBrain:
             queued = list(self._queued)
             if not active and not queued:
                 return {"ok": True, "stopped": False, "message": "当前没有运行中的大脑轮次。"}
+            for item in queued:
+                self._cancel_locked(item, "BRAIN_STOPPED", "已停止当前大脑轮次")
             if active is not None and active.get("stop_requested"):
-                for item in queued:
-                    self._finish_locked(item, {
-                        "ok": False,
-                        "error": "BRAIN_STOPPED",
-                        "message": "已停止当前大脑轮次",
-                    })
                 return {"ok": True, "stopped": True, "turn_id": active["turn_id"]}
             if active is not None:
                 active["stop_requested"] = True
                 run = active.get("run")
             else:
                 run = None
-            for item in queued:
-                self._finish_locked(item, {
-                    "ok": False,
-                    "error": "BRAIN_STOPPED",
-                    "message": "已停止当前大脑轮次",
-                })
         self._notify({
             "type": "brain.stopped",
             "turn_id": active["turn_id"] if active else "",
@@ -254,7 +251,8 @@ class HubBrain:
         stopped = False
         if run is not None:
             interrupt = getattr(run, "interrupt", None)
-            if callable(interrupt):
+            # 切换会话后旧轮次已不在 self._active，延时清理不会再处理它。
+            if callable(interrupt) and not active["done"].is_set():
                 try:
                     stopped = bool(interrupt())
                 except Exception:  # noqa: BLE001
@@ -292,6 +290,14 @@ class HubBrain:
     def _settings_path(self) -> Path:
         return Path(self.cfg.state_dir) / "brain-settings.json"
 
+    @staticmethod
+    def _read_config_signature() -> tuple[int, int] | None:
+        try:
+            stat = config_path().stat()
+        except OSError:
+            return None
+        return (int(stat.st_mtime_ns), int(stat.st_size))
+
     def add_listener(self, callback: Callable[[dict[str, Any]], None]) -> None:
         if callback not in self._listeners:
             self._listeners.append(callback)
@@ -310,6 +316,13 @@ class HubBrain:
                 continue
 
     def _restore_saved_settings(self) -> None:
+        # The configuration file is authoritative. The sidecar only exists for
+        # compatibility with older installs that had no config file yet.
+        try:
+            if load_config().exists:
+                return
+        except ConfigError:
+            return
         saved = read_json(self._settings_path())
         if not saved:
             return
@@ -474,6 +487,7 @@ class HubBrain:
                 conversations.clear_active(updated.state_dir)
                 self._invalidate_active()
             self.cfg = updated
+            self._config_signature = self._read_config_signature()
             return {
                 "ok": True,
                 "settings": saved,
@@ -485,12 +499,20 @@ class HubBrain:
         with self._active_lock:
             path = self._state_path()
             state = read_json(path)
+            # 重复点击或轮询失败重试时仍指向原会话。下一轮 _save_session 会替换整个状态。
+            previous = ""
+            if state.get("agent") == self.cfg.agent and state.get("project") == str(self.cfg.project):
+                previous = str(state.get("conversation_id") or state.get("reset_conversation_id") or "")
+            elif not state:
+                # 恢复出的历史可能早于 brain.json；只关闭桌面实际显示的那条会话。
+                previous = conversations.list_conversations(self.cfg.state_dir, limit=1)["active_id"]
             state.update({
                 "agent": self.cfg.agent,
                 "project": str(self.cfg.project),
                 "session_id": "",
                 "turns": 0,
                 "conversation_id": "",
+                "reset_conversation_id": previous,
                 "updated_at": now(),
             })
             write_json(path, state)
@@ -499,9 +521,41 @@ class HubBrain:
         return {
             "ok": True,
             "reset": True,
+            "reset_conversation_id": previous,
             "agent": self.cfg.agent,
             "project": str(self.cfg.project),
         }
+
+    def _refresh_external_config_locked(self) -> None:
+        signature = self._read_config_signature()
+        if signature == self._config_signature:
+            return
+        self._config_signature = signature
+        try:
+            loaded = HubConfig.load()
+        except (ConfigError, OSError):
+            return
+        if loaded == self.cfg:
+            return
+        changed_session_scope = any(
+            getattr(loaded, name) != getattr(self.cfg, name)
+            for name in ("agent", "workspace", "project", "state_dir")
+        )
+        self.cfg = loaded
+        if not changed_session_scope:
+            return
+        path = self._state_path()
+        state = read_json(path)
+        state.update({
+            "agent": loaded.agent,
+            "project": str(loaded.project),
+            "session_id": "",
+            "turns": 0,
+            "conversation_id": "",
+            "updated_at": now(),
+        })
+        write_json(path, state)
+        conversations.clear_active(loaded.state_dir)
 
     def _load_session(self) -> tuple[str, int, str]:
         state = read_json(self._state_path())
@@ -662,6 +716,7 @@ class HubBrain:
                 "answer": run.answer,
                 "session_id": run.session_id or session_id,
                 "elapsed_ms": run.elapsed_ms,
+                "timings": getattr(run, "timings", {}),
             }
         return {
             "ok": False,
@@ -671,6 +726,7 @@ class HubBrain:
             "exit_code": run.exit_code,
             "session_id": run.session_id or session_id,
             "elapsed_ms": run.elapsed_ms,
+            "timings": getattr(run, "timings", {}),
         }
 
     def _sync_exchange(
@@ -725,9 +781,22 @@ class HubBrain:
                 answer = f"{streamed_answer}\n\n{backend_answer}".strip()
         else:
             answer = streamed_answer or backend_answer
-        activities = [dict(item) for item in (active.get("activities") or [])][-60:]
-        message = str(result.get("message") or result.get("error") or "处理失败")
         completed_at = now()
+        activities = [dict(item) for item in (active.get("activities") or [])][-60:]
+        timings = result.get("timings") if isinstance(result.get("timings"), dict) else {}
+        if timings:
+            activities.append({
+                "type": "brain.appserver_timing",
+                "activity_id": f"appserver-timing-{active.get('turn_id') or 'turn'}",
+                "kind": "timing",
+                "title": "app-server 时间线",
+                "summary": "记录 initialize、thread、turn 和首次响应时间",
+                "status": "completed",
+                "detail": {"timings": timings},
+                "at": completed_at,
+                "turn_id": active.get("turn_id", ""),
+            })
+        message = str(result.get("message") or result.get("error") or "处理失败")
         first_at = next((float(item.get("at") or 0.0) for item in content_items if float(item.get("at") or 0.0) > 0), completed_at)
         all_attachments: list[dict[str, Any]] = []
         for item in content_items:
@@ -761,6 +830,7 @@ class HubBrain:
                 "conversation_id": conversation_id,
                 "session_reset": session_reset,
                 "elapsed_ms": result.get("elapsed_ms", 0),
+                "timings": timings,
                 "user_at": first_at,
                 "answer_at": completed_at,
                 "activities": activities,
@@ -817,6 +887,7 @@ class HubBrain:
                 "conversation_id": conversation_id,
                 "session_reset": session_reset,
                 "elapsed_ms": result.get("elapsed_ms", 0),
+                "timings": timings,
                 "user_at": first_at,
                 "answer_at": completed_at,
                 "activities": activities,
@@ -850,6 +921,9 @@ class HubBrain:
                 "answer_at": completed_at,
                 "attachments": all_attachments,
             }
+        # Publish the completion only after wait_turn can observe the result.
+        # Listeners commonly call wait_turn immediately from this callback.
+        self._finish_locked(active, out)
         self._notify({
             "type": "brain.turn.completed",
             "turn_id": active.get("turn_id", ""),
@@ -863,9 +937,9 @@ class HubBrain:
             "user_at": first_at,
             "answer_at": completed_at,
             "activities": activities,
+            "timings": timings,
         })
         self._notify(event_payload)
-        self._finish_locked(active, out)
         return sync_payload
 
     def _activate_next_locked(self) -> threading.Thread | None:
@@ -919,21 +993,25 @@ class HubBrain:
                 pass
         active["done"].set()
 
+    def _cancel_locked(self, turn: dict[str, Any], code: str, message: str) -> None:
+        self._finish_locked(turn, {"ok": False, "error": code, "message": message})
+        self._notify({
+            "type": "brain.turn.completed", "turn_id": turn["turn_id"],
+            "source": turn["source"], "client_id": turn["client_id"],
+            "ok": False, "error": message, "at": now(),
+        })
+
     def _invalidate_active(self) -> None:
         active = self._active
+        queued = list(self._queued)
         if active is not None:
             active["stop_requested"] = True
-            self._finish_locked(active, {
-                "ok": False, "error": "SESSION_RESET", "message": "会话已切换，已丢弃旧轮次。",
-            })
+            self._cancel_locked(active, "SESSION_RESET", "会话已切换，已丢弃旧轮次。")
             run = active.get("run")
             if run is not None:
                 threading.Thread(target=self._interrupt_run, args=(active, run), daemon=True).start()
-        queued = list(self._queued)
         for item in queued:
-            self._finish_locked(item, {
-                "ok": False, "error": "SESSION_RESET", "message": "会话已切换，已丢弃旧轮次。",
-            })
+            self._cancel_locked(item, "SESSION_RESET", "会话已切换，已丢弃旧轮次。")
 
     def _execute_active(self, active: dict[str, Any]) -> None:
         try:
@@ -1047,9 +1125,13 @@ class HubBrain:
         record = {"text": content, "source": source, "at": stamp, "attachments": items}
         public_items = attachment_store.public_metadata(items)
         with self._active_lock:
+            if self._active is None and not self._queued:
+                self._refresh_external_config_locked()
             active = self._active
-            if active is not None:
-                run = active.get("run")
+            # 同步上一轮时 _active 可能暂时为空，已有排队消息仍须先执行。
+            if active is not None or self._queued:
+                previous = self._queued[-1] if self._queued else active
+                run = None if self._queued or active.get("stop_requested") else active.get("run")
                 steered = False
                 if run is not None and callable(getattr(run, "steer", None)):
                     try:
@@ -1098,7 +1180,7 @@ class HubBrain:
                 self._notify({
                     "type": "brain.turn.queued",
                     "turn_id": queued_id,
-                    "after_turn_id": active.get("turn_id", ""),
+                    "after_turn_id": previous["turn_id"],
                     "source": source,
                     "client_id": client_id,
                     "text": content,

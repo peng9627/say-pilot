@@ -409,7 +409,7 @@ class Dispatcher:
                 raise
             # 降级标记必须打在最终结果上：坐标层返回的是全新 ActionResult，
             # 之前打在 AX 中间结果上的 degraded 到这里就丢了。
-            res.degraded = degraded_from_ax
+            res.degraded = res.degraded or degraded_from_ax
             if degrade_note:
                 res.detail = f"{degrade_note}；{res.detail}" if res.detail else degrade_note
             return res
@@ -486,14 +486,7 @@ class Dispatcher:
 
         # 安全校验一：危险语义默认拒绝。
         # 白名单 / 自定义清单都在 RiskyRules 内部判定，这里只取结论。
-        decision = authorize_action(
-            target, action=action, allow_risky=allow_risky,
-            rules=self.rules if self.rules is not None else get_default_rules(),
-        )
-        if decision.outcome is Authorization.REFUSE:
-            raise SayPilotError(ErrorCode.MODE_BLOCKED, decision.reason, decision.hint)
-        if decision.outcome is Authorization.CONFIRM:
-            raise SayPilotError(ErrorCode.RISKY_BLOCKED, decision.reason, decision.hint)
+        self._assert_authorized(target, action, allow_risky)
 
         # 不产生坐标注入的键盘动作（键盘模拟 / AXRaise 置焦）不需要坐标校验。
         #
@@ -503,20 +496,32 @@ class Dispatcher:
         # 注意这里**不能**直接 return：早期版本在这里 return，把 verify 悄悄丢了，
         # 调用方传 verify=true 也拿不到 change 字段。真机上正是因此以为「校验无效」。
         if action in _KEY_ACTIONS:
-            if window_id is not None and action in _FOREGROUND_ACTIONS:
+            if action in _FOREGROUND_ACTIONS:
+                if window_id is None:
+                    raise SayPilotError(ErrorCode.UNRESOLVABLE, "键盘注入必须指定 window_id")
                 self._assert_front(window_id)
             if action == "type_text":
                 self._assert_typing_target(target, window_id)
             baseline = self._take_baseline(window_id, verify)
-            # 安静模式下不给 activate 留「失败就退化成点击」的后门：
-            # 那会让一个纯 IPC 的动作静默变成注入，绕过上面所有闸门。
-            task_runtime.checkpoint("before_dispatch")
-            barge_in.check()
-            task_runtime.mark_dispatched()
-            with synthetic_input_scope():
-                res = coords.execute(
-                    target, action, value, Point(0, 0), allow_click_fallback=not quiet
+            try:
+                task_runtime.checkpoint("before_dispatch")
+                barge_in.check()
+                task_runtime.mark_dispatched()
+                with synthetic_input_scope():
+                    res = coords.execute(
+                        target, action, value, Point(0, 0), allow_click_fallback=False
+                    )
+            except SayPilotError as exc:
+                self._discard_baseline(baseline)
+                if action != "activate" or quiet or exc.code is not ErrorCode.NOT_QUIET_CAPABLE:
+                    raise
+                # quiet=false 允许降级，但必须按普通点击检查目标、前台、窗口和显示器。
+                res = self._coord(
+                    target, pid, window_id, "click", None, allow_risky, started, verify, quiet
                 )
+                res.degraded = True
+                res.detail = f"activate 失败，已降级为 click；{res.detail}"
+                return res
             self._apply_change(res, window_id, baseline, verify)
             res.elapsed_ms = (time.perf_counter() - started) * 1000
             return res
@@ -557,7 +562,7 @@ class Dispatcher:
         # 而真实原因是「文本区边界覆盖整个文档」。窗口是比显示器更具体的容器：
         # 窗口整体落在某块屏内时，窗口内的点必然也在屏内，所以换序不会漏掉任何
         # 真实的屏幕空隙问题——窗口跨屏时点仍在窗口内，随后那一步会照常拦下。
-        if not win.bounds.contains(point, margin=EDGE_MARGIN):
+        if not win.bounds.contains(point, margin=-EDGE_MARGIN):
             hint = "窗口可能被移动或缩放，请重新获取树/截图"
             if target.role in (Role.TEXT_AREA, Role.TEXT_FIELD):
                 # 文本区的 AX 边界是**整个可滚动文档**（实测文本编辑：y=-156 高 3666，
@@ -565,8 +570,7 @@ class Dispatcher:
                 # 不是窗口移位，必须给出正确指引，否则调用方会反复重取树。
                 hint = (
                     "文本编辑类元素的 AX 边界覆盖整个文档而非可视区，"
-                    "点击其中心点必然越界。请改用 focus（可聚焦）或 type_text（剪贴板粘贴），"
-                    "它们的坐标会钳制到窗口内"
+                    "点击其中心点可能越界。请尝试用 focus 聚焦，或对已聚焦的文本框用 type_text 输入"
                 )
             raise SayPilotError(
                 ErrorCode.OUT_OF_BOUNDS,
@@ -619,12 +623,11 @@ class Dispatcher:
                     f"拖拽终点 ({end.x:.1f}, {end.y:.1f}) 不在任何显示器上：{e.message}",
                     "终点必须是全局逻辑坐标，且不能落在屏幕之间的空隙里",
                 ) from e
-            if not win.bounds.contains(end, margin=EDGE_MARGIN):
+            if not win.bounds.contains(end, margin=-EDGE_MARGIN):
                 raise SayPilotError(
                     ErrorCode.OUT_OF_BOUNDS,
                     f"拖拽终点 ({end.x:.1f}, {end.y:.1f}) 已偏出窗口 {window_id}",
-                    "跨窗口拖拽请传 quiet=false 并确认目标窗口在前台；"
-                    "终点应为全局逻辑坐标",
+                    "终点应使用目标窗口内的全局逻辑坐标",
                 )
 
         # 可选的「动作后界面变化」校验。

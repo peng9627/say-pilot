@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable
 
 from .. import audit
-from ..task_runtime import ActionExecution, TaskRuntime
+from ..task_runtime import ActionExecution, TaskRuntime, execution_scope
 from ..types import ErrorCode, SayPilotError
 from . import device as android_device
 from .device import AndroidDeviceManager, AndroidDeviceState, AndroidError
@@ -541,7 +541,7 @@ class PhoneService:
                 before_fingerprint=TaskRuntime.fingerprint(self._state_binding(device_serial, state)),
                 device_serial=device_serial,
                 extra_audit={"nav": nav},
-                call=lambda: self.manager.nav(device_serial, nav, session=sid),
+                call=lambda: self.manager.nav(device_serial, nav, session=sid, expected_state=state),
             )
 
     def launch_app(
@@ -574,7 +574,9 @@ class PhoneService:
                 before_fingerprint=TaskRuntime.fingerprint(self._state_binding(device_serial, state)),
                 device_serial=device_serial,
                 extra_audit={"package": package},
-                call=lambda: self.manager.launch_app(device_serial, package, session=sid),
+                call=lambda: self.manager.launch_app(
+                    device_serial, package, session=sid, expected_state=state,
+                ),
             )
 
     # -- 执行 ---------------------------------------------------------------
@@ -616,22 +618,20 @@ class PhoneService:
         self._audit("attempt", **base)
         started = time.perf_counter()
         try:
-            self.runtime.mark_dispatched(execution)
-        except Exception as exc:  # noqa: BLE001 - 发送前失败必须保持 rejected/未发送
-            try:
-                self.runtime.fail_action(execution, exc)
-            except Exception:
-                pass
-            self._audit(
-                "blocked", **base, ok=False,
-                error=str(getattr(exc, "code", type(exc).__name__)),
-                elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
-            )
-            raise
-        try:
-            result = call()
-        except Exception as exc:  # noqa: BLE001 - 已投递动作的异常只能如实回 uncertain
-            self.manager.invalidate_evidence(device_serial, session=sid)
+            with execution_scope(execution):
+                result = call()
+        except Exception as exc:  # noqa: BLE001 - 仅实际投递后的异常才是 uncertain
+            if not receipt.irreversible:
+                try:
+                    self.runtime.fail_action(execution, exc)
+                except Exception:
+                    pass
+                self._audit(
+                    "blocked", **base, ok=False,
+                    error=str(getattr(exc, "code", type(exc).__name__)),
+                    elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
+                )
+                raise
             out = self._uncertain(execution, exc)
             self._audit(
                 "done", **base, ok=False, uncertain=True,

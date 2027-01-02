@@ -192,3 +192,114 @@ def test_concurrent_submissions_share_one_slot(cfg, monkeypatch):
     assert sum(result["ok"] for result in results) == 1
     assert any(result.get("error") == "TOO_MANY_TASKS" for result in results)
     spawn.assert_called_once()
+
+
+@pytest.mark.parametrize("cancel", ["stop", "reset_session"])
+def test_cancel_publishes_terminal_event_for_every_turn(cfg, monkeypatch, cancel):
+    hub = brain.HubBrain(cfg)
+    started, release = Event(), Event()
+    events = []
+    hub.add_listener(events.append)
+
+    def execute(*args, **kwargs):
+        started.set()
+        assert release.wait(4)
+        return {"ok": True, "answer": "已取消"}
+
+    monkeypatch.setattr(hub, "_run", execute)
+    first = hub.ask("第一条", async_mode=True, sync=False)
+    try:
+        assert started.wait(2)
+        second = hub.ask("第二条", async_mode=True, sync=False, source="telegram", client_id="chat")
+        assert second["queued"]
+        getattr(hub, cancel)()
+    finally:
+        release.set()
+    for turn in (first, second):
+        result = hub.wait_turn(turn["turn_id"], timeout=2)
+        assert result["error"] in {"BRAIN_STOPPED", "SESSION_RESET"}
+    # wait_turn 可能在通知发布前被唤醒，读取 busy 以等待本轮释放锁。
+    assert not hub.busy
+    done = [e for e in events if e["type"] == "brain.turn.completed"]
+    assert sorted(e["turn_id"] for e in done) == sorted([first["turn_id"], second["turn_id"]])
+    assert all(not e["ok"] and e["error"] for e in done)
+    queued = next(e for e in done if e["turn_id"] == second["turn_id"])
+    assert (queued["source"], queued["client_id"]) == ("telegram", "chat")
+
+
+def test_queue_order_survives_slow_sync(cfg, monkeypatch):
+    hub = brain.HubBrain(cfg)
+    started, release, syncing, synced = Event(), Event(), Event(), Event()
+    prompts = []
+
+    def execute(text, *args, **kwargs):
+        prompts.append(text)
+        if text == "A":
+            started.set()
+            assert release.wait(4)
+        return {"ok": True, "answer": text, "session_id": "s1"}
+
+    def sync(**kwargs):
+        syncing.set()
+        assert synced.wait(4)
+
+    monkeypatch.setattr(hub, "_run", execute)
+    monkeypatch.setattr(hub, "_sync_exchange", sync)
+    hub.ask("A", async_mode=True)
+    try:
+        assert started.wait(2)
+        second = hub.ask("B", async_mode=True, sync=False)
+        release.set()
+        assert syncing.wait(2)
+        third = hub.ask("C", async_mode=True, sync=False)
+    finally:
+        release.set()
+        synced.set()
+    for turn in (second, third):
+        assert hub.wait_turn(turn["turn_id"], timeout=2)["ok"]
+    assert prompts == ["A", "B", "C"]
+
+
+def test_error_after_turn_start_does_not_replay_user_command(cfg, monkeypatch):
+    hub = brain.HubBrain(cfg)
+    hub._save_session("existing", 1, "")
+    execute = Mock(return_value={
+        "ok": False, "message": "project is archived",
+        "timings": {"turn_start": {"sent_at": 1}},
+    })
+    monkeypatch.setattr(hub, "_run", execute)
+    result = hub.ask("提交一次", sync=False)
+    assert not result["ok"]
+    execute.assert_called_once()
+
+
+def test_only_deleting_current_conversation_detaches_session(cfg, monkeypatch):
+    hub = brain.HubBrain(cfg)
+    execute = Mock(return_value={"ok": True, "answer": "答复", "session_id": "sid"})
+    monkeypatch.setattr(hub, "_run", execute)
+    older = hub.ask("历史", sync=False)
+    hub.reset_session()
+    current = hub.ask("当前", sync=False)
+    assert conversations.delete_conversation(cfg.state_dir, older["conversation_id"])
+    assert hub._load_session() == ("sid", 1, current["conversation_id"])
+    assert conversations.delete_conversation(cfg.state_dir, current["conversation_id"])
+    assert hub._load_session() == ("", 0, "")
+    hub.ask("新话题", sync=False)
+    assert execute.call_args.args == ("新话题", "")
+
+
+def test_codex_uses_most_specific_project_across_pages(tmp_path):
+    from say_pilot.hub.appserver import _CodexRun
+
+    def page(name, root, cursor):
+        return {"result": {
+            "data": [{"id": name, "roots": [{"path": str(root)}]}],
+            "nextCursor": cursor,
+        }}, ""
+
+    run = _CodexRun.__new__(_CodexRun)
+    run.brain = True
+    run.cwd = str(tmp_path / "project")
+    run._request = Mock(side_effect=[page("parent", tmp_path, "next"), page("child", run.cwd, "")])
+    assert run._project_id_for_brain() == "child"
+    assert run._request.call_args.args == ("project/list", {"limit": 200, "cursor": "next"})

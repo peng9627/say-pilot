@@ -51,11 +51,16 @@ class _FakePB:
             list(items) if items is not None else [_FakePBItem({"public.utf8-plain-text": b"saved"})]
         )
         self.written: list[list[_FakePBItem]] = []
+        self.revision = 0
+
+    def changeCount(self):  # noqa: N802
+        return self.revision
 
     def pasteboardItems(self):  # noqa: N802
         return list(self.items)
 
     def clearContents(self):  # noqa: N802
+        self.revision += 1
         self.items = []
 
     def writeObjects_(self, objs):  # noqa: N802
@@ -512,7 +517,7 @@ def test_execute_drag(fake_q, monkeypatch):
     assert not coords.is_coord_action("set_value")
 
 
-def test_mac_type_text_waits_before_restoring_clipboard(monkeypatch):
+def test_mac_type_text_waits_before_restoring_clipboard(monkeypatch, fake_pasteboard):
     """贴完必须等一会儿再还原剪贴板，否则文本静默丢失。
 
     还原得越早，目标应用读到旧剪贴板内容的概率越高。真机复现（文本编辑，
@@ -523,7 +528,6 @@ def test_mac_type_text_waits_before_restoring_clipboard(monkeypatch):
     order: list[str] = []
     Q = _FakeQ()
     monkeypatch.setattr(coords, "_Quartz", lambda: Q)
-    monkeypatch.setattr(coords, "_snapshot_pasteboard", lambda: ["snap"])
     monkeypatch.setattr(coords, "_restore_pasteboard", lambda items: order.append("restore"))
     monkeypatch.setattr(coords.time, "sleep", lambda s: order.append(f"sleep:{s:.3f}"))
 
@@ -532,6 +536,7 @@ def test_mac_type_text_waits_before_restoring_clipboard(monkeypatch):
 
     def fake_run(*a, **kw):
         order.append("pbcopy")
+        fake_pasteboard.clearContents()
         return _Done()
 
     monkeypatch.setattr("subprocess.run", fake_run)
@@ -575,10 +580,11 @@ def test_snapshot_does_not_rely_on_item_copy(fake_pasteboard):
     type_text → 哨兵消失）。这里锁的是「快照拿得到东西」。
     """
     snap = coords._snapshot_pasteboard()
-    assert snap == [("public.utf8-plain-text", b"saved")]
+    assert snap[0] is not fake_pasteboard.items[0]
+    assert snap[0]._data == {"public.utf8-plain-text": b"saved"}
 
     fake_pasteboard.items = [_FakePBItem({"a/b": b"x", "c/d": b"y"})]
-    assert coords._snapshot_pasteboard() == [("a/b", b"x"), ("c/d", b"y")]
+    assert coords._snapshot_pasteboard()[0]._data == {"a/b": b"x", "c/d": b"y"}
 
 
 def test_restore_roundtrips_snapshot(fake_pasteboard):
@@ -598,3 +604,58 @@ def test_restore_is_noop_when_snapshot_unavailable(fake_pasteboard):
     coords._restore_pasteboard(None)
     assert fake_pasteboard.written == []
     assert fake_pasteboard.items[0].dataForType_("a/b") == b"keep"
+
+
+def test_mac_paste_retains_multiple_items_with_the_same_type(monkeypatch, fake_q, fake_pasteboard):
+    files = [
+        {"public.file-url": b"file:///a", "public.utf8-plain-text": b"a"},
+        {"public.file-url": b"file:///b", "public.utf8-plain-text": b"b"},
+    ]
+    fake_pasteboard.items = [_FakePBItem(data) for data in files]
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: fake_pasteboard.clearContents())
+    monkeypatch.setattr(coords.time, "sleep", lambda _: None)
+    coords._mac_type_text("hello")
+    assert fake_q.keys()
+    assert [item._data for item in fake_pasteboard.items] == files
+
+
+def test_mac_paste_aborts_before_copy_on_incomplete_snapshot(monkeypatch, fake_q, fake_pasteboard):
+    incomplete = _FakePBItem({"text": b"a", "public.file-url": b"file:///a"})
+    monkeypatch.setattr(incomplete, "dataForType_", lambda uti: b"a" if uti == "text" else None)
+    fake_pasteboard.items = [incomplete]
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: pytest.fail("快照不完整不应调用 pbcopy"))
+    with pytest.raises(SayPilotError, match="剪贴板"):
+        coords._mac_type_text("hello")
+    assert not fake_q.keys()
+    assert fake_pasteboard.items == [incomplete]
+
+
+def test_mac_paste_does_not_paste_old_content_when_pbcopy_does_nothing(
+    monkeypatch, fake_q, fake_pasteboard,
+):
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: None)
+    with pytest.raises(SayPilotError, match="剪贴板未更新"):
+        coords._mac_type_text("hello")
+    assert not fake_q.keys()
+    assert not fake_pasteboard.written
+
+
+@pytest.mark.parametrize("before_paste", [True, False])
+def test_mac_paste_preserves_new_copy(monkeypatch, fake_q, fake_pasteboard, before_paste):
+    latest = _FakePBItem({"public.utf8-plain-text": b"new"})
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: fake_pasteboard.clearContents())
+
+    def copy_on_wait(delay):
+        if delay == (coords.PASTE_SETTLE_SEC if before_paste else coords.PASTE_RESTORE_DELAY_SEC):
+            fake_pasteboard.clearContents()
+            fake_pasteboard.writeObjects_([latest])
+
+    monkeypatch.setattr(coords.time, "sleep", copy_on_wait)
+    if before_paste:
+        with pytest.raises(SayPilotError, match="剪贴板"):
+            coords._mac_type_text("hello")
+        assert not fake_q.keys()
+    else:
+        coords._mac_type_text("hello")
+        assert fake_q.keys()
+    assert fake_pasteboard.items == [latest]

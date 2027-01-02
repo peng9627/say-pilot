@@ -1,8 +1,17 @@
 import { HubCenterDurableObject } from "./center.js";
-import { APP_HTML, LOGIN_HTML } from "./ui.js";
+import { sendTelegramMessage, telegramApi } from "./telegram.js";
+import { LOGIN_HTML, renderChat } from "./ui.js";
+import template from "../../desktop-ui/chat/index.html";
+import style from "../../desktop-ui/chat/chat.css";
+import markdown from "../../desktop-ui/chat/markdown.js";
+import transport from "../../desktop-ui/chat/transport.js";
+import events from "../../desktop-ui/chat/events.js";
+import chat from "../../desktop-ui/chat/chat.js";
 import { validateAttachments } from "./attachments.js";
 
 export { HubCenterDurableObject };
+
+const APP_HTML = renderChat(template, style, markdown, transport, events, chat);
 
 const COOKIE_NAME = "say_pilot_session";
 const SESSION_TTL = 7 * 24 * 3600;
@@ -434,42 +443,6 @@ async function handleAgent(request, env, url) {
   return callCenter(env, target, payload);
 }
 
-async function sendTelegramMessage(env, chatId, text) {
-  const token = String(env.TELEGRAM_BOT_TOKEN || "");
-  if (!token || !chatId) return 0;
-  const value = String(text || "").trim();
-  if (!value) return 0;
-  const chunks = [];
-  for (let offset = 0; offset < value.length; offset += 3900) chunks.push(value.slice(offset, offset + 3900));
-  let firstMessageId = 0;
-  for (const chunk of chunks) {
-    try {
-      const response = await fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ chat_id: chatId, text: chunk, disable_web_page_preview: true }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (response.ok && data && data.ok && data.result && !firstMessageId) {
-        firstMessageId = Number(data.result.message_id || 0) || 0;
-      }
-    } catch {
-      continue;
-    }
-  }
-  return firstMessageId;
-}
-
-async function editTelegramMessage(env, chatId, messageId, text) {
-  if (!chatId || !messageId) return false;
-  const result = await telegramApi(env, "editMessageText", {
-    chat_id: chatId,
-    message_id: messageId,
-    text: String(text || "").slice(0, 3900),
-    disable_web_page_preview: true,
-  });
-  return !!result.ok;
-}
 function shortenText(value, limit = 800) {
   const text = String(value || "").trim();
   return text.length > limit ? text.slice(0, limit).trim() + "…" : text;
@@ -686,8 +659,9 @@ async function handleTelegramWebhook(request, env) {
     const { data } = await callCenterJson(env, "/internal/new", {
       source: "telegram",
       telegram_user_id: userId,
+      telegram: { chat_id: chatId },
     });
-    await sendTelegramMessage(env, chatId, data.ok ? "已开启新对话。" : data.message || "开启新对话失败。");
+    await sendTelegramMessage(env, chatId, data.ok ? "已排队，等待电脑开启新对话。" : data.message || "开启新对话失败。");
     return json({ ok: true });
   }
   if (text === "/status") {
@@ -704,9 +678,7 @@ async function handleTelegramWebhook(request, env) {
     });
     if (!data.ok) {
       const failure = data.message || "停止大脑失败。";
-      if (!(await editTelegramMessage(env, chatId, placeholderId, failure))) {
-        await sendTelegramMessage(env, chatId, failure);
-      }
+      await sendTelegramMessage(env, chatId, failure, { messageId: placeholderId });
     }
     return json({ ok: true });
   }
@@ -779,28 +751,13 @@ async function handleTelegramWebhook(request, env) {
   if (!data.ok) {
     const prefix = data.error === "NO_HOST_SELECTED" ? "" : "处理失败：";
     const failure = prefix + (data.message || data.error || "未知错误");
-    if (!(await editTelegramMessage(env, chatId, placeholderId, failure))) {
-      await sendTelegramMessage(env, chatId, failure);
-    }
+    await sendTelegramMessage(env, chatId, failure, { messageId: placeholderId });
   } else if (data.online === false) {
     const name = data.host_name || data.host_id || "所选电脑";
     const queued = name + " 当前未连接，消息已排队；上线后会自动处理并回复。";
-    if (!(await editTelegramMessage(env, chatId, placeholderId, queued))) {
-      await sendTelegramMessage(env, chatId, queued);
-    }
+    await sendTelegramMessage(env, chatId, queued, { messageId: placeholderId });
   }
   return json({ ok: true });
-}
-
-async function telegramApi(env, method, payload) {
-  const token = String(env.TELEGRAM_BOT_TOKEN || "");
-  if (!token) return { ok: false, description: "TELEGRAM_BOT_TOKEN 未配置" };
-  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return response.json().catch(() => ({ ok: false, description: `Telegram HTTP ${response.status}` }));
 }
 
 async function handleTelegramAdmin(request, env, url, method) {

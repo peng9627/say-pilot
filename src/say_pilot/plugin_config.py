@@ -53,13 +53,18 @@ ALLOWED_KEYS = frozenset({
     "SAY_PILOT_HUB_HOST_NAME",
     "SAY_PILOT_HUB_CLOUD_URL",
     "SAY_PILOT_HUB_CLOUD_TOKEN",
+    "SAY_PILOT_HUB_TELEGRAM_TOKEN",
+    "SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS",
+    "SAY_PILOT_HUB_TELEGRAM_PROXY",
+})
+
+
+# 旧版本地网页配置仅在读取时忽略，更新其他设置时保留用户文件原文。
+_RETIRED_KEYS = frozenset({
     "SAY_PILOT_HUB_WEB_HOST",
     "SAY_PILOT_HUB_WEB_PORT",
     "SAY_PILOT_HUB_WEB_USERS",
     "SAY_PILOT_HUB_WEB_SECRET",
-    "SAY_PILOT_HUB_TELEGRAM_TOKEN",
-    "SAY_PILOT_HUB_TELEGRAM_ALLOWED_USERS",
-    "SAY_PILOT_HUB_TELEGRAM_PROXY",
 })
 
 
@@ -164,6 +169,8 @@ def load_config(path: str | Path | None = None) -> PluginConfig:
             "使用顶层 KEY = \"value\" 语法；字符串要加引号，完整示例见技能文档",
         ) from exc
 
+    for key in _RETIRED_KEYS:
+        data.pop(key, None)
     unknown = sorted(set(data) - ALLOWED_KEYS)
     if unknown:
         raise ConfigError(

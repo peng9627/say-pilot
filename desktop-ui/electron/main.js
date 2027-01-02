@@ -13,7 +13,7 @@ const FALLBACK_TRAY_ICON =
   'iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAAAd0lEQVR4nGNgGGyAEZ9k8YOj/5H5vQrWONUzEmMAOsBmIBOphuBSw0SqIbjUsjAQAHNs4uDslCOLcKpjIsc12PRghBEu12DjIwO8BpECmKhuUC+WtIEeuClofGQ9VHMRI7oAsbHXi+YDDBfhy08MeNRQLdMOPgAAS/QvSeTddiAAAAAASUVORK5CYII=';
 
 let mainWindow = null;
-let historyWindow = null;
+let localAppWindow = null;
 let settingsWindow = null;
 let tray = null;
 let bridgeChild = null;
@@ -28,12 +28,11 @@ const pendingBridgeCommands = new Map();
 let compactShrinkTimer = null;
 const ALLOWED_BRIDGE_ACTIONS = new Set([
   'toggle', 'interrupt', 'close_session',
-  'start_local_web', 'stop_local_web', 'toggle_local_web', 'open_local_web',
-  'snapshot', 'get_settings', 'settings', 'apply_settings', 'save_settings',
+  'snapshot', 'get_chat_state', 'get_settings', 'settings', 'apply_settings', 'save_settings',
   'ask', 'send_exchange', 'exchange', 'steer', 'brain_steer',
   'open_cloud_web', 'stop_brain',
   'list_conversations', 'conversation_list', 'get_conversation', 'conversation_detail',
-  'delete_conversation', 'decide_approval', 'approval_decide', 'close_window',
+  'delete_conversation', 'reset_session', 'decide_approval', 'approval_decide', 'close_window',
   'select_directory',
 ]);
 
@@ -76,21 +75,21 @@ function sendWindowCommand(command) {
   }
 }
 
-function openHistoryWindow() {
-  if (historyWindow && !historyWindow.isDestroyed()) {
-    if (historyWindow.isMinimized()) {
-      historyWindow.restore();
+function openLocalAppWindow() {
+  if (localAppWindow && !localAppWindow.isDestroyed()) {
+    if (localAppWindow.isMinimized()) {
+      localAppWindow.restore();
     }
-    historyWindow.show();
-    historyWindow.focus();
+    localAppWindow.show();
+    localAppWindow.focus();
     return;
   }
-  historyWindow = new BrowserWindow({
+  localAppWindow = new BrowserWindow({
     width: 980,
     height: 680,
     minWidth: 720,
     minHeight: 480,
-    title: '大脑聊天记录',
+    title: 'say-pilot 本地应用',
     backgroundColor: '#0b1220',
     show: false,
     webPreferences: {
@@ -101,14 +100,14 @@ function openHistoryWindow() {
       backgroundThrottling: false,
     },
   });
-  historyWindow.once('ready-to-show', function () {
-    historyWindow.show();
-    historyWindow.focus();
+  localAppWindow.once('ready-to-show', function () {
+    localAppWindow.show();
+    localAppWindow.focus();
   });
-  historyWindow.on('closed', function () {
-    historyWindow = null;
+  localAppWindow.on('closed', function () {
+    localAppWindow = null;
   });
-  historyWindow.loadFile(path.join(rendererDirectory(), 'history.html'));
+  localAppWindow.loadFile(path.join(rendererDirectory(), 'chat', 'index.html'));
 }
 
 function openSettingsWindow() {
@@ -207,13 +206,19 @@ function createTray() {
 }
 
 function broadcast(payload) {
+  if (payload.type === 'chat.event') {
+    if (localAppWindow && !localAppWindow.isDestroyed()) {
+      localAppWindow.webContents.send('bridge-event', payload.event);
+    }
+    return;
+  }
   let delivered = false;
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('bridge-event', payload);
     delivered = true;
   }
-  if (historyWindow && !historyWindow.isDestroyed()) {
-    historyWindow.webContents.send('bridge-event', payload);
+  if (localAppWindow && !localAppWindow.isDestroyed()) {
+    localAppWindow.webContents.send('bridge-event', payload);
     delivered = true;
   }
   if (payload && payload.fatal && !delivered) {
@@ -529,7 +534,7 @@ async function ensureMicrophonePermission() {
   };
 }
 
-function setPanelMode(mode) {
+function setPanelMode(mode, reducedMotion = false) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
@@ -538,12 +543,12 @@ function setPanelMode(mode) {
     clearTimeout(compactShrinkTimer);
     compactShrinkTimer = null;
   }
-  const size = {
-    width: DETAIL_SIZE.width,
-    height: nextMode === 'detail' ? DETAIL_SIZE.height : COMPACT_SIZE.height,
-  };
   const bounds = mainWindow.getBounds();
   const area = screen.getDisplayMatching(bounds).workArea;
+  const size = {
+    width: DETAIL_SIZE.width,
+    height: nextMode === 'detail' ? Math.min(DETAIL_SIZE.height, area.height) : COMPACT_SIZE.height,
+  };
   const maxX = Math.max(area.x, area.x + area.width - size.width);
   const maxY = Math.max(area.y, area.y + area.height - size.height);
   const next = {
@@ -561,7 +566,7 @@ function setPanelMode(mode) {
     mainWindow.setBounds(next, false);
     return;
   }
-  if (nextMode === 'compact' && mainWindow.isVisible()) {
+  if (nextMode === 'compact' && !reducedMotion && mainWindow.isVisible()) {
     compactShrinkTimer = setTimeout(function () {
       compactShrinkTimer = null;
       if (!mainWindow || mainWindow.isDestroyed()) {
@@ -584,15 +589,15 @@ function registerIpc() {
   ipcMain.handle('say-pilot:command', async function (_event, command, payload) {
     const args = payload && typeof payload === 'object' ? payload : {};
     if (command === 'set_panel_mode') {
-      setPanelMode(String(args.mode || 'compact'));
+      setPanelMode(String(args.mode || 'compact'), args.reducedMotion === true);
       return { ok: true };
     }
     if (command === 'hide_window') {
       hideMainWindow();
       return { ok: true };
     }
-    if (command === 'open_history_window') {
-      openHistoryWindow();
+    if (command === 'open_local_app_window') {
+      openLocalAppWindow();
       return { ok: true };
     }
     if (command === 'open_settings_window') {

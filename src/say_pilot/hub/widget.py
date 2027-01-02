@@ -7,7 +7,6 @@ import sys
 import threading
 import time
 import tkinter as tk
-import webbrowser
 from tkinter import filedialog, messagebox
 from pathlib import Path
 from typing import Any, Callable
@@ -65,7 +64,6 @@ class _FlatButton(tk.Label):
         self._hover_fg = activeforeground or fg
         self._hovering = False
         self._pressed = False
-        self._enabled = True
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Enter>", self._on_enter)
@@ -81,37 +79,16 @@ class _FlatButton(tk.Label):
         self._hover_bg = activebackground
         self._paint()
 
-    def set_enabled(self, enabled: bool) -> None:
-        self._enabled = bool(enabled)
-        if not self._enabled:
-            self._hovering = False
-            self._pressed = False
-        self.configure(
-            takefocus=1 if self._enabled else 0,
-            cursor="hand2" if self._enabled else "arrow",
-        )
-        self._paint()
-
     def _paint(self) -> None:
-        if not self._enabled:
-            self.configure(
-                bg=self._normal_bg,
-                fg="#6B7280",
-                highlightbackground=self._normal_bg,
-            )
-            return
         active = self._hovering or self._pressed
         bg = self._hover_bg if active else self._normal_bg
         fg = self._hover_fg if active else self._normal_fg
         self.configure(bg=bg, fg=fg, highlightbackground=bg)
 
     def _on_key(self, _event: Any) -> None:
-        if self._enabled:
-            self._command()
+        self._command()
 
     def _on_enter(self, _event: Any) -> None:
-        if not self._enabled:
-            return
         self._hovering = True
         self._paint()
 
@@ -121,8 +98,6 @@ class _FlatButton(tk.Label):
         self._paint()
 
     def _on_press(self, _event: Any) -> None:
-        if not self._enabled:
-            return
         self.focus_set()
         self._pressed = True
         self._paint()
@@ -146,8 +121,7 @@ class HubWidget:
         language: str | None = None,
         speak_reply: bool = True,
         on_open_web: Callable[[], None] | None = None,
-        open_web_label: str = "打开网页",
-        local_web: Any | None = None,
+        open_web_label: str = "云端网页",
     ) -> None:
         self.hub = hub
         self.max_seconds = max_seconds
@@ -156,14 +130,6 @@ class HubWidget:
         self.speak_reply = speak_reply
         self.on_open_web = on_open_web
         self.open_web_label = open_web_label
-        self.local_web = local_web
-        self._local_web_busy = False
-        self._local_web_pending_action = ""
-        self._local_web_error = ""
-        self._local_web_button: _FlatButton | None = None
-        self._local_web_open_button: _FlatButton | None = None
-        self._web_status: tk.Label | None = None
-        self._web_panel: tk.Frame | None = None
         self._cloud_web_button: _FlatButton | None = None
         self._settings_button: _FlatButton | None = None
         self._settings_window: tk.Toplevel | None = None
@@ -179,8 +145,8 @@ class HubWidget:
         self._answer_streaming = False
         self._stream_text = ""
         self._stream_activities: list[dict[str, Any]] = []
-        self._base_width = 460 if local_web is not None else 420
-        self._base_height = 400 if local_web is not None else 330
+        self._base_width = 420
+        self._base_height = 330
         self._queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._loop: HubVoiceLoop | None = None
         self._listening = False
@@ -353,9 +319,6 @@ class HubWidget:
         )
         answer_frame.pack(fill="both", expand=True, padx=14)
 
-        if self.local_web is not None:
-            self._build_web_panel(family)
-
         self._approval = tk.Frame(self._root, bg="#3B2F12")
         self._approval_label = tk.Label(
             self._approval,
@@ -442,190 +405,6 @@ class HubWidget:
     def _set_answer(self, value: str, *, scroll_end: bool = False) -> None:
         self._answer_text = value
         self._write_scroll_text(self._answer, value, scroll_end=scroll_end)
-
-    def _build_web_panel(self, family: str) -> None:
-        panel = tk.Frame(self._root, bg=PANEL)
-        self._web_panel = panel
-        panel.pack(side="bottom", fill="x", padx=14, pady=(8, 0))
-        controls = tk.Frame(panel, bg=PANEL)
-        controls.pack(fill="x", padx=10, pady=(6, 0))
-        tk.Label(
-            controls,
-            text="本地网页",
-            bg=PANEL,
-            fg=TEXT,
-            font=(family, 11, "bold"),
-        ).pack(side="left")
-        self._local_web_button = _FlatButton(
-            controls,
-            text="打开本地网页",
-            command=self._toggle_local_web,
-            bg="#047857",
-            fg=TEXT,
-            activebackground="#065F46",
-            activeforeground=TEXT,
-            padx=10,
-            pady=3,
-            font=(family, 10, "bold"),
-        )
-        self._local_web_button.pack(side="right")
-        self._local_web_open_button = _FlatButton(
-            controls,
-            text="打开浏览器",
-            command=self._open_local_web,
-            bg=START,
-            fg=TEXT,
-            activebackground=START_HOVER,
-            activeforeground=TEXT,
-            padx=10,
-            pady=3,
-            font=(family, 10, "bold"),
-        )
-        self._local_web_open_button.pack(side="right", padx=(0, 6))
-        self._web_status = tk.Label(
-            panel,
-            text="",
-            bg=PANEL,
-            fg=MUTED,
-            font=(family, 10),
-            anchor="w",
-            justify="left",
-            wraplength=396,
-        )
-        self._web_status.pack(fill="x", padx=10, pady=(4, 6))
-        self._refresh_local_web_ui()
-
-    def _refresh_local_web_ui(self) -> None:
-        if self._web_status is None:
-            return
-        local_web = self.local_web
-        approval = getattr(self, "_approval", None)
-        approval_visible = bool(approval and approval.winfo_manager())
-        height = self._base_height + (60 if approval_visible else 0)
-        if local_web is None:
-            text = "使用云端网页"
-            self._toggle_web_panel(False)
-        elif self._local_web_busy:
-            text = "正在开启…" if self._local_web_pending_action == "start" else "正在关闭…"
-            self._toggle_web_panel(True)
-        elif not getattr(local_web, "configured", False):
-            text = "未配置网页账号，请设置 SAY_PILOT_HUB_WEB_USERS"
-            self._toggle_web_panel(True)
-        elif getattr(local_web, "running", False):
-            text = f"已开启 · {local_web.url}"
-            self._toggle_web_panel(True)
-        elif self._local_web_error or getattr(local_web, "error", ""):
-            message = self._local_web_error or str(getattr(local_web, "error", "") or "")
-            text = f"操作失败：{self._format_local_web_error(message)}"
-            self._toggle_web_panel(True)
-        else:
-            text = "已关闭"
-            self._toggle_web_panel(True)
-        try:
-            self._web_status.configure(text=text)
-            self._root.geometry(f"{self._base_width}x{height}")
-            if self._local_web_button is not None:
-                running = bool(local_web and getattr(local_web, "running", False))
-                configured = bool(local_web and getattr(local_web, "configured", False))
-                if self._local_web_busy:
-                    self._local_web_button.set_text("处理中…")
-                    self._local_web_button.set_colors(PANEL, BORDER)
-                elif not configured:
-                    self._local_web_button.set_text("未配置账号")
-                    self._local_web_button.set_colors(PANEL, BORDER)
-                elif running:
-                    self._local_web_button.set_text("关闭本地网页")
-                    self._local_web_button.set_colors(STOP, STOP_HOVER)
-                else:
-                    self._local_web_button.set_text("打开本地网页")
-                    self._local_web_button.set_colors("#047857", "#065F46")
-                self._local_web_button.set_enabled(configured and not self._local_web_busy)
-            if self._local_web_open_button is not None:
-                can_open = bool(local_web and getattr(local_web, "running", False))
-                self._local_web_open_button.set_colors(
-                    START if can_open else PANEL,
-                    START_HOVER if can_open else PANEL,
-                )
-                self._local_web_open_button.set_enabled(can_open and not self._local_web_busy)
-        except tk.TclError:
-            pass
-
-    @staticmethod
-    def _format_local_web_error(value: Any) -> str:
-        text = " ".join(str(value or "").split())
-        if not text:
-            return "未知错误"
-        return text if len(text) <= 24 else text[:23] + "…"
-
-    def _toggle_web_panel(self, visible: bool) -> None:
-        panel = self._web_panel
-        if panel is None:
-            return
-        try:
-            if visible and not panel.winfo_manager():
-                panel.pack(side="bottom", fill="x", padx=14, pady=(8, 0))
-            elif not visible and panel.winfo_manager():
-                panel.pack_forget()
-        except tk.TclError:
-            pass
-
-    def _toggle_local_web(self) -> None:
-        if self.local_web is None or self._local_web_busy:
-            return
-        if not getattr(self.local_web, "configured", False):
-            if self._web_status is not None:
-                try:
-                    self._web_status.configure(
-                        text="未配置网页账号，请设置 SAY_PILOT_HUB_WEB_USERS"
-                    )
-                except tk.TclError:
-                    pass
-            return
-        self._local_web_busy = True
-        self._local_web_error = ""
-        action = "stop" if getattr(self.local_web, "running", False) else "start"
-        self._local_web_pending_action = action
-        self._refresh_local_web_ui()
-
-        def worker() -> None:
-            if action == "stop":
-                try:
-                    self.local_web.stop()
-                except Exception as exc:  # noqa: BLE001 - 展示错误，不中断界面
-                    self._queue.put({"type": "local_web", "action": action, "ok": False, "message": str(exc)})
-                    return
-                self._queue.put({"type": "local_web", "action": action, "ok": True, "url": ""})
-                return
-            try:
-                url = self.local_web.start()
-            except Exception as exc:  # noqa: BLE001 - 展示错误，不中断界面
-                self._queue.put({"type": "local_web", "action": action, "ok": False, "message": str(exc)})
-                return
-            self._queue.put({"type": "local_web", "action": action, "ok": True, "url": url})
-
-        threading.Thread(target=worker, name=f"say-pilot-local-web-{action}", daemon=True).start()
-
-    def _open_local_web(self) -> None:
-        local_web = self.local_web
-        if local_web is None or not getattr(local_web, "running", False):
-            return
-        url = str(getattr(local_web, "url", "") or "")
-        if not url:
-            return
-        try:
-            opened = webbrowser.open(url)
-        except Exception as exc:  # noqa: BLE001 - 展示错误，不中断界面
-            if self._web_status is not None:
-                try:
-                    self._web_status.configure(text=f"打开浏览器失败：{type(exc).__name__}")
-                except tk.TclError:
-                    pass
-            return
-        if opened is False and self._web_status is not None:
-            try:
-                self._web_status.configure(text=f"无法打开浏览器 · {url}")
-            except tk.TclError:
-                pass
 
     def _on_event(self, event: dict[str, Any]) -> None:
         self._queue.put(event)
@@ -941,15 +720,6 @@ class HubWidget:
                     self._history_status.configure(text=str(event.get("message") or ""))
                 except tk.TclError:
                     pass
-        elif kind == "local_web":
-            self._local_web_busy = False
-            self._local_web_pending_action = ""
-            self._local_web_error = (
-                ""
-                if event.get("ok")
-                else self._format_local_web_error(event.get("message"))
-            )
-            self._refresh_local_web_ui()
 
     def _current_settings(self) -> dict[str, str]:
         getter = getattr(self.hub, "settings", None)
@@ -1541,7 +1311,7 @@ class HubWidget:
             text_widget.configure(state="normal")
             text_widget.delete("1.0", "end")
             if not self._history_ids:
-                text_widget.insert("end", "还没有会话记录。去语音、网页或 Telegram 说一句话就会出现在这里。")
+                text_widget.insert("end", "还没有会话记录。在桌面、云端网页或 Telegram 发送消息后，就会在这里看到记录。")
             text_widget.configure(state="disabled")
             return
         messages = detail.get("messages") or []
@@ -1638,11 +1408,6 @@ class HubWidget:
         if loop is not None:
             loop.stop()
             loop.wait(1.5)
-        if self.local_web is not None:
-            try:
-                self.local_web.stop()
-            except Exception:  # noqa: BLE001 - 退出时尽力释放本地网页端口
-                pass
         remove_listener = getattr(self.hub, "remove_listener", None)
         if callable(remove_listener):
             remove_listener(self._on_event)

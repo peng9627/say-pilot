@@ -16,8 +16,10 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Any, Protocol
+import uuid
+from typing import Any, Callable, Protocol
 
+from .. import task_runtime
 from ..types import ErrorCode, SayPilotError
 from ..vision.diff import _png_rows
 
@@ -368,27 +370,41 @@ class AndroidDeviceManager:
         return target
 
     def state(self, serial: str) -> AndroidDeviceState:
-        target = self.select(serial)
         try:
+            target = self.select(serial)
             state = self.backend.describe(target.serial)
         except AndroidError:
+            self._invalidate_device(serial)
             raise
         except (OSError, subprocess.SubprocessError) as exc:
+            self._invalidate_device(serial)
             raise AndroidError(ErrorCode.ANDROID_STATE_UNAVAILABLE, f"无法读取设备状态：{exc}") from exc
         if not isinstance(state, AndroidDeviceState) or state.width <= 0 or state.height <= 0:
+            self._invalidate_device(serial)
             raise AndroidError(ErrorCode.ANDROID_STATE_UNAVAILABLE, "设备返回了无效屏幕状态")
+        # 即使设备随后恢复原状，已观察到的中断也不能让旧截图重新生效。
+        if not state.screen_on or state.locked or state.secure:
+            self._invalidate_device(serial)
         return state
 
     def state_signature(self, serial: str) -> dict[str, Any]:
         return self.state(serial).to_dict()
 
-    def ready_state(self, serial: str) -> AndroidDeviceState:
+    def ready_state(
+        self, serial: str, *, expected: AndroidDeviceState | None = None,
+    ) -> AndroidDeviceState:
         state = self.state(serial)
         if not state.screen_on:
             raise AndroidError(ErrorCode.ANDROID_SCREEN_OFF, "设备屏幕未点亮")
         if state.locked:
             raise AndroidError(
                 ErrorCode.ANDROID_LOCKED, "设备已锁屏", "先在手机上解锁后重试",
+            )
+        if expected is not None and state != expected:
+            self._invalidate_device(serial)
+            raise AndroidError(
+                ErrorCode.ANDROID_STATE_CHANGED, "发送动作前设备状态已变化",
+                "重新观察设备并确认动作",
             )
         return state
 
@@ -407,43 +423,50 @@ class AndroidDeviceManager:
                 self._evidence.pop(capture_id, None)
 
     def screenshot(self, serial: str, *, session: str | None = None) -> dict[str, Any]:
-        target = self.select(serial)
-        before = self.ready_state(target.serial)
+        before = self.ready_state(serial)
         if before.secure:
             raise AndroidError(
                 ErrorCode.ANDROID_SCREEN_PROTECTED,
                 "当前前台窗口启用了 FLAG_SECURE，无法获取可操作截图",
             )
-        raw = self.backend.screenshot(target.serial)
+        try:
+            raw = self.backend.screenshot(serial)
+        except (AndroidError, OSError, subprocess.SubprocessError):
+            self._invalidate_device(serial)
+            raise
         if not isinstance(raw, bytes) or not raw.startswith(_PNG_MAGIC):
+            self._invalidate_device(serial)
             raise AndroidError(ErrorCode.ANDROID_SCREENSHOT_INVALID, "设备返回的不是 PNG 截图")
         try:
             width, height, channels, rows = _png_rows(raw)
         except Exception as exc:  # noqa: BLE001 - 不可信 PNG 的解析失败必须统一拒绝
+            self._invalidate_device(serial)
             raise AndroidError(
                 ErrorCode.ANDROID_SCREENSHOT_INVALID, "设备截图 PNG 无法解析",
                 "需要 8bit 非隔行 PNG",
             ) from exc
-        state = self.state(target.serial)
+        state = self.state(serial)
         if state != before:
+            self._invalidate_device(serial)
             raise AndroidError(
                 ErrorCode.ANDROID_STALE_EVIDENCE,
                 "截图期间设备状态已经变化",
                 "等界面稳定后重新截图和确认",
             )
         if _is_mostly_black(rows, width, height, channels):
+            self._invalidate_device(serial)
             raise AndroidError(
                 ErrorCode.ANDROID_SCREEN_PROTECTED,
                 "截图几乎全黑，可能是 FLAG_SECURE 或屏幕关闭",
                 "先在设备上解锁并确认画面可见，再重新截图",
             )
         digest = hashlib.sha256(raw).hexdigest()
-        serial_digest = hashlib.sha256(target.serial.encode("utf-8")).hexdigest()[:6]
-        capture_id = f"phone-{serial_digest}-{digest[:12]}"
+        # 相同画面可以由不同会话或任务观察，截图编号必须独立于内容摘要。
+        capture_id = f"phone-{uuid.uuid4().hex}"
         observed_at = time.time()
         epoch, task_id, generation = self._task_context(session)
         evidence = {
-            "platform": "android", "device_serial": target.serial,
+            "platform": "android", "device_serial": serial,
             "capture_id": capture_id, "sha256": digest,
             "width": width, "height": height,
             "state_width": state.width, "state_height": state.height,
@@ -505,7 +528,6 @@ class AndroidDeviceManager:
                     "重新调用 phone_screenshot 并重新确认",
                 )
             if session is not None and evidence.get("session_id") != session:
-                self._evidence.pop(capture_id, None)
                 raise AndroidError(
                     ErrorCode.ANDROID_STALE_EVIDENCE, "手机截图证据属于其他会话",
                     "在当前会话重新截图",
@@ -538,7 +560,7 @@ class AndroidDeviceManager:
             )
             actual = (state.width, state.height, state.rotation, state.foreground_package)
             if expected != actual:
-                self._invalidate_device(serial, session=session)
+                self._invalidate_device(serial)
                 raise AndroidError(
                     ErrorCode.ANDROID_STALE_EVIDENCE,
                     "设备分辨率、旋转方向或前台应用已经变化",
@@ -553,6 +575,16 @@ class AndroidDeviceManager:
             raise AndroidError(ErrorCode.ANDROID_OUT_OF_BOUNDS, f"{label} 必须是整数像素坐标")
         return value
 
+    def _dispatch(self, serial: str, send: Callable[..., None], *args: Any) -> None:
+        # 最后一次设备复核和任务检查都通过后，才将操作标记为已投递。
+        task_runtime.checkpoint("before_dispatch")
+        task_runtime.mark_dispatched()
+        try:
+            send(serial, *args)
+        finally:
+            # ADB 失败也可能已在设备上生效，同设备的所有会话都需重新观察。
+            self._invalidate_device(serial)
+
     def tap(self, serial: str, capture_id: str, x: int, y: int, *, session: str | None = None) -> dict[str, Any]:
         x = self._coordinate(x, "x")
         y = self._coordinate(y, "y")
@@ -562,8 +594,7 @@ class AndroidDeviceManager:
                 ErrorCode.ANDROID_OUT_OF_BOUNDS, "点击坐标超出当前截图边界",
                 details={"width": evidence["width"], "height": evidence["height"]},
             )
-        self.backend.tap(serial, x, y)
-        self._invalidate_device(serial)
+        self._dispatch(serial, self.backend.tap, x, y)
         return {
             "ok": True, "platform": "android", "device_serial": serial,
             "capture_id": capture_id, "x": x, "y": y, "target_verified": False,
@@ -581,8 +612,7 @@ class AndroidDeviceManager:
         for label, x, y in (("起点", x1, y1), ("终点", x2, y2)):
             if not (0 <= x < evidence["width"] and 0 <= y < evidence["height"]):
                 raise AndroidError(ErrorCode.ANDROID_OUT_OF_BOUNDS, f"滑动{label}超出当前截图边界")
-        self.backend.swipe(serial, x1, y1, x2, y2, duration_ms)
-        self._invalidate_device(serial)
+        self._dispatch(serial, self.backend.swipe, x1, y1, x2, y2, duration_ms)
         return {
             "ok": True, "platform": "android", "device_serial": serial,
             "capture_id": capture_id, "x1": x1, "y1": y1, "x2": x2, "y2": y2,
@@ -592,8 +622,7 @@ class AndroidDeviceManager:
     def input_text(self, serial: str, capture_id: str, text: str, *, session: str | None = None) -> dict[str, Any]:
         text = _validate_text(text)
         self.validate_evidence(serial, capture_id, session=session)
-        self.backend.input_text(serial, text)
-        self._invalidate_device(serial)
+        self._dispatch(serial, self.backend.input_text, text)
         return {
             "ok": True, "platform": "android", "device_serial": serial,
             "capture_id": capture_id, "text_length": len(text),
@@ -601,30 +630,34 @@ class AndroidDeviceManager:
             "target_verified": False,
         }
 
-    def nav(self, serial: str, action: str, *, session: str | None = None) -> dict[str, Any]:
+    def nav(
+        self, serial: str, action: str, *, session: str | None = None,
+        expected_state: AndroidDeviceState | None = None,
+    ) -> dict[str, Any]:
         if action not in _NAV_KEYS:
             raise AndroidError(
                 ErrorCode.ANDROID_COMMAND_FAILED, f"不支持的导航动作：{action}",
                 "可选 back / home / recents / notification",
             )
-        self.ready_state(serial)
-        self.backend.nav(serial, action)
-        self._invalidate_device(serial)
+        self.ready_state(serial, expected=expected_state)
+        self._dispatch(serial, self.backend.nav, action)
         return {
             "ok": True, "platform": "android", "device_serial": serial,
             "nav": action, "target_verified": False,
         }
 
-    def launch_app(self, serial: str, package: str, *, session: str | None = None) -> dict[str, Any]:
+    def launch_app(
+        self, serial: str, package: str, *, session: str | None = None,
+        expected_state: AndroidDeviceState | None = None,
+    ) -> dict[str, Any]:
         package = _validate_package(package)
         if package not in self.allowed_packages:
             raise AndroidError(
                 ErrorCode.ANDROID_PACKAGE_NOT_ALLOWED, f"应用包名 {package} 不在白名单",
                 "通过 SAY_PILOT_ANDROID_ALLOWED_PACKAGES 配置逗号分隔的允许包名",
             )
-        self.ready_state(serial)
-        self.backend.launch_app(serial, package)
-        self._invalidate_device(serial)
+        self.ready_state(serial, expected=expected_state)
+        self._dispatch(serial, self.backend.launch_app, package)
         return {
             "ok": True, "platform": "android", "device_serial": serial,
             "package": package, "target_verified": False,

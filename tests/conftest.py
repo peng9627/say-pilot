@@ -37,7 +37,7 @@ def _fake_macos_capabilities(monkeypatch):
     for cap in ("accessibility", "screenshot", "input", "observer", "window_enum"):
         monkeypatch.setattr(plat_mod, f"can_{cap}", lambda: True)
 
-    from say_pilot import windows
+    from say_pilot import interaction, mcp_server, windows
     from say_pilot.vision import capture, coords
 
     monkeypatch.setattr(coords, "_PLATFORM_OVERRIDE", "mac", raising=False)
@@ -46,6 +46,10 @@ def _fake_macos_capabilities(monkeypatch):
     # 测试使用虚构窗口 ID。前台窗口探测必须显式替换，否则会读到运行测试的
     # 真实桌面窗口，把无关的宿主窗口切换误判成任务接管。
     monkeypatch.setattr(windows, "frontmost_window", lambda: None)
+    # 虚构桌面不能混入宿主机的键鼠序号，前一个测试的合成输入宽限期也不能
+    # 隐藏本例的接管事件。接管测试自行注入可控的序号变化。
+    monkeypatch.setattr(mcp_server, "sample_input_serial", lambda: 0)
+    monkeypatch.setattr(interaction, "_synthetic_grace_until", 0.0)
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -70,6 +74,15 @@ def _isolate_audit_file(tmp_path_factory):
 def _isolate_plugin_config(monkeypatch, tmp_path):
     """测试不读取用户真实的 ``say-pilot.conf``。"""
     monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "missing-say-pilot.conf"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_speech_authorization(monkeypatch):
+    """模拟转写的会话也会预热，不能让它们排队申请系统语音权限。"""
+    from say_pilot.voice.stt import TranscriptionClient
+
+    # 原生客户端的预热和授权协议由各平台专项测试直接验证。
+    monkeypatch.setattr(TranscriptionClient, "warm_up", lambda self: None)
 
 
 @pytest.fixture(autouse=True)

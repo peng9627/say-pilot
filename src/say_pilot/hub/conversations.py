@@ -9,7 +9,7 @@ from typing import Any
 
 from ..voice._state import updating, write_atomic
 from .attachments import normalize_metadata
-from .state import now, read_json
+from .state import brain_state_path, now, read_json
 
 SOURCES = ("desktop", "web", "telegram", "cli")
 SOURCE_LABELS = {
@@ -243,11 +243,39 @@ def _ensure_state(state_dir: Path) -> dict[str, Any]:
     return state
 
 
-def list_conversations(state_dir: Path, limit: int = MAX_CONVERSATIONS) -> dict[str, Any]:
+def conversation_batch(state_dir: Path, limit: int = MAX_CONVERSATIONS) -> dict[str, Any]:
+    """一次读出同一版本的活动会话编号和最近的会话详情。"""
     state = _ensure_state(state_dir)
     ordered = sorted(state["conversations"], key=lambda item: item["updated_at"], reverse=True)
+    return {"active_id": state["active_id"], "conversations": ordered[: max(1, int(limit))]}
+
+
+def referenced_attachment_ids(state_dir: Path) -> set[str] | None:
+    """清理前扫描全部原始引用。历史不可读或结构不完整时，不能认定附件已无引用。"""
+    items = read_json(conversations_path(state_dir)).get("conversations")
+    if not isinstance(items, list):
+        return None
+    referenced: set[str] = set()
+    for conversation in items:
+        if not isinstance(conversation, dict) or not isinstance(conversation.get("messages"), list):
+            return None
+        for message in conversation["messages"]:
+            if not isinstance(message, dict):
+                return None
+            attachments = message.get("attachments", [])
+            if not isinstance(attachments, list):
+                return None
+            for attachment in attachments:
+                if not isinstance(attachment, dict) or not attachment.get("id"):
+                    return None
+                referenced.add(str(attachment["id"]))
+    return referenced
+
+
+def list_conversations(state_dir: Path, limit: int = MAX_CONVERSATIONS) -> dict[str, Any]:
+    state = conversation_batch(state_dir, limit)
     summaries: list[dict[str, Any]] = []
-    for conversation in ordered[: max(1, int(limit))]:
+    for conversation in state["conversations"]:
         summaries.append({
             "id": conversation["id"],
             "title": conversation["title"],
@@ -302,6 +330,14 @@ def delete_conversation(state_dir: Path, conversation_id: str) -> bool:
         if state["active_id"] == conversation_id:
             state["active_id"] = ""
         write_atomic(path, state)
+    # 列表和大脑各自保存了当前会话。仅在大脑仍指向被删记录时断开续聊，
+    # 避免界面显示空会话，下一条消息却带着旧上下文。
+    brain_path = brain_state_path(state_dir)
+    with updating(brain_path):
+        brain = read_json(brain_path)
+        if brain.get("conversation_id") == conversation_id:
+            brain.update(session_id="", turns=0, conversation_id="", updated_at=now())
+            write_atomic(brain_path, brain)
     return True
 
 
@@ -402,6 +438,7 @@ __all__ = [
     "SOURCE_LABELS",
     "active_messages",
     "clear_active",
+    "conversation_batch",
     "conversations_path",
     "delete_conversation",
     "get_conversation",
@@ -410,5 +447,6 @@ __all__ = [
     "new_conversation_id",
     "normalize_source",
     "record_exchange",
+    "referenced_attachment_ids",
     "valid_conversation_id",
 ]
