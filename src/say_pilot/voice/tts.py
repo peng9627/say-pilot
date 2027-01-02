@@ -286,39 +286,44 @@ def _request_playback(
     return False
 
 
-def _speak_system_via_listener(
+def _speak_system_macos(
     exe: str, content: str, voice: str | None, started: float, session_key: str | None,
 ) -> bool | None:
-    """先用 say 合成 AIFF，再交给全双工监听器统一播放与打断。"""
+    """有全双工监听器时先合成 AIFF，否则由 say 直接朗读。"""
     report = _REPORT.get()
-    with tempfile.TemporaryDirectory(prefix="say-pilot-say-") as tmp:
-        audio_path = Path(tmp) / "speech.aiff"
-        cmd = [exe, "-o", str(audio_path)] + (["-v", voice] if voice else []) + [content]
-        if not _run_until_done(cmd, started=started, synthesize_only=True):
+    args = ["-v", voice] if voice else []
+    # 流式分段后的 Markdown 列表、负数等可能以 "-" 开头，不能让 say 解析为选项。
+    if content.startswith("-"):
+        args.append("--")
+    args.append(content)
+    if full_duplex.listener_available(session_key):
+        with tempfile.TemporaryDirectory(prefix="say-pilot-say-") as tmp:
+            audio_path = Path(tmp) / "speech.aiff"
+            cmd = [exe, "-o", str(audio_path), *args]
+            if not _run_until_done(cmd, started=started, synthesize_only=True):
+                if _interrupted(started):
+                    return False
+                if not report.error:
+                    report.error = "系统 TTS（say）合成失败"
+                    report.hint = (
+                        "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
+                        "（say -v '?' 可查看）"
+                    )
+                return None
             if _interrupted(started):
                 return False
-            if not report.error:
-                report.error = "系统 TTS（say）合成失败"
-                report.hint = (
-                    "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
-                    "（say -v '?' 可查看）"
-                )
-            return None
-        if _interrupted(started):
-            return False
-        result = _request_playback(audio_path, session_key, started)
-        if result is not None:
-            return result
-        # 监听器刚好退出：回退旧的直接朗读路径。
-        direct = [exe] + (["-v", voice] if voice else []) + [content]
-        ok = _run_until_done(direct, started=started)
-        if not ok and not report.error and not _interrupted(started):
-            report.error = "系统 TTS（say）朗读失败"
-            report.hint = (
-                "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
-                "（say -v '?' 可查看）"
-            )
-        return True if ok else None
+            result = _request_playback(audio_path, session_key, started)
+            if result is not None:
+                return result
+            # 监听器在合成期间退出，尚未播放，可以直接朗读。
+    ok = _run_until_done([exe, *args], started=started)
+    if not ok and not report.error and not _interrupted(started):
+        report.error = "系统 TTS（say）朗读失败"
+        report.hint = (
+            "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
+            "（say -v '?' 可查看）"
+        )
+    return True if ok else None
 
 
 def _windows_speak_direct(
@@ -420,19 +425,7 @@ def _speak_system(
                     "或把 SAY_PILOT_TTS_PROVIDER 设为 api"
                 )
                 return None
-            if full_duplex.listener_available(session_key):
-                return _speak_system_via_listener(
-                    exe, content, voice, started, session_key,
-                )
-            cmd = [exe] + (["-v", voice] if voice else []) + [content]
-            ok = _run_until_done(cmd, started=started)
-            if not ok and not report.error and not _interrupted(started):
-                report.error = "系统 TTS（say）朗读失败"
-                report.hint = (
-                    "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
-                    "（say -v '?' 可查看）"
-                )
-            return True if ok else None
+            return _speak_system_macos(exe, content, voice, started, session_key)
         if sys.platform == "win32":
             ps = shutil.which("powershell") or shutil.which("pwsh")
             if not ps:

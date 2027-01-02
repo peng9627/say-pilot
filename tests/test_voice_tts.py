@@ -280,6 +280,22 @@ def test_late_reply_cannot_restart_speech_for_closed_row(monkeypatch, provider):
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("text", ["- 第一项", "--help", "-12 度"])
+@pytest.mark.parametrize("listener", [False, True])
+def test_macos_say_treats_leading_dashes_as_text(monkeypatch, text, listener):
+    calls = _install_mac_players(monkeypatch)
+    monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: listener)
+    # 监听器在合成后退出时，同一段正文还会交给 say 直接播放。
+    monkeypatch.setattr(tts.full_duplex, "request_speak", lambda *a, **kw: None)
+
+    assert tts.speak(text, config=TtsConfig(voice="Tingting"))
+    assert len(calls) == (2 if listener else 1)
+    if listener:
+        assert calls[0][1] == "-o"
+        assert calls[0][3:] == ["-v", "Tingting", "--", text]
+    assert calls[-1] == ["/usr/bin/say", "-v", "Tingting", "--", text]
+
+
 def test_listener_disappears_before_playback_protects_direct_output(monkeypatch):
     _install_mac_players(monkeypatch)
     monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: True)
